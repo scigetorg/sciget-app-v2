@@ -10,7 +10,13 @@ use std::thread;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use sciget_core::SecretToken;
-use sciget_ndappx::ReadyConnection;
+use sciget_ndappx::glass_bridge::{
+    GLASS_STREAM_PROTOCOL, decode_input_event, encode_server_message, read_wire_packet,
+    write_wire_packet,
+};
+use sciget_ndappx::{
+    DirtyRect, GlassFrame, GlassInputEvent, GlassServerMessage, PixelFormat, ReadyConnection,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FakeScenario {
@@ -39,6 +45,7 @@ struct ServerState {
     shutdown_attempts: AtomicU32,
     poll_counts: Mutex<HashMap<String, u32>>,
     idempotency: Mutex<HashMap<String, (String, u16, String)>>,
+    glass_inputs: Mutex<Vec<GlassInputEvent>>,
     stop: AtomicBool,
 }
 
@@ -72,6 +79,7 @@ impl FakeNdappxServer {
             shutdown_attempts: AtomicU32::new(0),
             poll_counts: Mutex::new(HashMap::new()),
             idempotency: Mutex::new(HashMap::new()),
+            glass_inputs: Mutex::new(Vec::new()),
             stop: AtomicBool::new(false),
         });
 
@@ -98,6 +106,10 @@ impl FakeNdappxServer {
         }
     }
 
+    pub fn recorded_glass_inputs(&self) -> Vec<GlassInputEvent> {
+        self.state.glass_inputs.lock().unwrap().clone()
+    }
+
     pub fn stop(&mut self) {
         self.state.stop.store(true, Ordering::Relaxed);
         if let Some(h) = self.handle.take() {
@@ -112,7 +124,7 @@ impl Drop for FakeNdappxServer {
     }
 }
 
-fn handle_http(mut stream: TcpStream, state: &ServerState) {
+fn handle_http(mut stream: TcpStream, state: &Arc<ServerState>) {
     let mut reader = BufReader::new(match stream.try_clone() {
         Ok(s) => s,
         Err(_) => return,
@@ -171,6 +183,32 @@ fn handle_http(mut stream: TcpStream, state: &ServerState) {
             None,
             r#"{"code":"invalid_host","message":"Host header mismatch"}"#,
         );
+        return;
+    }
+
+    if method == "POST" && path.starts_with("/v1/vms/") && path.ends_with("/glass/stream") {
+        let upgrade_ok = headers
+            .get("upgrade")
+            .is_some_and(|v| v.eq_ignore_ascii_case(GLASS_STREAM_PROTOCOL));
+        if !upgrade_ok {
+            write_response(
+                &mut stream,
+                426,
+                None,
+                r#"{"code":"upgrade_required","message":"expected Upgrade: ndappx-glass-v1"}"#,
+            );
+            return;
+        }
+        let resp = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: {GLASS_STREAM_PROTOCOL}\r\nConnection: Upgrade\r\n\r\n"
+        );
+        if stream.write_all(resp.as_bytes()).is_err() || stream.flush().is_err() {
+            return;
+        }
+        let bg = Arc::clone(state);
+        let _ = thread::Builder::new()
+            .name("fake-ndappx-glass-stream".into())
+            .spawn(move || serve_fake_glass_stream(stream, bg));
         return;
     }
 
@@ -320,6 +358,93 @@ fn dispatch_post(path: &str, state: &ServerState) -> (u16, Option<String>, Strin
     }
 }
 
+fn synthesize_bgra_frame(width: u32, height: u32, generation: u64) -> GlassFrame {
+    let mut pixels = vec![0u8; (width as usize) * (height as usize) * 4];
+    for y in 0..height {
+        for x in 0..width {
+            let off = ((y * width + x) * 4) as usize;
+            let is_bar = y < 24;
+            let (r, g, b) = if is_bar {
+                (28u8, 42u8, 62u8)
+            } else {
+                (
+                    ((x * 180) / width.max(1)) as u8,
+                    ((y * 160) / height.max(1)) as u8,
+                    (110u8).wrapping_add((generation as u8).wrapping_mul(17)),
+                )
+            };
+            // XRGB8888 / BGRA wire order
+            pixels[off] = b;
+            pixels[off + 1] = g;
+            pixels[off + 2] = r;
+            pixels[off + 3] = 0;
+        }
+    }
+    GlassFrame {
+        width,
+        height,
+        rect: DirtyRect {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        },
+        format: PixelFormat::Bgra8Unorm,
+        generation,
+        pixels,
+    }
+}
+
+fn serve_fake_glass_stream(mut sock: TcpStream, state: Arc<ServerState>) {
+    let mut frame_gen = 1u64;
+    let initial = GlassServerMessage::Framebuffer(synthesize_bgra_frame(320, 200, frame_gen));
+    let (msg_t, payload) = encode_server_message(&initial);
+    if write_wire_packet(&mut sock, msg_t, &payload).is_err() {
+        return;
+    }
+
+    let clip = GlassServerMessage::GuestClipboard {
+        generation: 1,
+        text: "neurodesktop-ready".into(),
+    };
+    let (ct, cp) = encode_server_message(&clip);
+    let _ = write_wire_packet(&mut sock, ct, &cp);
+
+    let _ = sock.set_read_timeout(Some(std::time::Duration::from_millis(50)));
+    let mut reader = BufReader::new(match sock.try_clone() {
+        Ok(s) => s,
+        Err(_) => return,
+    });
+    while !state.stop.load(Ordering::Relaxed) {
+        match read_wire_packet(&mut reader) {
+            Ok((t, p)) => {
+                if let Ok(ev) = decode_input_event(t, &p) {
+                    if let GlassInputEvent::Resize { width, height } = ev {
+                        frame_gen += 1;
+                        let w = width.clamp(64, 1920);
+                        let h = height.clamp(64, 1080);
+                        let resized = GlassServerMessage::Framebuffer(synthesize_bgra_frame(
+                            w, h, frame_gen,
+                        ));
+                        let (rt, rp) = encode_server_message(&resized);
+                        let _ = write_wire_packet(&mut sock, rt, &rp);
+                    }
+                    state.glass_inputs.lock().unwrap().push(ev);
+                }
+            }
+            Err(sciget_ndappx::GlassBridgeError::Io(ref e))
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => break,
+        }
+    }
+}
+
 fn write_response(stream: &mut TcpStream, status: u16, location: Option<&str>, body: &str) {
     let reason = match status {
         200 => "OK",
@@ -328,6 +453,7 @@ fn write_response(stream: &mut TcpStream, status: u16, location: Option<&str>, b
         401 => "Unauthorized",
         404 => "Not Found",
         409 => "Conflict",
+        426 => "Upgrade Required",
         504 => "Gateway Timeout",
         _ => "Error",
     };
@@ -402,5 +528,56 @@ mod tests {
         let virt = client.virtualization().unwrap();
         assert!(!virt.accessible);
         assert_eq!(virt.reason.as_deref(), Some("kvm_permission_denied"));
+    }
+
+    #[test]
+    fn t1_glass_stream_upgrade_delivers_frames_and_records_input() {
+        use sciget_ndappx::{GlassBridge, TcpGlassClient};
+
+        let server = FakeNdappxServer::start(FakeScenario::Ok);
+        let mut glass = TcpGlassClient::connect(&server.connection, "vm_1").unwrap();
+
+        match glass.recv_message().unwrap() {
+            GlassServerMessage::Framebuffer(f) => {
+                assert_eq!((f.width, f.height), (320, 200));
+                assert_eq!(f.generation, 1);
+            }
+            other => panic!("expected initial framebuffer, got {other:?}"),
+        }
+        match glass.recv_message().unwrap() {
+            GlassServerMessage::GuestClipboard { text, .. } => {
+                assert_eq!(text, "neurodesktop-ready");
+            }
+            other => panic!("expected guest clipboard, got {other:?}"),
+        }
+
+        let resize = GlassInputEvent::Resize {
+            width: 400,
+            height: 240,
+        };
+        glass.send_input(&resize).unwrap();
+        match glass.recv_message().unwrap() {
+            GlassServerMessage::Framebuffer(f) => {
+                assert_eq!((f.width, f.height), (400, 240));
+                assert_eq!(f.generation, 2);
+            }
+            other => panic!("expected resized framebuffer, got {other:?}"),
+        }
+
+        let ptr = GlassInputEvent::Pointer {
+            x: 100,
+            y: 50,
+            buttons: 1,
+            prev_buttons: 0,
+        };
+        glass.send_input(&ptr).unwrap();
+        for _ in 0..40 {
+            if server.recorded_glass_inputs().contains(&ptr) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(server.recorded_glass_inputs().contains(&resize));
+        assert!(server.recorded_glass_inputs().contains(&ptr));
     }
 }

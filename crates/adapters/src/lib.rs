@@ -20,7 +20,7 @@ pub use container::{
 };
 pub use legacy_import::{ImportSummary, import_legacy_electron_settings};
 pub use nfs::{MountEntry, detect_nfs_on_linux, find_mount_for_path, is_nfs_mount, parse_proc_mounts};
-pub use releases::parse_release_tags;
+pub use releases::{fetch_release_tags, parse_release_tags};
 pub use telemetry::{TelemetryEvent, build_telemetry_event};
 
 use sciget_core::{Catalog, CatalogError};

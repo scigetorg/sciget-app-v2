@@ -7,23 +7,41 @@ use std::time::{Duration, Instant};
 use rune::{CloseResponse, Env, QuitResponse, Runtime, Tx};
 use sciget_adapters::{BuiltinVmAdapter, BuiltinVmConfig};
 use sciget_core::{
-    BackendKind, BootPhase, CvmfsMode, DesktopSurfaceState, Event, GpuChoice, GpuOutcome,
-    HomeMode, JupyterWindowState, Session, SessionStage, SettingsTab, StopReason,
+    AttemptId, BackendKind, BootPhase, CvmfsMode, DesktopSurfaceState, Event, GpuChoice,
+    GpuOutcome, HomeMode, JupyterWindowState, Session, SessionStage, SettingsTab, StopReason,
     TelemetryConsent, ThemeMode,
 };
+use sciget_ndappx::{GlassInputEvent, TcpGlassClient};
 
+use crate::glass_host::physical_key_to_evdev;
 use crate::runner::{EffectRunner, EventSink};
 use crate::state::{AppState, Overlay, SCENES};
-use crate::view::{jupyter_window_view, view};
+use crate::view::{glass_window_view, jupyter_window_view, view};
 use crate::{on_close_request, on_quit_request};
 
+enum SinkMsg {
+    Event(Event, Option<String>),
+    GlassStream(AttemptId, String, TcpGlassClient),
+}
+
 struct ChannelSink {
-    tx: mpsc::Sender<(Event, Option<String>)>,
+    tx: mpsc::Sender<SinkMsg>,
 }
 
 impl EventSink for ChannelSink {
     fn emit(&self, event: Event, log_line: Option<String>) {
-        let _ = self.tx.send((event, log_line));
+        let _ = self.tx.send(SinkMsg::Event(event, log_line));
+    }
+
+    fn on_glass_stream_connected(
+        &self,
+        attempt: AttemptId,
+        vm_id: String,
+        client: TcpGlassClient,
+    ) {
+        let _ = self
+            .tx
+            .send(SinkMsg::GlassStream(attempt, vm_id, client));
     }
 }
 
@@ -58,7 +76,7 @@ fn fake_ndappx_binary() -> PathBuf {
     .clone()
 }
 
-type EventRx = mpsc::Receiver<(Event, Option<String>)>;
+type EventRx = mpsc::Receiver<SinkMsg>;
 
 fn setup_t4_state(scenario: &str) -> (AppState, Arc<EffectRunner>, EventRx) {
     let bin = fake_ndappx_binary();
@@ -86,7 +104,7 @@ fn setup_t4_state(scenario: &str) -> (AppState, Arc<EffectRunner>, EventRx) {
 
 fn pump_until(
     state: &mut AppState,
-    rx: &mpsc::Receiver<(Event, Option<String>)>,
+    rx: &EventRx,
     timeout: Duration,
     mut pred: impl FnMut(&AppState, &[Event]) -> bool,
 ) -> Vec<Event> {
@@ -96,14 +114,23 @@ fn pump_until(
         let remaining = timeout
             .checked_sub(start.elapsed())
             .expect("timed out waiting for T4 session condition");
-        let (ev, log_line) = rx
+        match rx
             .recv_timeout(remaining)
-            .expect("timed out receiving Event from EffectRunner");
-        if let Some(line) = log_line {
-            state.push_log(line);
+            .expect("timed out receiving Event from EffectRunner")
+        {
+            SinkMsg::Event(ev, log_line) => {
+                if let Some(line) = log_line {
+                    state.push_log(line);
+                }
+                seen.push(ev.clone());
+                state.dispatch(ev);
+            }
+            SinkMsg::GlassStream(attempt, vm_id, client) => {
+                let mut tx = Tx::default();
+                state.attach_glass_stream(attempt, &vm_id, client, &mut tx);
+                seen.push(Event::DesktopOpened { attempt });
+            }
         }
-        seen.push(ev.clone());
-        state.dispatch(ev);
     }
     seen
 }
@@ -126,8 +153,10 @@ fn state_ledger_every_scene_renders_in_light_and_dark() {
             let mut rt = Runtime::new(s, view, (980.0, 680.0), Env::new(dark, 1.0));
             rt.frame(0.0);
             assert!(
-                rt.find("top-bar").is_some(),
-                "scene '{name}' (dark={dark}) did not render top-bar"
+                rt.find("top-bar").is_some()
+                    || rt.find("glass-top-bar").is_some()
+                    || rt.find("jupyter-top-bar").is_some(),
+                "scene '{name}' (dark={dark}) did not render a top bar"
             );
         }
     }
@@ -376,7 +405,7 @@ fn t4_full_stack_ok_launch_desktop_jupyter_and_stop() {
         Some("http://127.0.0.1:18888/lab")
     );
 
-    // Open integrated desktop through EffectRunner -> fake-ndappx /v1/vms/vm_1/glass.
+    // Open integrated desktop through EffectRunner -> fake-ndappx Option 5A glass/stream.
     state.dispatch(Event::OpenDesktopRequested);
     pump_until(&mut state, &rx, Duration::from_secs(5), |s, _| {
         matches!(
@@ -384,14 +413,213 @@ fn t4_full_stack_ok_launch_desktop_jupyter_and_stop() {
             Session::Running { ref running, .. } if running.desktop == DesktopSurfaceState::Open
         )
     });
+    for _ in 0..50 {
+        if state.glass_host.frame_count() >= 1 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        state.glass_host.frame_count() >= 1,
+        "expected live BGRA framebuffer from Option 5A glass stream"
+    );
+    assert_eq!(state.glass_host.surface_size(), (320, 200));
 
-    // Stop cleanly -> closes Jupyter window and reaps NeurodeskAppX child.
+    // Stop cleanly -> closes Jupyter & Glass windows and reaps NeurodeskAppX child.
     state.dispatch(Event::StopRequested(StopReason::UserStop));
     assert!(!state.jupyter_host.is_open());
+    assert!(!state.glass_host.is_connected());
     pump_until(&mut state, &rx, Duration::from_secs(5), |s, _| {
         matches!(s.session, Session::Idle)
     });
     assert!(!runner.has_active_supervisor());
+}
+
+#[test]
+fn t2_glass_desktop_window_renders_live_pixels_and_forwards_input() {
+    use sciget_testkit::{FakeNdappxServer, FakeScenario};
+
+    let server = FakeNdappxServer::start(FakeScenario::Ok);
+    let glass = TcpGlassClient::connect(&server.connection, "vm_1").unwrap();
+
+    let mut state = AppState::default_for_scene();
+    SCENES
+        .iter()
+        .find(|&&(n, _)| n == "running-vm")
+        .unwrap()
+        .1(&mut state);
+    let mut tx = Tx::default();
+    state
+        .glass_host
+        .open_with_stream("neurodesk", "vm_1", glass, None, &mut tx);
+
+    for _ in 0..50 {
+        if state.glass_host.frame_count() >= 1 && state.glass_host.guest_clipboard().is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(state.glass_host.surface_size(), (320, 200));
+    assert_eq!(
+        state.glass_host.guest_clipboard().as_deref(),
+        Some("neurodesktop-ready")
+    );
+
+    let mut rt = Runtime::new(
+        state,
+        glass_window_view,
+        (1000.0, 680.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(rt.find("glass-top-bar").is_some());
+    assert!(rt.find("glass-desktop-canvas").is_some());
+
+    // Move and click inside the Glass canvas -> forwards mapped guest coordinates over TCP.
+    let (cx, cy) = rt.find("glass-desktop-canvas").unwrap();
+    rt.pointer_move(cx, cy);
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    rt.frame(0.1);
+
+    // Send an explicit evdev key mapping sanity check.
+    assert_eq!(physical_key_to_evdev(rune::PhysicalKeyCode::KeyA), Some(30));
+    assert_eq!(
+        physical_key_to_evdev(rune::PhysicalKeyCode::Enter),
+        Some(28)
+    );
+    rt.state.glass_host.send_input(GlassInputEvent::Key {
+        code: 30,
+        down: true,
+    });
+
+    for _ in 0..50 {
+        let inputs = server.recorded_glass_inputs();
+        let has_ptr = inputs
+            .iter()
+            .any(|e| matches!(e, GlassInputEvent::Pointer { .. }));
+        let has_key = inputs
+            .iter()
+            .any(|e| matches!(e, GlassInputEvent::Key { code: 30, down: true }));
+        if has_ptr && has_key {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let inputs = server.recorded_glass_inputs();
+    assert!(
+        inputs
+            .iter()
+            .any(|e| matches!(e, GlassInputEvent::Pointer { .. })),
+        "expected pointer event forwarded from glass-desktop-canvas, got {inputs:?}"
+    );
+    assert!(
+        inputs
+            .iter()
+            .any(|e| matches!(e, GlassInputEvent::Key { code: 30, down: true })),
+        "expected key event forwarded to fake-ndappx glass stream"
+    );
+
+    rt.state.glass_host.close();
+}
+
+#[test]
+fn t2_version_picker_legacy_import_and_telemetry_gating() {
+    let mut rt = Runtime::new(
+        AppState::default_for_scene(),
+        view,
+        (980.0, 680.0),
+        Env::new(false, 1.0),
+    );
+    rt.update(|s: &mut AppState, _| {
+        s.available_versions.insert(
+            "neuroimaging".into(),
+            vec!["2026-09-23".into(), "2026-07-11".into()],
+        );
+    });
+    rt.frame(0.0);
+
+    // Open VersionPicker on neuroimaging, select preset, then verify LaunchSpec uses it.
+    click_key(&mut rt, "version-neuroimaging", 0.1);
+    assert_eq!(
+        rt.state.overlay,
+        Overlay::VersionPicker("neuroimaging".into())
+    );
+    click_key(&mut rt, "version-preset-1", 0.2);
+    assert_eq!(rt.state.overlay, Overlay::None);
+    assert_eq!(
+        rt.state
+            .selected_versions
+            .get("neuroimaging")
+            .map(String::as_str),
+        Some("2026-07-11")
+    );
+
+    // Reject an invalid custom tag and accept a valid custom tag.
+    click_key(&mut rt, "version-neuroimaging", 0.3);
+    rt.update(|s: &mut AppState, _| {
+        s.custom_version_edit = rune::TextEdit::new("bad tag with spaces");
+    });
+    rt.frame(0.35);
+    click_key(&mut rt, "btn-version-apply", 0.4);
+    assert!(rt.state.custom_version_error.is_some());
+
+    rt.update(|s: &mut AppState, _| {
+        s.custom_version_edit = rune::TextEdit::new("2026-05-01");
+    });
+    rt.frame(0.45);
+    click_key(&mut rt, "btn-version-apply", 0.5);
+    assert_eq!(rt.state.overlay, Overlay::None);
+    assert_eq!(
+        rt.state
+            .selected_versions
+            .get("neuroimaging")
+            .map(String::as_str),
+        Some("2026-05-01")
+    );
+
+    // Read-only legacy Electron settings import via folder picker.
+    let legacy_dir = std::env::temp_dir().join(format!(
+        "sciget-legacy-t2-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&legacy_dir).unwrap();
+    std::fs::write(
+        legacy_dir.join("settings.json"),
+        r#"{"theme":"dark","engineType":"docker","neurodesktopStorageDirectory":"/mnt/neuro"}"#,
+    )
+    .unwrap();
+    std::fs::write(legacy_dir.join("favorites.json"), r#"["neuroimaging"]"#).unwrap();
+    std::fs::write(
+        legacy_dir.join("app-data.json"),
+        r#"{"recentRemoteUrls":[{"url":"https://play.neurodesk.org/lab?token=SECRET"}]}"#,
+    )
+    .unwrap();
+
+    rt.update(|s: &mut AppState, _| s.overlay = Overlay::Settings(SettingsTab::Advanced));
+    rt.frame(0.6);
+    click_key(&mut rt, "btn-settings-import-legacy", 0.7);
+    rt.resolve_file_dialog(Some(legacy_dir.clone()))
+        .expect("resolve legacy import folder dialog");
+    rt.frame(0.8);
+    assert_eq!(rt.state.settings.theme, ThemeMode::Dark);
+    assert_eq!(rt.state.settings.default_backend, BackendKind::Docker);
+    assert_eq!(rt.state.settings.storage_directory, "/mnt/neuro");
+    assert_eq!(
+        rt.state.settings.recent_remote_urls,
+        vec!["https://play.neurodesk.org/lab"]
+    );
+    let _ = std::fs::remove_dir_all(&legacy_dir);
+
+    // Telemetry stays completely silent unless explicitly opted in.
+    rt.state.record_telemetry_event("session_started", "ready");
+    assert!(rt.state.last_telemetry_event.is_none());
+    rt.state.set_telemetry_consent(TelemetryConsent::On);
+    rt.state.record_telemetry_event("session_started", "ready");
+    let ev = rt.state.last_telemetry_event.as_ref().expect("telemetry event");
+    assert_eq!(ev.event, "session_started");
+    assert_eq!(ev.properties.get("outcome").map(String::as_str), Some("ready"));
 }
 
 #[test]
@@ -535,9 +763,13 @@ fn control_coverage_ledger_every_keyed_interactive_control_is_exercised() {
             .find(|&&(name, _)| name == "running-vm")
             .unwrap()
             .1(&mut s);
-        let mut rt = Runtime::new(s, jupyter_window_view, (1180.0, 800.0), Env::new(true, 1.0));
+        let mut rt = Runtime::new(s.clone(), jupyter_window_view, (1180.0, 800.0), Env::new(true, 1.0));
         rt.frame(0.0);
         collect_keyed_interactive_controls(&rt, &mut discovered);
+
+        let mut glass_rt = Runtime::new(s, glass_window_view, (1180.0, 800.0), Env::new(true, 1.0));
+        glass_rt.frame(0.0);
+        collect_keyed_interactive_controls(&glass_rt, &mut discovered);
     }
 
     assert!(
@@ -575,16 +807,44 @@ fn control_coverage_ledger_every_keyed_interactive_control_is_exercised() {
                 exercise_click(&mut rt, &fav_key, 0.3 + i as f64 * 0.05);
             }
         }
-        // Launch each catalog card from fresh Idle state so every launch-* control is exercised.
+        // Launch & version-pick each catalog card from fresh Idle state so every launch-* and version-* control is exercised.
         for id in &catalog_ids {
             let mut ls = AppState::default_for_scene();
             ls.settings.default_backend = BackendKind::Docker;
             let mut lrt = Runtime::new(ls, view, (980.0, 680.0), Env::new(false, 1.0));
             lrt.frame(0.0);
+            let ver_key = format!("version-{id}");
+            if lrt.find(&ver_key).is_some() {
+                exercise_click(&mut lrt, &ver_key, 0.05);
+                lrt.update(|st: &mut AppState, _| st.overlay = Overlay::None);
+                lrt.frame(0.08);
+            }
             let launch_key = format!("launch-{id}");
             if lrt.find(&launch_key).is_some() {
                 exercise_click(&mut lrt, &launch_key, 0.1);
             }
+        }
+
+        // Version picker overlay controls (presets + custom input + apply).
+        {
+            let mut vs = AppState::default_for_scene();
+            SCENES
+                .iter()
+                .find(|&&(n, _)| n == "version-picker")
+                .unwrap()
+                .1(&mut vs);
+            let mut vrt = Runtime::new(vs, view, (980.0, 680.0), Env::new(false, 1.0));
+            vrt.frame(0.0);
+            for idx in 0..4 {
+                let pk = format!("version-preset-{idx}");
+                if vrt.find(&pk).is_some() {
+                    exercise_click(&mut vrt, &pk, 0.1 + idx as f64 * 0.1);
+                    vrt.update(|st: &mut AppState, _| st.open_version_picker("neuroimaging"));
+                    vrt.frame(0.15 + idx as f64 * 0.1);
+                }
+            }
+            exercise_click(&mut vrt, "version-custom-input", 0.6);
+            exercise_click(&mut vrt, "btn-version-apply", 0.7);
         }
 
         exercise_click(&mut rt, "btn-engine-picker", 1.0);
@@ -598,7 +858,12 @@ fn control_coverage_ledger_every_keyed_interactive_control_is_exercised() {
             exercise_click(&mut rt, &format!("select-engine-{kind:?}"), 1.2);
         }
 
+        rt.update(|st: &mut AppState, _| {
+            st.settings.recent_remote_urls = vec!["https://play.neurodesk.org/".into()];
+        });
+        rt.frame(1.25);
         exercise_click(&mut rt, "btn-open-remote", 1.3);
+        exercise_click(&mut rt, "remote-recent-0", 1.35);
         exercise_click(&mut rt, "remote-url-input", 1.4);
         exercise_click(&mut rt, "btn-connect-remote", 1.5);
 
@@ -661,7 +926,14 @@ fn control_coverage_ledger_every_keyed_interactive_control_is_exercised() {
                 &["btn-settings-telemetry-off", "btn-settings-telemetry-on"],
             ),
             (SettingsTab::Updates, &["btn-settings-toggle-updates"]),
-            (SettingsTab::Advanced, &["btn-settings-reset-all"]),
+            (
+                SettingsTab::Advanced,
+                &[
+                    "btn-settings-refresh-catalog",
+                    "btn-settings-import-legacy",
+                    "btn-settings-reset-all",
+                ],
+            ),
         ];
 
         let mut t = 0.1;
@@ -671,7 +943,7 @@ fn control_coverage_ledger_every_keyed_interactive_control_is_exercised() {
             t += 0.1;
             for &key in keys {
                 exercise_click(&mut rt, key, t);
-                if key == "btn-settings-browse-storage" {
+                if key == "btn-settings-browse-storage" || key == "btn-settings-import-legacy" {
                     let _ = rt.resolve_file_dialog(None);
                     rt.frame(t + 0.05);
                 }
@@ -756,7 +1028,12 @@ fn control_coverage_ledger_every_keyed_interactive_control_is_exercised() {
             .find(|&&(n, _)| n == "running-vm")
             .unwrap()
             .1(&mut s);
-        let mut rt = Runtime::new(s, jupyter_window_view, (1180.0, 800.0), Env::new(true, 1.0));
+        let mut rt = Runtime::new(
+            s.clone(),
+            jupyter_window_view,
+            (1180.0, 800.0),
+            Env::new(true, 1.0),
+        );
         rt.frame(0.0);
         for (i, key) in [
             "btn-jupyter-open-desktop",
@@ -769,6 +1046,25 @@ fn control_coverage_ledger_every_keyed_interactive_control_is_exercised() {
         .enumerate()
         {
             exercise_click(&mut rt, key, 0.1 + i as f64 * 0.1);
+        }
+
+        let mut glass_rt = Runtime::new(
+            s,
+            glass_window_view,
+            (1180.0, 800.0),
+            Env::new(true, 1.0),
+        );
+        glass_rt.frame(0.0);
+        for (i, key) in [
+            "btn-glass-open-jupyter",
+            "btn-glass-sync-clipboard",
+            "btn-glass-diagnostics",
+            "btn-glass-stop",
+        ]
+        .iter()
+        .enumerate()
+        {
+            exercise_click(&mut glass_rt, key, 0.1 + i as f64 * 0.1);
         }
     }
 

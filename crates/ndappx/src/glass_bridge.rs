@@ -5,7 +5,7 @@
 //! the second OS process window and macOS Dock icon.
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
+use std::net::{Shutdown, TcpStream};
 
 use thiserror::Error;
 
@@ -452,6 +452,53 @@ impl TcpGlassClient {
             reader: BufReader::new(stream),
             writer,
         })
+    }
+
+    /// Splits this connection into independent reader and writer halves for full-duplex
+    /// background streaming (framebuffer reader thread + input writer thread).
+    pub fn into_split(self) -> (TcpGlassReader, TcpGlassWriter) {
+        (
+            TcpGlassReader {
+                reader: self.reader,
+            },
+            TcpGlassWriter {
+                writer: self.writer,
+            },
+        )
+    }
+}
+
+/// Server→client reader half of an upgraded `ndappx-glass-v1` TCP stream.
+#[derive(Debug)]
+pub struct TcpGlassReader {
+    reader: BufReader<TcpStream>,
+}
+
+impl TcpGlassReader {
+    pub fn recv_message(&mut self) -> Result<GlassServerMessage, GlassBridgeError> {
+        let (msg_type, payload) = read_wire_packet(&mut self.reader)?;
+        decode_server_message(msg_type, &payload)
+    }
+
+    pub fn shutdown(&self) {
+        let _ = self.reader.get_ref().shutdown(Shutdown::Both);
+    }
+}
+
+/// Client→server writer half of an upgraded `ndappx-glass-v1` TCP stream.
+#[derive(Debug)]
+pub struct TcpGlassWriter {
+    writer: TcpStream,
+}
+
+impl TcpGlassWriter {
+    pub fn send_input(&mut self, event: &GlassInputEvent) -> Result<(), GlassBridgeError> {
+        let (msg_type, payload) = encode_input_event(event);
+        write_wire_packet(&mut self.writer, msg_type, &payload)
+    }
+
+    pub fn shutdown(&self) {
+        let _ = self.writer.shutdown(Shutdown::Both);
     }
 }
 

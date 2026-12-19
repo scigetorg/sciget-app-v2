@@ -13,7 +13,7 @@ use sciget_ndappx::{
     ClientError, CreateVmRequest, CvmfsConfig, DisplayConfig, GlassRequest, HomeConfig,
     InfoResponse, JupyterRequestConfig, NdappxClient, NdappxSupervisor, NetworkConfig,
     OperationProgress, OperationState, PullRequest, ShareConfig, SpawnConfig, StorageConfig,
-    SupervisorError,
+    SupervisorError, TcpGlassClient,
 };
 use url::Url;
 
@@ -392,6 +392,32 @@ impl BuiltinVmAdapter {
             },
             Err(err) => self.map_start_client_error(err),
         }
+    }
+
+    /// Returns `true` when the active `NeurodeskAppX --headless` server advertises
+    /// Option 5A in-app Glass framebuffer streaming (`capabilities: ["glass_stream"]`).
+    pub fn supports_glass_stream(&self) -> bool {
+        self.live
+            .lock()
+            .ok()
+            .and_then(|g| g.info.as_ref().map(|i| i.has_capability("glass_stream")))
+            .unwrap_or(false)
+    }
+
+    /// Connects a full-duplex `ndappx-glass-v1` framebuffer & input stream for `vm_id`.
+    pub fn open_glass_stream(&self, vm_id: &str) -> Result<TcpGlassClient, String> {
+        let conn = {
+            let guard = self
+                .live
+                .lock()
+                .map_err(|_| "NeurodeskAppX state lock poisoned".to_owned())?;
+            guard
+                .supervisor
+                .as_ref()
+                .map(|s| s.connection().clone())
+                .ok_or_else(|| "NeurodeskAppX process is not running".to_owned())?
+        };
+        TcpGlassClient::connect(&conn, vm_id).map_err(|e| e.to_string())
     }
 
     pub fn open_desktop(&self, vm_id: &str, focus_if_open: bool) -> Result<(), String> {

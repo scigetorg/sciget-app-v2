@@ -1,3 +1,4 @@
+mod glass_host;
 mod jupyter_host;
 mod runner;
 mod state;
@@ -13,7 +14,7 @@ use rune::{App, AppSpec, CloseResponse, QuitCleanup, QuitResponse, Tx};
 use sciget_adapters::BuiltinVmAdapter;
 use sciget_core::{Event, Session, StopReason};
 
-use crate::runner::{AppHandleSink, EffectRunner};
+use crate::runner::{AppHandleSink, EffectRunner, probe_backends_async};
 use crate::state::{APP_ID, APP_NAME, AppState, Overlay, SCENES};
 
 fn on_close_request(s: &mut AppState, _tx: &mut Tx) -> CloseResponse {
@@ -22,6 +23,7 @@ fn on_close_request(s: &mut AppState, _tx: &mut Tx) -> CloseResponse {
         CloseResponse::Defer
     } else {
         s.jupyter_host.close();
+        s.glass_host.close();
         CloseResponse::Close
     }
 }
@@ -32,12 +34,14 @@ fn on_quit_request(s: &mut AppState, _tx: &mut Tx) -> QuitResponse {
         QuitResponse::Defer
     } else {
         s.jupyter_host.close();
+        s.glass_host.close();
         QuitResponse::Quit
     }
 }
 
 fn on_quit_cleanup(s: &mut AppState, cleanup: QuitCleanup, tx: &mut Tx) {
     s.jupyter_host.close();
+    s.glass_host.close();
 
     if s.session.is_active() {
         *s.pending_quit_cleanup.borrow_mut() = Some(cleanup);
@@ -92,11 +96,13 @@ fn main() {
         let handle = app.handle();
         let vm = Arc::new(BuiltinVmAdapter::default());
         let sink = Arc::new(AppHandleSink::new(handle.clone()));
-        let runner = Arc::new(EffectRunner::new(vm, sink));
+        let runner = Arc::new(EffectRunner::new(Arc::clone(&vm), sink));
         let attach_handle = handle.clone();
-        handle.update(move |state, _tx| {
+        handle.update(move |state, tx| {
             state.attach_runtime(runner, Some(attach_handle));
+            state.initialize_live_persistence(tx);
         });
+        probe_backends_async(handle, vm);
     }
 
     app.run();

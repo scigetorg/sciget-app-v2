@@ -6,6 +6,7 @@ const SCENES: &[&str] = &[
     "catalog",
     "catalog-offline",
     "engine-picker",
+    "version-picker",
     "preflight",
     "pulling",
     "booting",
@@ -15,11 +16,18 @@ const SCENES: &[&str] = &[
     "stopping",
     "failed",
     "settings",
+    "settings-resources",
+    "settings-storage",
+    "settings-privacy",
+    "settings-updates",
+    "settings-advanced",
     "remote-connect",
     "consent",
     "about",
     "confirm-stop",
     "confirm-quit",
+    "glass-desktop",
+    "jupyter-window",
 ];
 
 const REQUIRED_OPENAPI_PATHS: &[&str] = &[

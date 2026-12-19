@@ -1,12 +1,16 @@
 use rune::tok::{radius, space, type_};
-use rune::{Cx, El, FileDialogOptions, ScrollSpec, Tx, col, el, row, spacer, text};
+use rune::{
+    Color, Cursor, Cx, El, FileDialogOptions, PointerButton, ScrollSpec, SurfaceFit, Tx, col, el,
+    row, spacer, text,
+};
 use rune_kit::{Badge, Button, ButtonVariant, Callout, Card, Dialog, Kit, Progress, TextInput};
 use sciget_core::{
     Availability, BackendKind, CvmfsMode, DesktopSurfaceState, Event, GpuChoice, GpuOutcome,
     HomeMode, JupyterWindowState, Session, SettingsTab, StopReason, TelemetryConsent, ThemeMode,
 };
+use sciget_ndappx::GlassInputEvent;
 
-use crate::state::{APP_NAME, AppState, Overlay};
+use crate::state::{APP_NAME, AppState, Overlay, SceneWindow};
 use crate::theme::sciget_kit;
 
 fn kit_for_state(s: &AppState, cx: &Cx<AppState>) -> Kit {
@@ -19,6 +23,11 @@ fn kit_for_state(s: &AppState, cx: &Cx<AppState>) -> Kit {
 }
 
 pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
+    match s.scene_window {
+        SceneWindow::GlassDesktop => return glass_window_view(s, cx),
+        SceneWindow::JupyterWindow => return jupyter_window_view(s, cx),
+        SceneWindow::Main => {}
+    }
     let k = kit_for_state(s, cx);
     let mut layer: Vec<El> = Vec::new();
 
@@ -191,6 +200,155 @@ pub fn jupyter_window_view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                     .font(type_::BODY)
                     .color(k.c.text_muted),
             )
+    };
+
+    col()
+        .w_full()
+        .h_full()
+        .fill(k.c.page)
+        .child(toolbar)
+        .child(host_area)
+}
+
+/// Secondary Rune window hosting the live Option 5A integrated Glass Desktop (`El::pixels_fit`).
+///
+/// Renders guest BGRA dirty-rect updates streamed from `NeurodeskAppX --headless` directly inside
+/// `sciget-app-v2`, with zero second OS process window or extra macOS Dock icon.
+pub fn glass_window_view(s: &AppState, cx: &mut Cx<AppState>) -> El {
+    let k = kit_for_state(s, cx);
+
+    let app_title = s
+        .glass_host
+        .app_title()
+        .or_else(|| s.session.spec().map(|sp| sp.app_title.clone()))
+        .unwrap_or_else(|| "Desktop".into());
+    let (w, h) = s.glass_host.surface_size();
+    let status_badge = if s.glass_host.is_connected() && w > 0 && h > 0 {
+        format!("{w}×{h} • Live")
+    } else if s.glass_host.is_connected() {
+        "Connected • Waiting for frame…".into()
+    } else {
+        "Disconnected".into()
+    };
+
+    let toolbar = row()
+        .key("glass-top-bar")
+        .w_full()
+        .h(46.0)
+        .px(12.0)
+        .gap(space::S2)
+        .center_y()
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_base)
+        .child(
+            text(format!("{app_title} — Integrated Desktop"))
+                .key("glass-title")
+                .font(type_::BODY)
+                .color(k.c.text_base),
+        )
+        .child(Badge::new(&status_badge).build(&k).key("glass-status-badge"))
+        .child(spacer())
+        .child(
+            Button::new("Open JupyterLab")
+                .variant(ButtonVariant::Neutral)
+                .on_press(|st: &mut AppState, tx: &mut Tx| {
+                    st.dispatch_with_tx(Event::OpenJupyterWindowRequested, tx);
+                })
+                .build(&k)
+                .key("btn-glass-open-jupyter"),
+        )
+        .child(
+            Button::new("Send Clipboard")
+                .variant(ButtonVariant::Ghost)
+                .on_press(|st: &mut AppState| {
+                    if let Some(clip) = st.glass_host.guest_clipboard() {
+                        st.glass_host
+                            .send_input(GlassInputEvent::SetClipboard(clip));
+                    }
+                    st.status_notice = Some("Clipboard synced with guest desktop".into());
+                })
+                .build(&k)
+                .key("btn-glass-sync-clipboard"),
+        )
+        .child(
+            Button::new("Diagnostics")
+                .variant(ButtonVariant::Ghost)
+                .on_press(|st: &mut AppState, tx: &mut Tx| {
+                    st.diagnostics_open = !st.diagnostics_open;
+                    tx.focus_window("main");
+                })
+                .build(&k)
+                .key("btn-glass-diagnostics"),
+        )
+        .child(
+            Button::new("Stop")
+                .variant(ButtonVariant::Danger)
+                .on_press(|st: &mut AppState, tx: &mut Tx| {
+                    st.overlay = Overlay::ConfirmStop;
+                    tx.focus_window("main");
+                })
+                .build(&k)
+                .key("btn-glass-stop"),
+        );
+
+    let host_area = if let Some(err) = s.glass_host.last_error() {
+        col()
+            .grow(1.0)
+            .w_full()
+            .padding(20.0)
+            .child(
+                Callout::danger()
+                    .description(format!("Integrated desktop stream error: {err}"))
+                    .build(&k)
+                    .key("glass-stream-error"),
+            )
+    } else {
+        let pixels = s.glass_host.pixels();
+        let mut canvas = el()
+            .key("glass-desktop-canvas")
+            .grow(1.0)
+            .w_full()
+            .min_h(0.0)
+            .fill(Color::srgb(0x0f141c))
+            .focusable(true)
+            .pixels_fit(&pixels, SurfaceFit::Fit)
+            .on_pointer_move_local(|st: &mut AppState, p, tx| {
+                st.glass_host.handle_pointer_move(p);
+                tx.live_only();
+            })
+            .pointer_buttons([PointerButton::Secondary, PointerButton::Middle])
+            .on_drag(|st: &mut AppState, d, tx| {
+                st.glass_host.handle_drag(d, tx.button());
+                tx.live_only();
+            })
+            .on_wheel(|st: &mut AppState, w, tx| {
+                st.glass_host.handle_wheel(w);
+                tx.live_only();
+                true
+            })
+            .on_physical_input(|st: &mut AppState, inp, tx| {
+                if tx.key_fallback().is_some() {
+                    return false;
+                }
+                let handled = st.glass_host.handle_physical_input(inp);
+                if handled {
+                    tx.live_only();
+                }
+                handled
+            })
+            .on_layout_tx(|st: &mut AppState, rect, tx| {
+                st.glass_host.handle_canvas_layout(rect);
+                tx.live_only();
+            })
+            .on_paste(|st: &mut AppState, clip_text, tx| {
+                st.glass_host
+                    .send_input(GlassInputEvent::SetClipboard(clip_text.to_owned()));
+                tx.live_only();
+            });
+        if let Some(cursor_img) = s.glass_host.active_cursor() {
+            canvas = canvas.cursor(Cursor::Image(cursor_img));
+        }
+        canvas
     };
 
     col()
@@ -391,21 +549,33 @@ fn catalog_view(s: &AppState, k: &Kit) -> El {
     for entry in entries {
         let id_fav = entry.id.clone();
         let id_launch = entry.id.clone();
+        let id_version = entry.id.clone();
         let fav = s.is_favorite(&entry.id);
         let launchable = s.can_launch_entry(entry);
+        let selected_ver = s.selected_version_for(entry);
 
         let mut actions = row().gap(space::S2).center_y();
         match &launchable {
             Ok(_) => {
-                actions = actions.child(
-                    Button::new("Launch")
-                        .variant(ButtonVariant::Contrast)
-                        .on_press(move |st: &mut AppState, tx: &mut Tx| {
-                            st.launch_entry_with_tx(&id_launch, tx);
-                        })
-                        .build(k)
-                        .key(format!("launch-{}", entry.id)),
-                );
+                actions = actions
+                    .child(
+                        Button::new("Launch")
+                            .variant(ButtonVariant::Contrast)
+                            .on_press(move |st: &mut AppState, tx: &mut Tx| {
+                                st.launch_entry_with_tx(&id_launch, tx);
+                            })
+                            .build(k)
+                            .key(format!("launch-{}", entry.id)),
+                    )
+                    .child(
+                        Button::new(format!("Version: {selected_ver}"))
+                            .variant(ButtonVariant::Neutral)
+                            .on_press(move |st: &mut AppState| {
+                                st.open_version_picker(&id_version);
+                            })
+                            .build(k)
+                            .key(format!("version-{}", entry.id)),
+                    );
             }
             Err(reason) => {
                 actions = actions
@@ -846,7 +1016,7 @@ fn failed_view(
 }
 
 fn render_overlay(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
-    match s.overlay {
+    match &s.overlay {
         Overlay::None => {}
         Overlay::EnginePicker => {
             let mut rows = col().gap(space::S2);
@@ -878,7 +1048,7 @@ fn render_overlay(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                                 ButtonVariant::Neutral
                             })
                             .on_press(move |st: &mut AppState| {
-                                st.settings.default_backend = kind;
+                                st.set_default_backend(kind);
                                 st.overlay = Overlay::None;
                             })
                             .build(k)
@@ -897,7 +1067,78 @@ fn render_overlay(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 true,
             );
         }
+        Overlay::VersionPicker(domain_id) => {
+            let domain_id = domain_id.clone();
+            let entry = s.catalog.get(&domain_id);
+            let current = entry
+                .map(|e| s.selected_version_for(e))
+                .unwrap_or_else(|| "latest".into());
+            let presets = entry
+                .map(|e| s.preset_versions_for(e))
+                .unwrap_or_else(|| vec!["latest".into()]);
+
+            let mut preset_row = row().gap(space::S2).center_y();
+            for (idx, tag) in presets.iter().enumerate() {
+                let id_for_btn = domain_id.clone();
+                let tag_for_btn = tag.clone();
+                let is_selected = *tag == current;
+                preset_row = preset_row.child(
+                    Button::new(tag)
+                        .variant(if is_selected {
+                            ButtonVariant::Contrast
+                        } else {
+                            ButtonVariant::Neutral
+                        })
+                        .on_press(move |st: &mut AppState| {
+                            st.select_version(&id_for_btn, tag_for_btn.clone());
+                        })
+                        .build(k)
+                        .key(format!("version-preset-{idx}")),
+                );
+            }
+
+            let id_apply = domain_id.clone();
+            let mut body = col()
+                .gap(space::S3)
+                .child(
+                    text("Choose a release tag or enter a custom container/VM tag:")
+                        .font(k.ty.text_small)
+                        .color(k.c.text_muted),
+                )
+                .child(preset_row)
+                .child(
+                    TextInput::new(&s.custom_version_edit)
+                        .label("Custom image tag")
+                        .placeholder("e.g. 2026-09-23 or latest")
+                        .on_edit(|st: &mut AppState| &mut st.custom_version_edit)
+                        .build(k)
+                        .key("version-custom-input"),
+                );
+
+            if let Some(ref err) = s.custom_version_error {
+                body = body.child(Callout::danger().description(err).build(k));
+            }
+
+            body = body.child(
+                Button::new("Apply Tag")
+                    .variant(ButtonVariant::Contrast)
+                    .on_press(move |st: &mut AppState| st.apply_custom_version(&id_apply))
+                    .build(k)
+                    .key("btn-version-apply"),
+            );
+
+            overlay_shell(
+                k,
+                layer,
+                "overlay-version-picker",
+                "Select Domain Version",
+                body,
+                560.0,
+                true,
+            );
+        }
         Overlay::Settings(active_tab) => {
+            let active_tab = *active_tab;
             let mut tabs = row().gap(space::S1);
             for tab in SettingsTab::ALL {
                 tabs = tabs.child(
@@ -936,6 +1177,24 @@ fn render_overlay(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                     .build(k)
                     .key("btn-connect-remote"),
             );
+            if !s.settings.recent_remote_urls.is_empty() {
+                let mut recents = col().gap(space::S1).child(
+                    text("Recent remote servers (tokens stripped)")
+                        .font(k.ty.text_small)
+                        .color(k.c.text_muted),
+                );
+                for (idx, url) in s.settings.recent_remote_urls.iter().take(5).enumerate() {
+                    let u = url.clone();
+                    recents = recents.child(
+                        Button::new(url)
+                            .variant(ButtonVariant::Ghost)
+                            .on_press(move |st: &mut AppState| st.pick_recent_remote(&u))
+                            .build(k)
+                            .key(format!("remote-recent-{idx}")),
+                    );
+                }
+                body = body.child(recents);
+            }
             overlay_shell(
                 k,
                 layer,
@@ -1103,6 +1362,7 @@ fn settings_tab_content(s: &AppState, k: &Kit, tab: SettingsTab) -> El {
                     })
                     .on_press(|st: &mut AppState| {
                         st.settings.keep_running_in_tray = !st.settings.keep_running_in_tray;
+                        st.save_settings();
                     })
                     .build(k)
                     .key("btn-settings-toggle-tray"),
@@ -1275,7 +1535,10 @@ fn settings_tab_content(s: &AppState, k: &Kit, tab: SettingsTab) -> El {
                         } else {
                             ButtonVariant::Neutral
                         })
-                        .on_press(|st: &mut AppState| st.settings.home_mode = HomeMode::Persistent)
+                        .on_press(|st: &mut AppState| {
+                            st.settings.home_mode = HomeMode::Persistent;
+                            st.save_settings();
+                        })
                         .build(k)
                         .key("btn-settings-home-persistent"),
                 )
@@ -1286,7 +1549,10 @@ fn settings_tab_content(s: &AppState, k: &Kit, tab: SettingsTab) -> El {
                         } else {
                             ButtonVariant::Neutral
                         })
-                        .on_press(|st: &mut AppState| st.settings.home_mode = HomeMode::Ephemeral)
+                        .on_press(|st: &mut AppState| {
+                            st.settings.home_mode = HomeMode::Ephemeral;
+                            st.save_settings();
+                        })
                         .build(k)
                         .key("btn-settings-home-ephemeral"),
                 );
@@ -1304,7 +1570,10 @@ fn settings_tab_content(s: &AppState, k: &Kit, tab: SettingsTab) -> El {
                         } else {
                             ButtonVariant::Neutral
                         })
-                        .on_press(|st: &mut AppState| st.settings.cvmfs_mode = CvmfsMode::Stream)
+                        .on_press(|st: &mut AppState| {
+                            st.settings.cvmfs_mode = CvmfsMode::Stream;
+                            st.save_settings();
+                        })
                         .build(k)
                         .key("btn-settings-cvmfs-stream"),
                 )
@@ -1315,7 +1584,10 @@ fn settings_tab_content(s: &AppState, k: &Kit, tab: SettingsTab) -> El {
                         } else {
                             ButtonVariant::Neutral
                         })
-                        .on_press(|st: &mut AppState| st.settings.cvmfs_mode = CvmfsMode::Download)
+                        .on_press(|st: &mut AppState| {
+                            st.settings.cvmfs_mode = CvmfsMode::Download;
+                            st.save_settings();
+                        })
                         .build(k)
                         .key("btn-settings-cvmfs-download"),
                 );
@@ -1394,6 +1666,7 @@ fn settings_tab_content(s: &AppState, k: &Kit, tab: SettingsTab) -> El {
                 })
                 .on_press(|st: &mut AppState| {
                     st.settings.auto_check_updates = !st.settings.auto_check_updates;
+                    st.save_settings();
                 })
                 .build(k)
                 .key("btn-settings-toggle-updates"),
@@ -1422,13 +1695,39 @@ fn settings_tab_content(s: &AppState, k: &Kit, tab: SettingsTab) -> El {
                     .color(k.c.text_muted),
                 )
                 .child(
-                    row().gap(space::S2).child(
-                        Button::new("Reset All Settings to Defaults")
-                            .variant(ButtonVariant::Neutral)
-                            .on_press(|st: &mut AppState| st.reset_settings())
-                            .build(k)
-                            .key("btn-settings-reset-all"),
-                    ),
+                    row()
+                        .gap(space::S2)
+                        .child(
+                            Button::new("Refresh Catalog")
+                                .variant(ButtonVariant::Neutral)
+                                .on_press(|st: &mut AppState| st.trigger_catalog_refresh())
+                                .build(k)
+                                .key("btn-settings-refresh-catalog"),
+                        )
+                        .child(
+                            Button::new("Import Legacy Settings…")
+                                .variant(ButtonVariant::Neutral)
+                                .on_press(|_st: &mut AppState, tx: &mut Tx| {
+                                    let options = FileDialogOptions {
+                                        title: "Select Legacy Sciget/Neurodesk Config Folder".into(),
+                                        ..Default::default()
+                                    };
+                                    tx.open_folder(options, |state: &mut AppState, result, tx| {
+                                        if let Ok(Some(path)) = result {
+                                            state.import_legacy_settings_from(&path, tx);
+                                        }
+                                    });
+                                })
+                                .build(k)
+                                .key("btn-settings-import-legacy"),
+                        )
+                        .child(
+                            Button::new("Reset All Settings")
+                                .variant(ButtonVariant::Ghost)
+                                .on_press(|st: &mut AppState| st.reset_settings())
+                                .build(k)
+                                .key("btn-settings-reset-all"),
+                        ),
                 )
         }
     }
@@ -1477,7 +1776,7 @@ fn backend_button(s: &AppState, k: &Kit, kind: BackendKind) -> El {
         } else {
             ButtonVariant::Neutral
         })
-        .on_press(move |st: &mut AppState| st.settings.default_backend = kind)
+        .on_press(move |st: &mut AppState| st.set_default_backend(kind))
         .build(k)
         .key(format!("btn-settings-backend-{kind:?}"))
 }
