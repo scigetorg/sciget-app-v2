@@ -10,7 +10,7 @@ use sciget_core::{
 };
 use sciget_ndappx::GlassInputEvent;
 
-use crate::state::{APP_NAME, AppState, Overlay, SceneWindow};
+use crate::state::{APP_NAME, AppState, Overlay, SceneWindow, UpdateUiStatus};
 use crate::theme::sciget_kit;
 
 fn kit_for_state(s: &AppState, cx: &Cx<AppState>) -> Kit {
@@ -1643,34 +1643,81 @@ fn settings_tab_content(s: &AppState, k: &Kit, tab: SettingsTab) -> El {
                     ),
             ),
 
-        SettingsTab::Updates => row()
-            .w_full()
-            .center_y()
-            .gap(space::S2)
-            .child(
-                text("Automatically check for signed Sciget updates")
-                    .font(type_::BODY)
-                    .color(k.c.text_base),
-            )
-            .child(spacer())
-            .child(
-                Button::new(if s.settings.auto_check_updates {
-                    "Enabled"
-                } else {
-                    "Disabled"
-                })
-                .variant(if s.settings.auto_check_updates {
-                    ButtonVariant::Contrast
-                } else {
-                    ButtonVariant::Neutral
-                })
-                .on_press(|st: &mut AppState| {
-                    st.settings.auto_check_updates = !st.settings.auto_check_updates;
-                    st.save_settings();
-                })
-                .build(k)
-                .key("btn-settings-toggle-updates"),
-            ),
+        SettingsTab::Updates => {
+            let status_text = match &s.update_status {
+                UpdateUiStatus::Idle => format!(
+                    "Current version: v{} • Ed25519 signed manifest verification enabled",
+                    env!("CARGO_PKG_VERSION")
+                ),
+                UpdateUiStatus::Checking => "Checking signed release manifest…".into(),
+                UpdateUiStatus::UpToDate { detail } => detail.clone(),
+                UpdateUiStatus::Available { version, notes, .. } => match notes {
+                    Some(n) => format!("Update v{version} available: {n}"),
+                    None => format!("Signed update v{version} is available"),
+                },
+                UpdateUiStatus::Error(err) => format!("Update check failed: {err}"),
+            };
+
+            let mut actions = row().gap(space::S2).center_y().child(
+                Button::new("Check for Updates Now")
+                    .variant(ButtonVariant::Neutral)
+                    .on_press(|st: &mut AppState| st.trigger_update_check())
+                    .build(k)
+                    .key("btn-settings-check-updates"),
+            );
+            if let UpdateUiStatus::Available { url, .. } = &s.update_status {
+                let dl_url = url.clone();
+                actions = actions.child(
+                    Button::new("Open Release Download")
+                        .variant(ButtonVariant::Contrast)
+                        .on_press(move |_st: &mut AppState, tx: &mut Tx| {
+                            let _ = tx.open_url(&dl_url);
+                        })
+                        .build(k)
+                        .key("btn-settings-open-update-url"),
+                );
+            }
+
+            col()
+                .w_full()
+                .gap(space::S3)
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .gap(space::S2)
+                        .child(
+                            text("Automatically check for signed Sciget updates")
+                                .font(type_::BODY)
+                                .color(k.c.text_base),
+                        )
+                        .child(spacer())
+                        .child(
+                            Button::new(if s.settings.auto_check_updates {
+                                "Enabled"
+                            } else {
+                                "Disabled"
+                            })
+                            .variant(if s.settings.auto_check_updates {
+                                ButtonVariant::Contrast
+                            } else {
+                                ButtonVariant::Neutral
+                            })
+                            .on_press(|st: &mut AppState| {
+                                st.settings.auto_check_updates = !st.settings.auto_check_updates;
+                                st.save_settings();
+                            })
+                            .build(k)
+                            .key("btn-settings-toggle-updates"),
+                        ),
+                )
+                .child(
+                    text(status_text)
+                        .font(k.ty.text_small)
+                        .color(k.c.text_muted),
+                )
+                .child(actions)
+        }
 
         SettingsTab::Advanced => {
             let diag = s.backend_diagnostics();

@@ -179,15 +179,27 @@ fn t2_catalog_launch_favorite_and_quit_guard() {
     assert!(matches!(rt.state.session, Session::Preflight { .. }));
     assert!(rt.find("session-progress-card").is_some());
 
+    // Default `keep_running_in_tray == true`: closing the window hides to tray without quitting.
     let mut close_resp = CloseResponse::Close;
     rt.update(|s: &mut AppState, tx: &mut Tx| close_resp = on_close_request(s, tx));
     rt.frame(0.3);
     assert_eq!(close_resp, CloseResponse::Defer);
-    assert_eq!(rt.state.overlay, Overlay::ConfirmQuit);
+    assert_eq!(rt.state.overlay, Overlay::None);
 
+    // Explicit Quit (Cmd+Q / Quit menu) always guards an active session with ConfirmQuit.
     let mut quit_resp = QuitResponse::Quit;
     rt.update(|s: &mut AppState, tx: &mut Tx| quit_resp = on_quit_request(s, tx));
     assert_eq!(quit_resp, QuitResponse::Defer);
+    assert_eq!(rt.state.overlay, Overlay::ConfirmQuit);
+
+    // With keep_running_in_tray disabled, closing the window also guards with ConfirmQuit.
+    rt.update(|s: &mut AppState, tx: &mut Tx| {
+        s.overlay = Overlay::None;
+        s.settings.keep_running_in_tray = false;
+        close_resp = on_close_request(s, tx);
+    });
+    assert_eq!(close_resp, CloseResponse::Defer);
+    assert_eq!(rt.state.overlay, Overlay::ConfirmQuit);
 }
 
 #[test]
@@ -925,7 +937,10 @@ fn control_coverage_ledger_every_keyed_interactive_control_is_exercised() {
                 SettingsTab::Privacy,
                 &["btn-settings-telemetry-off", "btn-settings-telemetry-on"],
             ),
-            (SettingsTab::Updates, &["btn-settings-toggle-updates"]),
+            (
+                SettingsTab::Updates,
+                &["btn-settings-toggle-updates", "btn-settings-check-updates"],
+            ),
             (
                 SettingsTab::Advanced,
                 &[
@@ -1077,4 +1092,45 @@ fn control_coverage_ledger_every_keyed_interactive_control_is_exercised() {
         uncovered.is_empty(),
         "Control Coverage Ledger FAILED — unexercised keyed interactive controls: {uncovered:?}\nDiscovered: {discovered:?}"
     );
+}
+
+#[test]
+fn t2_tray_menu_and_keep_running_close_behavior() {
+    use rune::tray::TrayItem;
+
+    use crate::shell::{build_tray_menu, sciget_tray_icon, tray_tooltip};
+
+    // Tray icon generates cleanly and menu adapts to Idle vs Running sessions.
+    let _icon = sciget_tray_icon();
+    let idle_menu = build_tray_menu(&Session::Idle);
+    assert!(idle_menu.iter().any(|i| matches!(i, TrayItem::Action { id, .. } if id == "show")));
+    assert!(idle_menu.iter().any(|i| matches!(i, TrayItem::Action { id, .. } if id == "quit")));
+    assert!(!idle_menu.iter().any(|i| matches!(i, TrayItem::Action { id, .. } if id == "open-desktop")));
+
+    let mut running_state = AppState::default_for_scene();
+    SCENES
+        .iter()
+        .find(|&&(n, _)| n == "running-vm")
+        .unwrap()
+        .1(&mut running_state);
+    let running_menu = build_tray_menu(&running_state.session);
+    assert!(
+        running_menu
+            .iter()
+            .any(|i| matches!(i, TrayItem::Action { id, .. } if id == "open-desktop"))
+    );
+    assert!(
+        running_menu
+            .iter()
+            .any(|i| matches!(i, TrayItem::Action { id, .. } if id == "open-jupyter"))
+    );
+    assert!(tray_tooltip(&running_state.session).contains("running"));
+
+    // Keep-running-in-tray defers window close without forcing ConfirmQuit.
+    running_state.settings.keep_running_in_tray = true;
+    let mut tx = Tx::default();
+    let resp = on_close_request(&mut running_state, &mut tx);
+    assert_eq!(resp, CloseResponse::Defer);
+    assert_eq!(running_state.overlay, Overlay::None);
+    assert!(running_state.status_notice.is_some());
 }

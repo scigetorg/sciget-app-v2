@@ -5,6 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+base64.workspace = true
+rune-update = { workspace = true, default-features = false, features = ["runtime", "manifest-sign"] }
 serde_json.workspace = true
 
 [lints]

@@ -8,6 +8,7 @@ license.workspace = true
 log.workspace = true
 rune = { workspace = true, default-features = true, features = ["native-file-dialog"] }
 rune-kit.workspace = true
+rune-notify.workspace = true
 sciget-adapters.workspace = true
 sciget-core.workspace = true
 sciget-ndappx.workspace = true

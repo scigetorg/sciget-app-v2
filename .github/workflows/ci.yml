@@ -48,10 +48,13 @@ jobs:
       - name: Render headless PNG snapshots
         run: |
           cargo run -p sciget-app-v2 -- --scene catalog --snap catalog-${{ matrix.name }}.png --settle
+          cargo run -p sciget-app-v2 -- --scene version-picker --snap version-picker-${{ matrix.name }}.png --settle
           cargo run -p sciget-app-v2 -- --scene running-vm --snap running-vm-${{ matrix.name }}.png --settle
           cargo run -p sciget-app-v2 -- --scene running-vm-gpu-fallback --snap running-vm-gpu-fallback-${{ matrix.name }}.png --settle
           cargo run -p sciget-app-v2 -- --scene settings-resources --snap settings-resources-${{ matrix.name }}.png --settle
           cargo run -p sciget-app-v2 -- --scene settings-storage --snap settings-storage-${{ matrix.name }}.png --settle
+          cargo run -p sciget-app-v2 -- --scene settings-updates --snap settings-updates-${{ matrix.name }}.png --settle
+          cargo run -p sciget-app-v2 -- --scene glass-desktop --snap glass-desktop-${{ matrix.name }}.png --settle
       - name: Upload headless snapshots
         uses: actions/upload-artifact@v4
         with:

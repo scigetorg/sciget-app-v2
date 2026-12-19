@@ -20,6 +20,7 @@ authors = ["SciGet Contributors"]
 [workspace.dependencies]
 rune = { git = "https://github.com/anomalyco/rune", rev = "eb14bfae9493861ab40c76f392642a5830d41011" }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "eb14bfae9493861ab40c76f392642a5830d41011", default-features = false }
+rune-notify = { git = "https://github.com/anomalyco/rune", rev = "eb14bfae9493861ab40c76f392642a5830d41011" }
 rune-update = { git = "https://github.com/anomalyco/rune", rev = "eb14bfae9493861ab40c76f392642a5830d41011" }
 
 serde = { version = "1", features = ["derive"] }

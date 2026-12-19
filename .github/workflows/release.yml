@@ -1,0 +1,251 @@
+name: Release Packaging & Signed Manifest
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (e.g. 0.1.0-alpha.1)"
+        required: false
+        default: "0.1.0-alpha.1"
+      sequence:
+        description: "Monotonic update manifest sequence number"
+        required: false
+        default: "1"
+
+permissions:
+  contents: write
+
+jobs:
+  package-macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target_key: darwin-aarch64
+            arch_label: arm64
+            bundle_ndappx: true
+          - os: macos-15-intel
+            target_key: darwin-x86_64
+            arch_label: x64
+            bundle_ndappx: false
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.1
+      - name: Resolve release version
+        id: ver
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "version=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Build release binary
+        run: cargo build --release -p sciget-app-v2
+      - name: Stage Sciget.app bundle
+        run: |
+          NDAPPX_ARG="none"
+          if [ "${{ matrix.bundle_ndappx }}" = "true" ] && [ -n "${{ vars.NDAPPX_MACOS_ARM64_URL }}" ]; then
+            curl -fsSL "${{ vars.NDAPPX_MACOS_ARM64_URL }}" -o NeurodeskAppX
+            chmod +x NeurodeskAppX
+            NDAPPX_ARG="NeurodeskAppX"
+          fi
+          cargo run -p xtask -- stage-macos-bundle \
+            target/release/sciget-app-v2 \
+            "$NDAPPX_ARG" \
+            dist/Sciget.app \
+            "${{ steps.ver.outputs.version }}"
+      - name: Inside-out Apple code signing (no --deep) & notarization
+        if: env.APPLE_SIGNING_IDENTITY != ''
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_NOTARY_APPLE_ID: ${{ secrets.APPLE_NOTARY_APPLE_ID }}
+          APPLE_NOTARY_TEAM_ID: ${{ secrets.APPLE_NOTARY_TEAM_ID }}
+          APPLE_NOTARY_PASSWORD: ${{ secrets.APPLE_NOTARY_PASSWORD }}
+        run: |
+          HELPER_REL="none"
+          if [ -f dist/Sciget.app/Contents/Helpers/NeurodeskAppX ]; then
+            HELPER_REL="Contents/Helpers/NeurodeskAppX"
+          fi
+          cargo run -p xtask -- sign-macos-inside-out \
+            dist/Sciget.app \
+            "$HELPER_REL" \
+            packaging/macos/ndappx.entitlements.plist \
+            "$APPLE_SIGNING_IDENTITY"
+          if [ -n "$APPLE_NOTARY_APPLE_ID" ]; then
+            ditto -c -k --keepParent dist/Sciget.app dist/Sciget-notary.zip
+            xcrun notarytool submit dist/Sciget-notary.zip \
+              --apple-id "$APPLE_NOTARY_APPLE_ID" \
+              --team-id "$APPLE_NOTARY_TEAM_ID" \
+              --password "$APPLE_NOTARY_PASSWORD" \
+              --wait
+            xcrun stapler staple dist/Sciget.app
+            rm -f dist/Sciget-notary.zip
+          fi
+      - name: Package DMG and tar.zst archive
+        run: |
+          mkdir -p out
+          hdiutil create -volname "Sciget" -srcfolder dist/Sciget.app -ov -format UDZO \
+            "out/Sciget-${{ steps.ver.outputs.version }}-macos-${{ matrix.arch_label }}.dmg"
+          tar --zstd -cf "out/Sciget-${{ matrix.target_key }}.tar.zst" -C dist Sciget.app
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target_key }}
+          path: out/*
+
+  package-windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.1
+      - name: Resolve release version
+        id: ver
+        shell: pwsh
+        run: |
+          $v = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.version }}" } else { "${{ github.ref_name }}".TrimStart("v") }
+          "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+      - name: Build release binary
+        run: cargo build --release -p sciget-app-v2
+      - name: Build NSIS installer & zip archive
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path out | Out-Null
+          $ver = "${{ steps.ver.outputs.version }}"
+          $outExe = "out\Sciget-Setup-$ver-windows-x64.exe"
+          makensis "/DVERSION=$ver" "/DAPP_BIN=target\release\sciget-app-v2.exe" "/DOUT_FILE=$outExe" packaging\windows\installer.nsi
+          Compress-Archive -Path target\release\sciget-app-v2.exe -DestinationPath "out\Sciget-windows-x86_64.zip" -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-x86_64
+          path: out/*
+
+  package-linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target_key: linux-x86_64
+            deb_arch: amd64
+            build_rpm: true
+          - os: ubuntu-24.04-arm
+            target_key: linux-aarch64
+            deb_arch: arm64
+            build_rpm: false
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux build & packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev rpm zstd
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.1
+      - name: Resolve release version
+        id: ver
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "version=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Build release binary
+        run: cargo build --release -p sciget-app-v2
+      - name: Build .deb, .rpm, and .tar.zst packages
+        run: |
+          mkdir -p out
+          VER="${{ steps.ver.outputs.version }}"
+          ./packaging/linux/build-deb.sh \
+            "$VER" \
+            "${{ matrix.deb_arch }}" \
+            target/release/sciget-app-v2 \
+            "out/sciget-app-v2_${VER}_${{ matrix.deb_arch }}.deb"
+
+          if [ "${{ matrix.build_rpm }}" = "true" ]; then
+            RPM_VER="$(echo "$VER" | cut -d- -f1)"
+            rpmbuild -bb packaging/linux/sciget-app-v2.spec \
+              --define "_topdir $PWD/rpmbuild" \
+              --define "_version $RPM_VER" \
+              --define "_app_bin $PWD/target/release/sciget-app-v2" \
+              --define "_desktop_file $PWD/packaging/linux/org.sciget.desktop.desktop"
+            cp rpmbuild/RPMS/*/*.rpm out/
+          fi
+
+          tar --zstd -cf "out/Sciget-${{ matrix.target_key }}.tar.zst" \
+            -C target/release sciget-app-v2
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target_key }}
+          path: out/*
+
+  sign-update-manifest:
+    needs: [package-macos, package-windows, package-linux]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.1
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist-artifacts
+      - name: Resolve release metadata
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "version=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
+            echo "sequence=${{ inputs.sequence }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+            echo "sequence=${{ github.run_number }}" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Generate Ed25519-signed latest.json manifest & SHA256SUMS
+        env:
+          SCIGET_UPDATE_SIGNING_KEY: ${{ secrets.SCIGET_UPDATE_SIGNING_KEY }}
+        run: |
+          mkdir -p release-bundle
+          find dist-artifacts -type f -exec cp {} release-bundle/ \;
+          BASE_URL="https://github.com/${{ github.repository }}/releases/download/v${{ steps.meta.outputs.version }}"
+
+          TARGET_ARGS=()
+          for pair in \
+            "darwin-aarch64:Sciget-darwin-aarch64.tar.zst" \
+            "darwin-x86_64:Sciget-darwin-x86_64.tar.zst" \
+            "windows-x86_64:Sciget-windows-x86_64.zip" \
+            "linux-x86_64:Sciget-linux-x86_64.tar.zst" \
+            "linux-aarch64:Sciget-linux-aarch64.tar.zst"; do
+            KEY="${pair%%:*}"
+            FILE="release-bundle/${pair##*:}"
+            if [ -f "$FILE" ]; then
+              TARGET_ARGS+=(--target "${KEY}=${FILE}=${BASE_URL}/${pair##*:}")
+            fi
+          done
+
+          cargo run -p xtask -- sign-manifest \
+            --version "${{ steps.meta.outputs.version }}" \
+            --sequence "${{ steps.meta.outputs.sequence }}" \
+            --out release-bundle/latest.json \
+            "${TARGET_ARGS[@]}"
+
+          (cd release-bundle && sha256sum * > SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle
+          path: release-bundle/*

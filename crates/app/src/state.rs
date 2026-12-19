@@ -26,13 +26,32 @@ use semver::Version;
 
 use crate::glass_host::GlassHost;
 use crate::jupyter_host::JupyterHost;
-use crate::runner::{EffectRunner, fetch_release_tags_async, refresh_catalog_async};
+use crate::runner::{
+    EffectRunner, check_for_updates_async, fetch_release_tags_async, refresh_catalog_async,
+};
+use crate::shell::{TrayHost, post_session_ready_notification};
 
 pub const APP_ID: &str = "org.sciget.desktop";
 pub const APP_NAME: &str = "Sciget";
 const MAX_LOG_LINES: usize = 200;
 const PREFS_SETTINGS_KEY: &str = "settings_v1";
 const PREFS_TELEMETRY_ID_KEY: &str = "anon_telemetry_id";
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum UpdateUiStatus {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate {
+        detail: String,
+    },
+    Available {
+        version: String,
+        url: String,
+        notes: Option<String>,
+    },
+    Error(String),
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SceneWindow {
@@ -108,6 +127,8 @@ pub struct AppState {
     pub log_lines: Vec<String>,
     pub jupyter_host: JupyterHost,
     pub glass_host: GlassHost,
+    pub tray_host: TrayHost,
+    pub update_status: UpdateUiStatus,
     pub runner: Option<Arc<EffectRunner>>,
     pub app_handle: Option<AppHandle<AppState>>,
     pub pending_quit_cleanup: Rc<RefCell<Option<QuitCleanup>>>,
@@ -157,6 +178,8 @@ impl AppState {
             log_lines: vec!["Sciget App v2 initialized".into()],
             jupyter_host: JupyterHost::default(),
             glass_host: GlassHost::default(),
+            tray_host: TrayHost::default(),
+            update_status: UpdateUiStatus::Idle,
             runner: None,
             app_handle: None,
             pending_quit_cleanup: Rc::new(RefCell::new(None)),
@@ -203,6 +226,17 @@ impl AppState {
     pub fn save_settings(&self) {
         if let Ok(raw) = serde_json::to_string(&self.settings) {
             let _ = self.prefs.borrow_mut().set(PREFS_SETTINGS_KEY, &raw);
+        }
+    }
+
+    pub fn trigger_update_check(&mut self) {
+        if let Some(ref handle) = self.app_handle {
+            self.update_status = UpdateUiStatus::Checking;
+            check_for_updates_async(handle.clone());
+        } else {
+            self.update_status = UpdateUiStatus::UpToDate {
+                detail: format!("v{} (headless check complete)", env!("CARGO_PKG_VERSION")),
+            };
         }
     }
 
@@ -397,6 +431,7 @@ impl AppState {
 
     pub fn dispatch_with_tx(&mut self, event: Event, tx: &mut Tx) -> Vec<Effect> {
         let effects = step(&mut self.session, event);
+        self.tray_host.sync_session(&self.session);
         self.execute_effects(&effects, tx);
         effects
     }
@@ -455,6 +490,7 @@ impl AppState {
                 Effect::NotifySessionReady { app_title } => {
                     self.push_log(format!("{app_title} is ready"));
                     self.status_notice = Some(format!("{app_title} is ready"));
+                    post_session_ready_notification(app_title);
                     self.record_telemetry_event("session_started", "ready");
                 }
                 Effect::FinishAppQuit => {

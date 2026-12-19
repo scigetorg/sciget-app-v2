@@ -5,7 +5,9 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+base64.workspace = true
 log.workspace = true
+rune-update = { workspace = true, default-features = false, features = ["runtime", "ed25519"] }
 sciget-core.workspace = true
 sciget-ndappx.workspace = true
 sciget-webview.workspace = true
@@ -16,6 +18,9 @@ thiserror.workspace = true
 ureq.workspace = true
 url.workspace = true
 uuid.workspace = true
+
+[dev-dependencies]
+rune-update = { workspace = true, default-features = false, features = ["runtime", "manifest-sign"] }
 
 [lints]
 workspace = true
