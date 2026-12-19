@@ -1,5 +1,16 @@
 //! Signed update checks backed by `rune-update`'s canonical `schema: 1` Ed25519 manifest trust
 //! policy (`TrustPolicy::verify_target`) and monotonic sequence anti-rollback checks.
+//!
+//! Security invariants:
+//! - Release builds read Ed25519 trust keys exclusively from compile-time `option_env!`
+//!   (`SCIGET_UPDATE_PUBKEY` / `SCIGET_UPDATE_PUBKEY_NEXT`) so process-environment tampering
+//!   cannot hijack the trust root or update feed.
+//! - Runtime env overrides are permitted only in debug builds (`cfg(debug_assertions)`).
+//! - Manifests must match `UPDATE_APP_ID`, `UPDATE_ARTIFACT_ID`, and `UPDATE_CHANNEL`.
+//! - Because `rune-update`'s Ed25519 signature covers `(app, artifact, channel, sequence, version,
+//!   target_key, size, sha256)` and NOT `url` or `notes`, the download URL is pinned to the
+//!   official GitHub release prefix derived from the signed `version` and unsigned `notes` are
+//!   never surfaced to the UI.
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -14,24 +25,98 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use url::Url;
 
-/// Serializable mirror of `rune_update::trust::SequenceState` for persisting monotonic
-/// anti-rollback state in app preferences across update checks and restarts.
+/// Rolling release feed URL that resolves even for prereleases (`0.1.0-alpha.*`).
+pub const DEFAULT_UPDATE_FEED_URL: &str =
+    "https://github.com/scigetorg/sciget-app-v2/releases/download/update-feed/latest.json";
+pub const RELEASE_DOWNLOAD_BASE_URL: &str =
+    "https://github.com/scigetorg/sciget-app-v2/releases/download/";
+pub const RELEASE_TAG_BASE_URL: &str = "https://github.com/scigetorg/sciget-app-v2/releases/tag/";
+pub const UPDATE_APP_ID: &str = "sciget-app-v2";
+pub const UPDATE_ARTIFACT_ID: &str = "desktop";
+pub const UPDATE_CHANNEL: &str = "stable";
+const MAX_MANIFEST_BYTES: usize = 256 * 1024;
+
+/// Compile-time baked Ed25519 verifying public keys (primary + rotation slot).
+const COMPILED_UPDATE_PUBKEY_PRIMARY: Option<&str> = option_env!("SCIGET_UPDATE_PUBKEY");
+const COMPILED_UPDATE_PUBKEY_NEXT: Option<&str> = option_env!("SCIGET_UPDATE_PUBKEY_NEXT");
+
+/// Returns the trusted Ed25519 public keys active for this build.
+///
+/// In release builds, only compile-time baked keys are returned (never runtime env vars).
+/// In debug builds, `SCIGET_UPDATE_PUBKEY` may also be supplied at runtime for local testing.
+pub fn configured_update_pubkeys() -> Vec<String> {
+    let mut keys: Vec<String> = [COMPILED_UPDATE_PUBKEY_PRIMARY, COMPILED_UPDATE_PUBKEY_NEXT]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+
+    #[cfg(debug_assertions)]
+    if keys.is_empty()
+        && let Ok(raw) = std::env::var("SCIGET_UPDATE_PUBKEY")
+    {
+        for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            keys.push(part.to_owned());
+        }
+    }
+
+    keys
+}
+
+/// Returns the update manifest feed URL for this build.
+///
+/// Release builds always use `DEFAULT_UPDATE_FEED_URL`; debug builds allow overriding via
+/// `SCIGET_UPDATE_FEED_URL` for local loopback testing.
+pub fn configured_update_feed_url() -> String {
+    #[cfg(debug_assertions)]
+    if let Ok(raw) = std::env::var("SCIGET_UPDATE_FEED_URL")
+        && !raw.trim().is_empty()
+    {
+        return raw.trim().to_owned();
+    }
+    DEFAULT_UPDATE_FEED_URL.to_owned()
+}
+
+/// Returns `true` when running from a system-managed Linux package (`/usr/bin/sciget-app-v2`),
+/// where updates should be applied via `apt` / `dnf` rather than direct binary download.
+pub fn is_system_packaged_linux() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        std::env::current_exe()
+            .ok()
+            .is_some_and(|p| p == std::path::Path::new("/usr/bin/sciget-app-v2"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Serializable mirror of `rune_update::trust::SequenceState`, keyed by update channel so
+/// cross-channel manifests cannot pollute the stable anti-rollback counter.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersistedUpdateSequence {
+    #[serde(default = "default_channel")]
+    pub channel: String,
     pub last_sequence: u64,
     pub last_digest: String,
 }
 
-impl From<&SequenceState> for PersistedUpdateSequence {
-    fn from(s: &SequenceState) -> Self {
-        Self {
-            last_sequence: s.last_sequence,
-            last_digest: s.last_digest.clone(),
-        }
-    }
+fn default_channel() -> String {
+    UPDATE_CHANNEL.to_owned()
 }
 
 impl PersistedUpdateSequence {
+    pub fn from_state(channel: impl Into<String>, state: &SequenceState) -> Self {
+        Self {
+            channel: channel.into(),
+            last_sequence: state.last_sequence,
+            last_digest: state.last_digest.clone(),
+        }
+    }
+
     pub fn to_sequence_state(&self) -> SequenceState {
         SequenceState {
             last_sequence: self.last_sequence,
@@ -40,16 +125,9 @@ impl PersistedUpdateSequence {
     }
 }
 
-pub const DEFAULT_UPDATE_FEED_URL: &str =
-    "https://github.com/scigetorg/sciget-app-v2/releases/latest/download/latest.json";
-pub const UPDATE_APP_ID: &str = "sciget-app-v2";
-pub const UPDATE_ARTIFACT_ID: &str = "desktop";
-pub const UPDATE_CHANNEL: &str = "stable";
-const MAX_MANIFEST_BYTES: usize = 256 * 1024;
-
 #[derive(Debug, Error)]
 pub enum UpdateCheckError {
-    #[error("update URL must be https (or loopback http for tests): {0}")]
+    #[error("update URL rejected by trust policy: {0}")]
     InvalidUrl(String),
     #[error("failed to fetch update manifest: {0}")]
     Network(String),
@@ -73,10 +151,12 @@ pub enum UpdateCheckOutcome {
     Available {
         version: String,
         sequence: u64,
-        url: String,
+        /// Trusted release page URL derived strictly from the cryptographically signed `version`.
+        release_page_url: String,
+        /// Pinned download URL verified to sit under `RELEASE_DOWNLOAD_BASE_URL` for `v{version}`.
+        download_url: String,
         sha256_hex: String,
         size: u64,
-        notes: Option<String>,
     },
 }
 
@@ -93,7 +173,6 @@ struct ManifestV1 {
 #[derive(Debug, Deserialize)]
 struct ReleaseV1 {
     version: String,
-    notes: Option<String>,
     targets: BTreeMap<String, TargetV1>,
 }
 
@@ -120,6 +199,11 @@ pub fn current_target_key() -> &'static str {
 
 /// Decodes standard-base64 32-byte Ed25519 verifying public keys.
 pub fn decode_ed25519_public_keys(keys_b64: &[&str]) -> Result<Vec<[u8; 32]>, UpdateCheckError> {
+    if keys_b64.is_empty() {
+        return Err(UpdateCheckError::Verification(
+            "no trusted Ed25519 public keys configured".into(),
+        ));
+    }
     let mut out = Vec::with_capacity(keys_b64.len());
     for raw in keys_b64 {
         let bytes = STANDARD
@@ -145,6 +229,9 @@ pub fn verify_signed_manifest(
     target_key: &str,
     previous_sequence: Option<&SequenceState>,
 ) -> Result<(UpdateCheckOutcome, Option<SequenceState>), UpdateCheckError> {
+    if manifest_json.len() > MAX_MANIFEST_BYTES {
+        return Err(UpdateCheckError::TooLarge);
+    }
     let doc: ManifestV1 = serde_json::from_str(manifest_json)
         .map_err(|e| UpdateCheckError::Malformed(e.to_string()))?;
     if doc.schema != 1 {
@@ -159,13 +246,18 @@ pub fn verify_signed_manifest(
             doc.app, doc.artifact
         )));
     }
+    if doc.channel != UPDATE_CHANNEL {
+        return Err(UpdateCheckError::Verification(format!(
+            "manifest channel mismatch: got '{}', expected '{UPDATE_CHANNEL}'",
+            doc.channel
+        )));
+    }
 
     let target = doc
         .release
         .targets
         .get(target_key)
         .ok_or_else(|| UpdateCheckError::TargetMissing(target_key.to_owned()))?;
-    validate_update_url(&target.url)?;
 
     let sha256_hex = target
         .sha256
@@ -193,6 +285,8 @@ pub fn verify_signed_manifest(
         checksum,
     };
 
+    // Cryptographically verify the 10-field canonical Ed25519 signature and monotonic sequence
+    // BEFORE trusting `version` or pinning the download URL.
     let next_seq = policy
         .verify_target(meta, target.signature.as_deref(), previous_sequence)
         .map_err(|e| UpdateCheckError::Verification(e.to_string()))?;
@@ -202,15 +296,19 @@ pub fn verify_signed_manifest(
     let offered = Version::parse(&doc.release.version)
         .map_err(|_| UpdateCheckError::InvalidVersion(doc.release.version.clone()))?;
 
+    // Pin target.url strictly to the official GitHub releases download path for the SIGNED version.
+    validate_pinned_download_url(&target.url, &doc.release.version)?;
+
     if offered > cur {
+        let release_page_url = format!("{RELEASE_TAG_BASE_URL}v{}", doc.release.version);
         Ok((
             UpdateCheckOutcome::Available {
                 version: doc.release.version,
                 sequence: doc.sequence,
-                url: target.url.clone(),
+                release_page_url,
+                download_url: target.url.clone(),
                 sha256_hex: checksum.to_hex(),
                 size: target.size,
-                notes: doc.release.notes,
             },
             next_seq,
         ))
@@ -224,7 +322,8 @@ pub fn verify_signed_manifest(
     }
 }
 
-/// Fetches a signed `latest.json` manifest over HTTPS (or loopback HTTP for tests) and verifies it.
+/// Fetches a signed `latest.json` manifest over HTTPS (with HTTPS-only redirect enforcement)
+/// and verifies it. Loopback HTTP is accepted only in debug/test builds.
 pub fn check_for_updates(
     feed_url: &str,
     trusted_pubkeys_b64: &[&str],
@@ -232,8 +331,9 @@ pub fn check_for_updates(
     target_key: &str,
     previous_sequence: Option<&SequenceState>,
 ) -> Result<(UpdateCheckOutcome, Option<SequenceState>), UpdateCheckError> {
-    validate_update_url(feed_url)?;
+    let is_loopback_http = validate_feed_url(feed_url)?;
     let config = ureq::Agent::config_builder()
+        .https_only(!is_loopback_http)
         .max_redirects(5)
         .timeout_global(Some(Duration::from_secs(10)))
         .build();
@@ -263,12 +363,37 @@ pub fn check_for_updates(
     )
 }
 
-fn validate_update_url(raw: &str) -> Result<(), UpdateCheckError> {
+fn validate_feed_url(raw: &str) -> Result<bool, UpdateCheckError> {
     let parsed = Url::parse(raw).map_err(|_| UpdateCheckError::InvalidUrl(raw.to_owned()))?;
-    let ok = parsed.scheme() == "https"
-        || (parsed.scheme() == "http"
-            && matches!(parsed.host_str(), Some("127.0.0.1" | "localhost")));
-    if !ok {
+    if parsed.scheme() == "https" {
+        return Ok(false);
+    }
+    #[cfg(debug_assertions)]
+    if parsed.scheme() == "http" && matches!(parsed.host_str(), Some("127.0.0.1" | "localhost")) {
+        return Ok(true);
+    }
+    Err(UpdateCheckError::InvalidUrl(raw.to_owned()))
+}
+
+/// Ensures `target.url` cannot be hijacked to an arbitrary origin or mismatched tag, since
+/// `rune-update`'s Ed25519 signature covers `version` + `sha256` + `size` rather than `url`.
+fn validate_pinned_download_url(raw: &str, signed_version: &str) -> Result<(), UpdateCheckError> {
+    let parsed = Url::parse(raw).map_err(|_| UpdateCheckError::InvalidUrl(raw.to_owned()))?;
+    if parsed.scheme() != "https" || parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(UpdateCheckError::InvalidUrl(raw.to_owned()));
+    }
+    let expected_prefix = format!("{RELEASE_DOWNLOAD_BASE_URL}v{signed_version}/");
+    if !raw.starts_with(&expected_prefix) {
+        return Err(UpdateCheckError::InvalidUrl(format!(
+            "download URL must begin with '{expected_prefix}', got '{raw}'"
+        )));
+    }
+    let filename = &raw[expected_prefix.len()..];
+    if filename.is_empty()
+        || filename.contains('/')
+        || filename.contains('\\')
+        || filename.contains("..")
+    {
         return Err(UpdateCheckError::InvalidUrl(raw.to_owned()));
     }
     Ok(())
@@ -283,36 +408,60 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn signed_manifest_verifies_updates_and_rejects_tampering_or_rollback() {
-        let kp = generate_keypair().expect("generate Ed25519 keypair");
-        let pub_b64 = kp.public_key_base64();
-        let payload = b"fake-signed-sciget-tar-zst-payload";
-        let checksum = sha256_checksum(payload);
-
-        let manifest = build_and_sign_manifest(
+    #[allow(clippy::too_many_arguments)]
+    fn make_manifest(
+        kp: Option<&rune_update::packaging::Ed25519Keypair>,
+        app: &str,
+        artifact: &str,
+        channel: &str,
+        sequence: u64,
+        version: &str,
+        url: &str,
+        payload: &[u8],
+    ) -> String {
+        build_and_sign_manifest(
             &ManifestBuildInput {
-                app: UPDATE_APP_ID.into(),
-                artifact: UPDATE_ARTIFACT_ID.into(),
-                channel: UPDATE_CHANNEL.into(),
-                sequence: 5,
-                version: "0.2.0".into(),
+                app: app.into(),
+                artifact: artifact.into(),
+                channel: channel.into(),
+                sequence,
+                version: version.into(),
                 rollout_percent: 100,
                 required: false,
-                notes: Some("Integrated Glass desktop release".into()),
+                notes: Some("Unsigned release note".into()),
                 targets: vec![TargetArtifactInput {
                     target_key: "linux-x86_64".into(),
-                    url: "https://github.com/scigetorg/sciget-app-v2/releases/download/v0.2.0/sciget-linux-x86_64.tar.zst".into(),
+                    url: url.into(),
                     size: payload.len() as u64,
-                    checksum,
+                    checksum: sha256_checksum(payload),
                     patches: Vec::new(),
                 }],
             },
-            Some(kp.secret_key()),
+            kp.map(|k| k.secret_key()),
         )
-        .expect("sign manifest");
+        .expect("build manifest")
+    }
 
-        // Newer version passes Ed25519 verification and reports Available.
+    #[test]
+    fn signed_manifest_verifies_updates_and_rejects_tampering_rollback_and_equivocation() {
+        let kp = generate_keypair().expect("generate Ed25519 keypair");
+        let pub_b64 = kp.public_key_base64();
+        let payload = b"fake-signed-sciget-tar-zst-payload";
+        let valid_url =
+            "https://github.com/scigetorg/sciget-app-v2/releases/download/v0.2.0/Sciget-linux-x86_64.tar.zst";
+
+        let manifest = make_manifest(
+            Some(&kp),
+            UPDATE_APP_ID,
+            UPDATE_ARTIFACT_ID,
+            UPDATE_CHANNEL,
+            5,
+            "0.2.0",
+            valid_url,
+            payload,
+        );
+
+        // Newer version passes Ed25519 verification and pins release_page_url & download_url.
         let (outcome, seq) = verify_signed_manifest(
             &manifest,
             &[pub_b64.as_str()],
@@ -323,17 +472,26 @@ mod tests {
         .expect("verify valid manifest");
         match outcome {
             UpdateCheckOutcome::Available {
-                version, sequence, ..
+                version,
+                sequence,
+                release_page_url,
+                download_url,
+                ..
             } => {
                 assert_eq!(version, "0.2.0");
                 assert_eq!(sequence, 5);
+                assert_eq!(
+                    release_page_url,
+                    "https://github.com/scigetorg/sciget-app-v2/releases/tag/v0.2.0"
+                );
+                assert_eq!(download_url, valid_url);
             }
             other => panic!("expected Available, got {other:?}"),
         }
         let seq = seq.expect("monotonic sequence state");
         assert_eq!(seq.last_sequence, 5);
 
-        // Same version reports UpToDate.
+        // Same version + same sequence + same digest reports UpToDate.
         let (up_to_date, _) = verify_signed_manifest(
             &manifest,
             &[pub_b64.as_str()],
@@ -343,6 +501,28 @@ mod tests {
         )
         .expect("same version ok");
         assert!(matches!(up_to_date, UpdateCheckOutcome::UpToDate { .. }));
+
+        // Equivocation (same sequence 5, different payload digest) is rejected!
+        let equiv_manifest = make_manifest(
+            Some(&kp),
+            UPDATE_APP_ID,
+            UPDATE_ARTIFACT_ID,
+            UPDATE_CHANNEL,
+            5,
+            "0.2.0",
+            valid_url,
+            b"different-payload-bytes-at-same-sequence",
+        );
+        assert!(matches!(
+            verify_signed_manifest(
+                &equiv_manifest,
+                &[pub_b64.as_str()],
+                "0.1.0",
+                "linux-x86_64",
+                Some(&seq),
+            ),
+            Err(UpdateCheckError::Verification(_))
+        ));
 
         // Tampering with size breaks canonical Ed25519 signature verification.
         let tampered = manifest.replace(
@@ -354,28 +534,17 @@ mod tests {
             Err(UpdateCheckError::Verification(_))
         ));
 
-        // Sequence rollback (sequence 4 after 5) is strictly rejected even with a valid signature!
-        let rollback_manifest = build_and_sign_manifest(
-            &ManifestBuildInput {
-                app: UPDATE_APP_ID.into(),
-                artifact: UPDATE_ARTIFACT_ID.into(),
-                channel: UPDATE_CHANNEL.into(),
-                sequence: 4,
-                version: "0.3.0".into(),
-                rollout_percent: 100,
-                required: false,
-                notes: None,
-                targets: vec![TargetArtifactInput {
-                    target_key: "linux-x86_64".into(),
-                    url: "https://github.com/scigetorg/sciget-app-v2/releases/download/v0.3.0/sciget-linux-x86_64.tar.zst".into(),
-                    size: payload.len() as u64,
-                    checksum,
-                    patches: Vec::new(),
-                }],
-            },
-            Some(kp.secret_key()),
-        )
-        .expect("sign rollback manifest");
+        // Sequence rollback (sequence 4 after 5) is strictly rejected even with a valid signature.
+        let rollback_manifest = make_manifest(
+            Some(&kp),
+            UPDATE_APP_ID,
+            UPDATE_ARTIFACT_ID,
+            UPDATE_CHANNEL,
+            4,
+            "0.3.0",
+            "https://github.com/scigetorg/sciget-app-v2/releases/download/v0.3.0/Sciget-linux-x86_64.tar.zst",
+            payload,
+        );
         assert!(matches!(
             verify_signed_manifest(
                 &rollback_manifest,
@@ -385,6 +554,132 @@ mod tests {
                 Some(&seq),
             ),
             Err(UpdateCheckError::Verification(_))
+        ));
+    }
+
+    #[test]
+    fn manifest_rejects_url_hijack_channel_mismatch_wrong_key_unsigned_and_oversized() {
+        let kp = generate_keypair().expect("kp1");
+        let other_kp = generate_keypair().expect("kp2");
+        let pub_b64 = kp.public_key_base64();
+        let other_pub_b64 = other_kp.public_key_base64();
+        let payload = b"sciget-binary";
+        let good_url =
+            "https://github.com/scigetorg/sciget-app-v2/releases/download/v0.2.0/Sciget-linux-x86_64.tar.zst";
+
+        // C2: Attacker replaces target.url in signed manifest with an evil HTTPS origin.
+        let evil_url_manifest = make_manifest(
+            Some(&kp),
+            UPDATE_APP_ID,
+            UPDATE_ARTIFACT_ID,
+            UPDATE_CHANNEL,
+            1,
+            "0.2.0",
+            "https://evil.example/Sciget-linux-x86_64.tar.zst",
+            payload,
+        );
+        assert!(matches!(
+            verify_signed_manifest(&evil_url_manifest, &[pub_b64.as_str()], "0.1.0", "linux-x86_64", None),
+            Err(UpdateCheckError::InvalidUrl(_))
+        ));
+
+        // C2: Attacker points target.url to a different version tag than the signed version.
+        let wrong_tag_url = make_manifest(
+            Some(&kp),
+            UPDATE_APP_ID,
+            UPDATE_ARTIFACT_ID,
+            UPDATE_CHANNEL,
+            1,
+            "0.2.0",
+            "https://github.com/scigetorg/sciget-app-v2/releases/download/v0.1.0/Sciget-linux-x86_64.tar.zst",
+            payload,
+        );
+        assert!(matches!(
+            verify_signed_manifest(&wrong_tag_url, &[pub_b64.as_str()], "0.1.0", "linux-x86_64", None),
+            Err(UpdateCheckError::InvalidUrl(_))
+        ));
+
+        // M1: Channel mismatch (beta on stable client) is rejected.
+        let beta_manifest = make_manifest(
+            Some(&kp),
+            UPDATE_APP_ID,
+            UPDATE_ARTIFACT_ID,
+            "beta",
+            99,
+            "0.2.0",
+            good_url,
+            payload,
+        );
+        assert!(matches!(
+            verify_signed_manifest(&beta_manifest, &[pub_b64.as_str()], "0.1.0", "linux-x86_64", None),
+            Err(UpdateCheckError::Verification(_))
+        ));
+
+        // App/artifact identity mismatch is rejected.
+        let wrong_app = make_manifest(
+            Some(&kp),
+            "other-app",
+            UPDATE_ARTIFACT_ID,
+            UPDATE_CHANNEL,
+            1,
+            "0.2.0",
+            good_url,
+            payload,
+        );
+        assert!(matches!(
+            verify_signed_manifest(&wrong_app, &[pub_b64.as_str()], "0.1.0", "linux-x86_64", None),
+            Err(UpdateCheckError::Verification(_))
+        ));
+
+        // Unsigned manifest is rejected (SignatureMode::Required).
+        let unsigned = make_manifest(
+            None,
+            UPDATE_APP_ID,
+            UPDATE_ARTIFACT_ID,
+            UPDATE_CHANNEL,
+            1,
+            "0.2.0",
+            good_url,
+            payload,
+        );
+        assert!(matches!(
+            verify_signed_manifest(&unsigned, &[pub_b64.as_str()], "0.1.0", "linux-x86_64", None),
+            Err(UpdateCheckError::Verification(_))
+        ));
+
+        // Wrong verifying key is rejected.
+        let valid = make_manifest(
+            Some(&kp),
+            UPDATE_APP_ID,
+            UPDATE_ARTIFACT_ID,
+            UPDATE_CHANNEL,
+            1,
+            "0.2.0",
+            good_url,
+            payload,
+        );
+        assert!(matches!(
+            verify_signed_manifest(&valid, &[other_pub_b64.as_str()], "0.1.0", "linux-x86_64", None),
+            Err(UpdateCheckError::Verification(_))
+        ));
+
+        // Missing target key returns TargetMissing.
+        assert!(matches!(
+            verify_signed_manifest(&valid, &[pub_b64.as_str()], "0.1.0", "darwin-aarch64", None),
+            Err(UpdateCheckError::TargetMissing(_))
+        ));
+
+        // Non-HTTPS remote feed URL is rejected.
+        assert!(matches!(
+            validate_feed_url("http://example.com/latest.json"),
+            Err(UpdateCheckError::InvalidUrl(_))
+        ));
+
+        // Oversized manifest body is rejected.
+        let huge = " ".repeat(MAX_MANIFEST_BYTES + 1);
+        assert!(matches!(
+            verify_signed_manifest(&huge, &[pub_b64.as_str()], "0.1.0", "linux-x86_64", None),
+            Err(UpdateCheckError::TooLarge)
         ));
     }
 }

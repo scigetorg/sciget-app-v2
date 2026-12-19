@@ -2,8 +2,9 @@
 //!
 //! Gated behind `SCIGET_RUN_T5_KVM=1` (run nightly on `ubuntu-latest` with `/dev/kvm` via
 //! `.github/workflows/nightly-kvm.yml`). Spawns a real `NeurodeskAppX --headless` binary,
-//! pulls an image, boots a real KVM guest, verifies Jupyter readiness + guest screenshot
-//! (+ Option 5A `ndappx-glass-v1` framebuffer if advertised), and shuts down cleanly.
+//! pulls an image, boots a real KVM guest, verifies live HTTP Jupyter readiness + VM diagnostics
+//! (and optional Option 5A Glass stream), retries 504 shutdown once with full stderr/log output
+//! on failure, and guarantees VM teardown on panic.
 
 use std::collections::BTreeMap;
 use std::net::TcpListener;
@@ -11,7 +12,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use sciget_ndappx::{
-    CreateVmRequest, CvmfsConfig, DEFAULT_READY_TIMEOUT, DisplayConfig, GlassBridge,
+    ClientError, CreateVmRequest, CvmfsConfig, DEFAULT_READY_TIMEOUT, DisplayConfig, GlassBridge,
     GlassServerMessage, HomeConfig, JupyterRequestConfig, NdappxSupervisor, NetworkConfig,
     OperationState, PullRequest, SpawnConfig, StorageConfig, TcpGlassClient,
 };
@@ -23,8 +24,27 @@ fn allocate_loopback_port() -> u16 {
     port
 }
 
+struct T5CleanupGuard {
+    sup: Option<NdappxSupervisor>,
+    vm_id: Option<String>,
+    root: PathBuf,
+}
+
+impl Drop for T5CleanupGuard {
+    fn drop(&mut self) {
+        if let Some(sup) = self.sup.take() {
+            if let Some(ref vm_id) = self.vm_id {
+                let client = sup.client_with_poll_interval(Duration::from_millis(500));
+                let _ = client.stop_vm(vm_id, 60);
+            }
+            let _ = sup.shutdown_gracefully(120);
+        }
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
 #[test]
-fn t5_real_kvm_vm_boot_jupyter_screenshot_and_shutdown() {
+fn t5_real_kvm_vm_boot_jupyter_diagnostics_and_shutdown() {
     if std::env::var("SCIGET_RUN_T5_KVM").as_deref() != Ok("1") {
         eprintln!("Skipping T5 real-VM KVM test (set SCIGET_RUN_T5_KVM=1 to run)");
         return;
@@ -57,10 +77,25 @@ fn t5_real_kvm_vm_boot_jupyter_screenshot_and_shutdown() {
     })
     .expect("spawn real NeurodeskAppX --headless");
 
-    let client = sup.client_with_poll_interval(Duration::from_millis(500));
+    let mut guard = T5CleanupGuard {
+        sup: Some(sup),
+        vm_id: None,
+        root,
+    };
+
+    let client = guard
+        .sup
+        .as_ref()
+        .unwrap()
+        .client_with_poll_interval(Duration::from_millis(500));
 
     let info = client.info().expect("GET /v1/info");
     assert_eq!(info.protocol, "ndappx");
+    assert!(
+        info.capabilities.jupyter_first,
+        "NeurodeskAppX must advertise capabilities.jupyter_first before sending VMRequest.jupyter: {:?}",
+        info.capabilities
+    );
     let virt = client.virtualization().expect("GET /v1/virtualization");
     assert!(
         virt.accessible,
@@ -146,18 +181,48 @@ fn t5_real_kvm_vm_boot_jupyter_screenshot_and_shutdown() {
         .map(ToOwned::to_owned)
         .or(vm_done.resource_id)
         .expect("vm_id in create_vm response");
+    guard.vm_id = Some(vm_id.clone());
 
-    let jup_url = vm_done
+    let jupyter_obj = vm_done
         .result
         .as_ref()
         .and_then(|v| v.get("jupyter"))
-        .and_then(|v| v.get("url"))
+        .expect("jupyter object in create_vm response");
+    let jup_url = jupyter_obj
+        .get("url")
         .and_then(|v| v.as_str())
         .expect("jupyter.url in create_vm response");
     assert!(jup_url.starts_with("http://127.0.0.1:"));
 
+    // Probe the live JupyterLab endpoint over loopback HTTP (never logging the token).
+    let jup_token = jupyter_obj.get("token").and_then(|v| v.as_str());
+    let agent = ureq::Agent::new_with_config(
+        ureq::Agent::config_builder()
+            .max_redirects(0)
+            .timeout_global(Some(Duration::from_secs(15)))
+            .build(),
+    );
+    let mut req = agent.get(jup_url);
+    if let Some(tok) = jup_token {
+        req = req.header("Authorization", &format!("token {tok}"));
+    }
+    let resp = req
+        .call()
+        .expect("live loopback HTTP probe to JupyterLab endpoint");
+    assert!(
+        resp.status().is_success() || resp.status().is_redirection(),
+        "unexpected JupyterLab HTTP status: {}",
+        resp.status()
+    );
+
+    // Verify VM diagnostics endpoint responds cleanly.
+    let diag = client
+        .diagnostics(&vm_id)
+        .expect("GET /v1/vms/{id}/diagnostics");
+    assert!(diag.is_object(), "diagnostics must return a JSON object");
+
     if info.capabilities.glass_stream {
-        let mut glass = TcpGlassClient::connect(sup.connection(), &vm_id)
+        let mut glass = TcpGlassClient::connect(guard.sup.as_ref().unwrap().connection(), &vm_id)
             .expect("connect Option 5A glass/stream");
         let msg = glass.recv_message().expect("receive initial glass message");
         assert!(
@@ -174,6 +239,9 @@ fn t5_real_kvm_vm_boot_jupyter_screenshot_and_shutdown() {
 
     // Request graceful shutdown via client first so a 504 ShutdownTimeout can be retried
     // per docs/headless.md and stderr/log diagnostics are preserved on failure.
+    let _ = client.stop_vm(&vm_id, 60);
+    guard.vm_id = None;
+    let sup = guard.sup.take().unwrap();
     let mut last_err = None;
     for attempt in 1..=2 {
         match client.shutdown(120) {
@@ -181,8 +249,8 @@ fn t5_real_kvm_vm_boot_jupyter_screenshot_and_shutdown() {
                 last_err = None;
                 break;
             }
-            Err(sciget_ndappx::ClientError::ShutdownTimeout) if attempt == 1 => {
-                last_err = Some(sciget_ndappx::ClientError::ShutdownTimeout);
+            Err(ClientError::ShutdownTimeout) if attempt == 1 => {
+                last_err = Some(ClientError::ShutdownTimeout);
             }
             Err(err) => {
                 last_err = Some(err);
@@ -206,5 +274,4 @@ fn t5_real_kvm_vm_boot_jupyter_screenshot_and_shutdown() {
         );
     }
     sup.finish_after_shutdown();
-    let _ = std::fs::remove_dir_all(&root);
 }

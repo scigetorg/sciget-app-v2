@@ -1,5 +1,6 @@
 ; Sciget App v2 Windows NSIS Installer
-; Installs side-by-side with Electron sciget-app (AppUserModelID: org.sciget.desktop)
+; Installs side-by-side with Electron sciget-app (AppUserModelID: org.sciget.desktop,
+; registered at runtime via rune-notify Identity("org.sciget.desktop", "Sciget")).
 
 !include "MUI2.nsh"
 
@@ -45,6 +46,15 @@ Section "Sciget Desktop" SecMain
 SectionEnd
 
 Section "Uninstall"
+  ; Ensure Sciget is not holding an open file handle before removing binaries.
+  ClearErrors
+  IfFileExists "$INSTDIR\sciget-app-v2.exe" 0 +5
+    FileOpen $0 "$INSTDIR\sciget-app-v2.exe" a
+    IfErrors 0 +3
+      MessageBox MB_OK|MB_ICONEXCLAMATION "Sciget is currently running. Please stop any active session and quit Sciget before uninstalling."
+      Abort
+    FileClose $0
+
   Delete "$SMPROGRAMS\Sciget\Sciget.lnk"
   RMDir "$SMPROGRAMS\Sciget"
   Delete "$INSTDIR\sciget-app-v2.exe"

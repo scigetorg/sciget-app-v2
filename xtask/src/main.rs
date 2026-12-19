@@ -9,6 +9,7 @@ use rune_update::packaging::{
     Ed25519Keypair, InfoPlist, ManifestBuildInput, TargetArtifactInput, UrlScheme,
     build_and_sign_manifest, generate_keypair, render_info_plist, sha256_reader,
 };
+use rune_update::trust::{SignatureMode, TargetSigningMeta, TrustPolicy};
 use rune_update::zeroize::Zeroizing;
 
 const SCENES: &[&str] = &[
@@ -29,6 +30,9 @@ const SCENES: &[&str] = &[
     "settings-storage",
     "settings-privacy",
     "settings-updates",
+    "settings-updates-checking",
+    "settings-updates-available",
+    "settings-updates-error",
     "settings-advanced",
     "remote-connect",
     "consent",
@@ -108,11 +112,11 @@ fn main() -> ExitCode {
         }
         Some("generate-info-plist") => {
             let rest: Vec<String> = args.collect();
-            if rest.len() != 2 {
-                eprintln!("Usage: xtask generate-info-plist <OUT_PATH> <VERSION>");
+            if !(2..=3).contains(&rest.len()) {
+                eprintln!("Usage: xtask generate-info-plist <OUT_PATH> <VERSION> [BUILD_NUMBER]");
                 return ExitCode::FAILURE;
             }
-            match generate_sciget_info_plist(&rest[1]) {
+            match generate_sciget_info_plist(&rest[1], rest.get(2).map(String::as_str)) {
                 Ok(xml) => {
                     let out = Path::new(&rest[0]);
                     if let Some(parent) = out.parent() {
@@ -133,9 +137,9 @@ fn main() -> ExitCode {
         }
         Some("stage-macos-bundle") => {
             let rest: Vec<String> = args.collect();
-            if rest.len() != 4 {
+            if !(4..=5).contains(&rest.len()) {
                 eprintln!(
-                    "Usage: xtask stage-macos-bundle <APP_BIN> <NDAPPX_BIN_OR_NONE> <OUT_APP_DIR> <VERSION>"
+                    "Usage: xtask stage-macos-bundle <APP_BIN> <NDAPPX_BIN_OR_NONE> <OUT_APP_DIR> <VERSION> [BUILD_NUMBER]"
                 );
                 return ExitCode::FAILURE;
             }
@@ -144,8 +148,13 @@ fn main() -> ExitCode {
             } else {
                 Some(Path::new(rest[1].as_str()))
             };
-            match stage_macos_app_bundle(Path::new(&rest[0]), ndappx, Path::new(&rest[2]), &rest[3])
-            {
+            match stage_macos_app_bundle(
+                Path::new(&rest[0]),
+                ndappx,
+                Path::new(&rest[2]),
+                &rest[3],
+                rest.get(4).map(String::as_str),
+            ) {
                 Ok(()) => {
                     println!("Staged macOS app bundle at {}", rest[2]);
                     ExitCode::SUCCESS
@@ -193,6 +202,9 @@ fn main() -> ExitCode {
         }
         Some("keygen") => match generate_keypair() {
             Ok(kp) => {
+                eprintln!(
+                    "WARNING: SECRET_KEY_B64 below is a private Ed25519 release signing key. Store it only in GitHub Secrets (SCIGET_UPDATE_SIGNING_KEY) and clear your terminal history."
+                );
                 println!("PUBLIC_KEY_B64={}", kp.public_key_base64());
                 println!("SECRET_KEY_B64={}", *kp.secret_key_base64());
                 ExitCode::SUCCESS
@@ -243,9 +255,38 @@ fn verify_openapi(path: &Path) -> Result<usize, String> {
     Ok(REQUIRED_OPENAPI_PATHS.len())
 }
 
+/// Extracts Apple-compatible numeric dot-separated version components (e.g. `0.1.0-alpha.1` -> `0.1.0`).
+fn numeric_macos_version(raw: &str) -> Result<String, String> {
+    let core = raw.split(['-', '+']).next().unwrap_or("").trim();
+    let parts: Vec<&str> = core.split('.').collect();
+    if parts.is_empty()
+        || parts.len() > 3
+        || parts
+            .iter()
+            .any(|p| p.is_empty() || !p.chars().all(|c| c.is_ascii_digit()))
+    {
+        return Err(format!(
+            "invalid macOS bundle version '{raw}' (expected 1-3 dot-separated integers)"
+        ));
+    }
+    Ok(core.to_owned())
+}
+
 /// Generates Sciget App v2's deterministic macOS `Info.plist` XML via `rune-update`.
-fn generate_sciget_info_plist(version: &str) -> Result<String, String> {
-    let mut plist = InfoPlist::new("Sciget", "org.sciget.desktop", "sciget-app-v2", version);
+///
+/// Apple requires `CFBundleShortVersionString` and `CFBundleVersion` to be 1–3 dot-separated
+/// integers (no `-alpha.1` pre-release suffixes).
+fn generate_sciget_info_plist(
+    version: &str,
+    build_number: Option<&str>,
+) -> Result<String, String> {
+    let short_ver = numeric_macos_version(version)?;
+    let bundle_ver = match build_number.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(b) => numeric_macos_version(b)?,
+        None => short_ver.clone(),
+    };
+    let mut plist = InfoPlist::new("Sciget", "org.sciget.desktop", "sciget-app-v2", &bundle_ver)
+        .with_short_version(&short_ver);
     plist.display_name = Some("Sciget".into());
     plist.minimum_system_version = Some("13.0".into());
     plist.category = Some("public.app-category.developer-tools".into());
@@ -260,6 +301,7 @@ fn stage_macos_app_bundle(
     ndappx_bin: Option<&Path>,
     out_app_dir: &Path,
     version: &str,
+    build_number: Option<&str>,
 ) -> Result<(), String> {
     let contents = out_app_dir.join("Contents");
     let macos_dir = contents.join("MacOS");
@@ -272,7 +314,7 @@ fn stage_macos_app_bundle(
         fs::copy(helper, helpers_dir.join("NeurodeskAppX")).map_err(|e| e.to_string())?;
     }
 
-    let xml = generate_sciget_info_plist(version)?;
+    let xml = generate_sciget_info_plist(version, build_number)?;
     fs::write(contents.join("Info.plist"), xml).map_err(|e| e.to_string())?;
     Ok(())
 }
@@ -334,6 +376,8 @@ fn run_sign_manifest(args: &[String]) -> Result<PathBuf, String> {
     let mut sequence: Option<u64> = None;
     let mut out_path: Option<PathBuf> = None;
     let mut notes: Option<String> = None;
+    let mut verify_pubkey_b64: Option<String> = None;
+    let mut allow_unsigned = false;
     let mut targets: Vec<TargetArtifactInput> = Vec::new();
 
     let mut i = 0;
@@ -345,7 +389,16 @@ fn run_sign_manifest(args: &[String]) -> Result<PathBuf, String> {
             }
             "--sequence" => {
                 i += 1;
-                sequence = args.get(i).and_then(|s| s.parse::<u64>().ok());
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --sequence".to_owned())?;
+                let parsed = raw
+                    .parse::<u64>()
+                    .map_err(|e| format!("invalid --sequence '{raw}': {e}"))?;
+                if parsed == 0 {
+                    return Err("--sequence must be >= 1".to_owned());
+                }
+                sequence = Some(parsed);
             }
             "--out" => {
                 i += 1;
@@ -354,6 +407,13 @@ fn run_sign_manifest(args: &[String]) -> Result<PathBuf, String> {
             "--notes" => {
                 i += 1;
                 notes = args.get(i).cloned();
+            }
+            "--verify-pubkey" => {
+                i += 1;
+                verify_pubkey_b64 = args.get(i).cloned();
+            }
+            "--allow-unsigned" => {
+                allow_unsigned = true;
             }
             "--target" => {
                 i += 1;
@@ -391,35 +451,95 @@ fn run_sign_manifest(args: &[String]) -> Result<PathBuf, String> {
 
     let keypair = match env::var("SCIGET_UPDATE_SIGNING_KEY") {
         Ok(raw) if !raw.trim().is_empty() => {
-            let decoded = STANDARD
-                .decode(raw.trim())
-                .map_err(|e| format!("invalid SCIGET_UPDATE_SIGNING_KEY base64: {e}"))?;
-            let seed: [u8; 32] = decoded.try_into().map_err(|v: Vec<u8>| {
-                format!(
+            let raw = Zeroizing::new(raw);
+            let decoded = Zeroizing::new(
+                STANDARD
+                    .decode(raw.trim())
+                    .map_err(|e| format!("invalid SCIGET_UPDATE_SIGNING_KEY base64: {e}"))?,
+            );
+            if decoded.len() != 32 {
+                return Err(format!(
                     "SCIGET_UPDATE_SIGNING_KEY must decode to 32 bytes, got {}",
-                    v.len()
-                )
-            })?;
-            Some(Ed25519Keypair::from_secret(Zeroizing::new(seed)))
+                    decoded.len()
+                ));
+            }
+            let mut seed = Zeroizing::new([0u8; 32]);
+            seed.copy_from_slice(&decoded);
+            Some(Ed25519Keypair::from_secret(seed))
         }
-        _ => None,
+        _ if allow_unsigned => None,
+        _ => {
+            return Err(
+                "SCIGET_UPDATE_SIGNING_KEY is required to sign update manifests (pass --allow-unsigned only for unsigned dry-runs)"
+                    .to_owned(),
+            );
+        }
+    };
+
+    if let Some(ref expected_pub) = verify_pubkey_b64 {
+        let Some(ref kp) = keypair else {
+            return Err("--verify-pubkey cannot be used with an unsigned manifest".into());
+        };
+        let actual_pub = kp.public_key_base64();
+        if actual_pub != expected_pub.trim() {
+            return Err(format!(
+                "SCIGET_UPDATE_SIGNING_KEY public key mismatch: derived '{actual_pub}', expected '{}'",
+                expected_pub.trim()
+            ));
+        }
+    }
+
+    let input = ManifestBuildInput {
+        app: "sciget-app-v2".into(),
+        artifact: "desktop".into(),
+        channel: "stable".into(),
+        sequence,
+        version: version.clone(),
+        rollout_percent: 100,
+        required: false,
+        notes,
+        targets: targets.clone(),
     };
 
     let manifest = build_and_sign_manifest(
-        &ManifestBuildInput {
-            app: "sciget-app-v2".into(),
-            artifact: "desktop".into(),
-            channel: "stable".into(),
-            sequence,
-            version,
-            rollout_percent: 100,
-            required: false,
-            notes,
-            targets,
-        },
+        &input,
         keypair.as_ref().map(Ed25519Keypair::secret_key),
     )
     .map_err(|e| e.to_string())?;
+
+    // Self-verify every target signature against the public key before writing to disk.
+    if let Some(ref kp) = keypair {
+        let pub_bytes = STANDARD
+            .decode(kp.public_key_base64())
+            .map_err(|e| format!("decode derived public key: {e}"))?;
+        let pub_arr: [u8; 32] = pub_bytes
+            .try_into()
+            .map_err(|_| "derived public key length error".to_owned())?;
+        let policy = TrustPolicy {
+            ed25519_public_keys: vec![pub_arr],
+            signature_mode: SignatureMode::Required,
+            enforce_monotonic_sequence: true,
+            ..Default::default()
+        };
+        let parsed: serde_json::Value =
+            serde_json::from_str(&manifest).map_err(|e| format!("reparse manifest: {e}"))?;
+        for t in &targets {
+            let sig = parsed["release"]["targets"][&t.target_key]["signature"].as_str();
+            let meta = TargetSigningMeta {
+                app: &input.app,
+                artifact: &input.artifact,
+                channel: &input.channel,
+                sequence: input.sequence,
+                version: &input.version,
+                target_key: &t.target_key,
+                size: t.size,
+                checksum: t.checksum,
+            };
+            policy
+                .verify_target(meta, sig, None)
+                .map_err(|e| format!("self-verification failed for '{}': {e}", t.target_key))?;
+        }
+    }
 
     if let Some(parent) = out_path.parent() {
         let _ = fs::create_dir_all(parent);
@@ -467,12 +587,47 @@ mod tests {
     }
 
     #[test]
-    fn generates_valid_sciget_info_plist() {
-        let xml = generate_sciget_info_plist("0.2.0").expect("render Info.plist");
+    fn generates_valid_sciget_info_plist_with_numeric_prerelease_versions() {
+        let xml = generate_sciget_info_plist("0.2.0-alpha.1", Some("42")).expect("render Info.plist");
         assert!(xml.contains("<string>org.sciget.desktop</string>"));
         assert!(xml.contains("<string>sciget-app-v2</string>"));
         assert!(xml.contains("<string>13.0</string>"));
         assert!(xml.contains("<string>sciget</string>"));
+        assert!(xml.contains("<string>0.2.0</string>"));
+        assert!(xml.contains("<string>42</string>"));
+        assert!(!xml.contains("alpha.1"), "Apple bundle versions must be numeric only");
+    }
+
+    #[test]
+    fn sign_manifest_rejects_malformed_sequence_and_missing_key_by_default() {
+        let err = run_sign_manifest(&[
+            "--version".into(),
+            "0.2.0".into(),
+            "--sequence".into(),
+            "not-a-number".into(),
+            "--out".into(),
+            "out.json".into(),
+        ])
+        .expect_err("malformed sequence must fail with parse error");
+        assert!(err.contains("invalid --sequence"), "got: {err}");
+
+        if env::var("SCIGET_UPDATE_SIGNING_KEY").is_err() {
+            let tmp = env::temp_dir().join(format!("xtask-sign-test-{}", std::process::id()));
+            fs::write(&tmp, b"payload").unwrap();
+            let err = run_sign_manifest(&[
+                "--version".into(),
+                "0.2.0".into(),
+                "--sequence".into(),
+                "1".into(),
+                "--out".into(),
+                "out.json".into(),
+                "--target".into(),
+                format!("linux-x86_64={}=https://github.com/scigetorg/sciget-app-v2/releases/download/v0.2.0/Sciget-linux-x86_64.tar.zst", tmp.display()),
+            ])
+            .expect_err("missing signing key must fail without --allow-unsigned");
+            let _ = fs::remove_file(&tmp);
+            assert!(err.contains("SCIGET_UPDATE_SIGNING_KEY"), "got: {err}");
+        }
     }
 
     #[test]

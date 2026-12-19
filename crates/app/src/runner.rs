@@ -13,11 +13,12 @@ use std::time::Duration;
 
 use rune::AppHandle;
 use sciget_adapters::{
-    BuiltinVmAdapter, BuiltinVmDiagnostics, CatalogStore, DEFAULT_UPDATE_FEED_URL,
-    PersistedUpdateSequence, PreflightOutcome, PullOutcome, ShutdownOutcome, StartOutcome,
-    UpdateCheckOutcome, check_for_updates, current_target_key, detect_nfs_on_linux,
-    detect_shared_host, expand_storage_dir, fetch_release_tags, probe_container_engine,
-    start_container, stop_owned_container, wait_for_jupyter_ready,
+    BuiltinVmAdapter, BuiltinVmDiagnostics, CatalogStore, PersistedUpdateSequence,
+    PreflightOutcome, PullOutcome, ShutdownOutcome, StartOutcome, UPDATE_CHANNEL,
+    UpdateCheckOutcome, check_for_updates, configured_update_feed_url, configured_update_pubkeys,
+    current_target_key, detect_nfs_on_linux, detect_shared_host, expand_storage_dir,
+    fetch_release_tags, probe_container_engine, start_container, stop_owned_container,
+    wait_for_jupyter_ready,
 };
 use sciget_core::container::{ContainerEngine, ContainerLaunchPlan, resolve_container_name};
 use sciget_core::{
@@ -838,41 +839,49 @@ pub fn fetch_release_tags_async(handle: AppHandle<AppState>, domain_id: String, 
 /// Fetches and cryptographically verifies a signed `rune-update` `latest.json` manifest.
 pub fn check_for_updates_async(
     handle: AppHandle<AppState>,
+    req_id: u64,
     previous_sequence: Option<PersistedUpdateSequence>,
 ) {
     spawn_worker("sciget-check-updates", move || {
-        let feed_url = std::env::var("SCIGET_UPDATE_FEED_URL")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| DEFAULT_UPDATE_FEED_URL.to_owned());
-        let pubkey = std::env::var("SCIGET_UPDATE_PUBKEY")
-            .ok()
-            .filter(|s| !s.trim().is_empty());
+        let feed_url = configured_update_feed_url();
+        let pubkeys = configured_update_pubkeys();
 
-        let Some(pubkey_b64) = pubkey else {
-            handle.update(|state, _| {
+        if pubkeys.is_empty() {
+            handle.update(move |state, _| {
+                if state.update_check_req_id != req_id {
+                    return;
+                }
                 state.update_status = UpdateUiStatus::UpToDate {
                     detail: format!(
-                        "v{} (release signing key will activate with first signed tag)",
+                        "v{} (signed update verification is enabled in official release builds)",
                         env!("CARGO_PKG_VERSION")
                     ),
                 };
             });
             return;
-        };
+        }
 
+        let key_refs: Vec<&str> = pubkeys.iter().map(String::as_str).collect();
         let target = current_target_key();
-        let prev_seq_state = previous_sequence.as_ref().map(PersistedUpdateSequence::to_sequence_state);
+        let prev_seq_state = previous_sequence
+            .as_ref()
+            .filter(|s| s.channel == UPDATE_CHANNEL)
+            .map(PersistedUpdateSequence::to_sequence_state);
         match check_for_updates(
             &feed_url,
-            &[pubkey_b64.as_str()],
+            &key_refs,
             env!("CARGO_PKG_VERSION"),
             target,
             prev_seq_state.as_ref(),
         ) {
             Ok((UpdateCheckOutcome::UpToDate { current_version }, next_seq)) => {
-                let persisted = next_seq.as_ref().map(PersistedUpdateSequence::from);
+                let persisted = next_seq
+                    .as_ref()
+                    .map(|s| PersistedUpdateSequence::from_state(UPDATE_CHANNEL, s));
                 handle.update(move |state, _| {
+                    if state.update_check_req_id != req_id {
+                        return;
+                    }
                     if let Some(seq) = persisted {
                         state.save_update_sequence(seq);
                     }
@@ -883,22 +892,35 @@ pub fn check_for_updates_async(
             }
             Ok((
                 UpdateCheckOutcome::Available {
-                    version, url, notes, ..
+                    version,
+                    release_page_url,
+                    ..
                 },
                 next_seq,
             )) => {
-                let persisted = next_seq.as_ref().map(PersistedUpdateSequence::from);
+                let persisted = next_seq
+                    .as_ref()
+                    .map(|s| PersistedUpdateSequence::from_state(UPDATE_CHANNEL, s));
                 handle.update(move |state, _| {
+                    if state.update_check_req_id != req_id {
+                        return;
+                    }
                     if let Some(seq) = persisted {
                         state.save_update_sequence(seq);
                     }
                     state.push_log(format!("Signed update available: v{version}"));
-                    state.update_status = UpdateUiStatus::Available { version, url, notes };
+                    state.update_status = UpdateUiStatus::Available {
+                        version,
+                        url: release_page_url,
+                    };
                 });
             }
             Err(err) => {
                 let msg = err.to_string();
                 handle.update(move |state, _| {
+                    if state.update_check_req_id != req_id {
+                        return;
+                    }
                     state.update_status = UpdateUiStatus::Error(msg);
                 });
             }

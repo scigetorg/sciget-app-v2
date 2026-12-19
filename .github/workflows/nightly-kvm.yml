@@ -6,13 +6,16 @@ on:
   workflow_dispatch:
     inputs:
       ndappx_ref:
-        description: "neurodesk/crumblecracker git ref to build NeurodeskAppX from"
+        description: "neurodesk/crumblecracker git ref or commit SHA to build NeurodeskAppX from"
         required: false
         default: "main"
       image:
         description: "OCI image to boot inside KVM"
         required: false
         default: "ghcr.io/neurodesk/neurodesktop:latest"
+
+permissions:
+  contents: read
 
 concurrency:
   group: nightly-kvm-${{ github.ref }}
@@ -24,6 +27,10 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+      - name: Free runner disk space for multi-GB OCI image pull
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL || true
+          df -h
       - name: Verify /dev/kvm access
         run: |
           if [ ! -e /dev/kvm ]; then
@@ -60,10 +67,16 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-go-ndappx-
       - name: Build NeurodeskAppX from neurodesk/crumblecracker
+        env:
+          NDAPPX_REF: ${{ inputs.ndappx_ref || 'main' }}
         run: |
-          REF="${{ inputs.ndappx_ref || 'main' }}"
-          git clone --depth 1 --branch "$REF" https://github.com/neurodesk/crumblecracker.git /tmp/crumblecracker
+          set -euo pipefail
+          mkdir -p /tmp/crumblecracker
           cd /tmp/crumblecracker
+          git init -q
+          git remote add origin https://github.com/neurodesk/crumblecracker.git
+          git fetch --depth 1 origin "$NDAPPX_REF"
+          git checkout -q FETCH_HEAD
           go run ./tools/build.go
           cp build/NeurodeskAppX "$GITHUB_WORKSPACE/NeurodeskAppX"
           chmod +x "$GITHUB_WORKSPACE/NeurodeskAppX"
@@ -71,6 +84,15 @@ jobs:
         env:
           SCIGET_RUN_T5_KVM: "1"
           SCIGET_NDAPPX_BIN: "${{ github.workspace }}/NeurodeskAppX"
-          SCIGET_T5_IMAGE: "${{ inputs.image || 'ghcr.io/neurodesk/neurodesktop:latest' }}"
+          SCIGET_T5_IMAGE: ${{ inputs.image || 'ghcr.io/neurodesk/neurodesktop:latest' }}
         run: |
-          cargo test -p sciget-testkit --test kvm_t5_smoke -- --nocapture
+          set -o pipefail
+          cargo test -p sciget-testkit --test kvm_t5_smoke -- --nocapture 2>&1 | tee "$RUNNER_TEMP/kvm-t5-smoke.log"
+      - name: Upload T5 diagnostic log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kvm-t5-smoke-log
+          path: ${{ runner.temp }}/kvm-t5-smoke.log
+          if-no-files-found: ignore
+          retention-days: 7

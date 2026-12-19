@@ -1,10 +1,10 @@
 [Desktop Entry]
 Type=Application
 Name=Sciget
-Comment=Native scientific container & VM launcher with integrated Neurodesktop and JupyterLab
-Exec=/usr/bin/sciget-app-v2
+Comment=Native launcher for Sciget and Neurodesktop research environments
+Exec=/usr/bin/sciget-app-v2 %u
 Icon=org.sciget.desktop
 Terminal=false
-Categories=Science;Development;Education;
+Categories=Science;Education;Development;
 StartupWMClass=org.sciget.desktop
 MimeType=x-scheme-handler/sciget;

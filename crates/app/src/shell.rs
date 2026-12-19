@@ -15,12 +15,14 @@ use crate::state::{APP_ID, APP_NAME, AppState, Overlay};
 #[derive(Clone, Default)]
 pub struct TrayHost {
     tray: Rc<RefCell<Option<Tray>>>,
+    #[cfg(test)]
+    test_installed: Rc<RefCell<bool>>,
 }
 
 impl fmt::Debug for TrayHost {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TrayHost")
-            .field("installed", &self.tray.borrow().is_some())
+            .field("installed", &self.is_installed())
             .finish()
     }
 }
@@ -93,7 +95,16 @@ impl TrayHost {
     }
 
     pub fn is_installed(&self) -> bool {
+        #[cfg(test)]
+        if *self.test_installed.borrow() {
+            return true;
+        }
         self.tray.borrow().is_some()
+    }
+
+    #[cfg(test)]
+    pub fn mark_installed_for_test(&self) {
+        *self.test_installed.borrow_mut() = true;
     }
 
     pub fn sync_session(&self, session: &Session) {
@@ -140,7 +151,7 @@ pub fn build_tray_menu(session: &Session) -> Vec<TrayItem> {
             label: "Stop Session".into(),
             enabled: true,
         });
-    } else if session.is_active() {
+    } else if session.is_active() && !matches!(session, Session::Stopping { .. }) {
         items.push(TrayItem::Action {
             id: "stop-session".into(),
             label: "Cancel / Stop Session".into(),

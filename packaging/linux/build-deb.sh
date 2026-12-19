@@ -4,11 +4,15 @@ set -euo pipefail
 # Builds a .deb package for sciget-app-v2.
 # Usage: ./packaging/linux/build-deb.sh <VERSION> <ARCH: amd64|arm64> <APP_BIN> <OUT_DEB> [NDAPPX_BIN]
 
-VERSION="${1:?version required}"
+RAW_VERSION="${1:?version required}"
 ARCH="${2:?arch required (amd64|arm64)}"
 APP_BIN="${3:?app binary path required}"
 OUT_DEB="${4:?output .deb path required}"
 NDAPPX_BIN="${5:-}"
+
+# Debian sorts `~` strictly BEFORE the final release (0.1.0~alpha.1 < 0.1.0), whereas
+# `-` starts a Debian revision (0.1.0-alpha.1 > 0.1.0). Convert semver pre-release `-` -> `~`.
+DEB_VERSION="${RAW_VERSION/-/\~}"
 
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
@@ -33,7 +37,7 @@ fi
 
 cat > "$STAGE/DEBIAN/control" <<EOF
 Package: sciget-app-v2
-Version: ${VERSION}
+Version: ${DEB_VERSION}
 Section: science
 Priority: optional
 Architecture: ${ARCH}
@@ -44,6 +48,37 @@ Description: Native Rust desktop launcher for Sciget and Neurodesktop
  Docker, Podman, and in-app JupyterLab.
 EOF
 
+cat > "$STAGE/DEBIAN/conffiles" <<EOF
+/etc/apparmor.d/sciget-app-v2
+EOF
+
+cat > "$STAGE/DEBIAN/postinst" <<'EOF'
+#!/bin/sh
+set -e
+if [ "$1" = "configure" ] && command -v apparmor_parser >/dev/null 2>&1; then
+  if command -v aa-enabled >/dev/null 2>&1 && aa-enabled --quiet 2>/dev/null; then
+    # Only load the AppArmor 4.0 profile if abi/4.0 exists (Ubuntu 24.04+).
+    if [ -e /etc/apparmor.d/abi/4.0 ]; then
+      apparmor_parser -r -T -W /etc/apparmor.d/sciget-app-v2 || true
+    fi
+  fi
+fi
+exit 0
+EOF
+chmod 0755 "$STAGE/DEBIAN/postinst"
+
+cat > "$STAGE/DEBIAN/postrm" <<'EOF'
+#!/bin/sh
+set -e
+if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
+  if command -v apparmor_parser >/dev/null 2>&1 && command -v aa-enabled >/dev/null 2>&1 && aa-enabled --quiet 2>/dev/null; then
+    apparmor_parser -R /etc/apparmor.d/sciget-app-v2 2>/dev/null || true
+  fi
+fi
+exit 0
+EOF
+chmod 0755 "$STAGE/DEBIAN/postrm"
+
 mkdir -p "$(dirname "$OUT_DEB")"
 dpkg-deb --build --root-owner-group "$STAGE" "$OUT_DEB"
-echo "Built Debian package: $OUT_DEB"
+echo "Built Debian package: $OUT_DEB (version ${DEB_VERSION})"

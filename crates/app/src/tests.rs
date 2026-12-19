@@ -188,12 +188,24 @@ fn t2_catalog_launch_favorite_and_quit_guard() {
     assert!(matches!(rt.state.session, Session::Preflight { .. }));
     assert!(rt.find("session-progress-card").is_some());
 
-    // Default `keep_running_in_tray == true`: closing the window hides to tray without quitting.
+    // Without an installed tray icon (e.g. headless or GNOME without SNI), closing with an
+    // active session MUST show ConfirmQuit rather than stranding the user with a hidden window.
     let mut close_resp = CloseResponse::Close;
     rt.update(|s: &mut AppState, tx: &mut Tx| close_resp = on_close_request(s, tx));
+    rt.frame(0.25);
+    assert_eq!(close_resp, CloseResponse::Defer);
+    assert_eq!(rt.state.overlay, Overlay::ConfirmQuit);
+
+    // When a system tray IS installed and keep_running_in_tray is enabled, closing hides to tray.
+    rt.update(|s: &mut AppState, tx: &mut Tx| {
+        s.overlay = Overlay::None;
+        s.tray_host.mark_installed_for_test();
+        close_resp = on_close_request(s, tx);
+    });
     rt.frame(0.3);
     assert_eq!(close_resp, CloseResponse::Defer);
     assert_eq!(rt.state.overlay, Overlay::None);
+    assert!(rt.state.tray_notified);
 
     // Explicit Quit (Cmd+Q / Quit menu) always guards an active session with ConfirmQuit.
     let mut quit_resp = QuitResponse::Quit;
@@ -1073,6 +1085,19 @@ fn control_coverage_ledger_every_keyed_interactive_control_is_exercised() {
                 t += 0.1;
             }
         }
+
+        // Also exercise the `btn-settings-open-update-url` button rendered in `settings-updates-available`.
+        let mut us = AppState::default_for_scene();
+        SCENES
+            .iter()
+            .find(|&&(n, _)| n == "settings-updates-available")
+            .unwrap()
+            .1(&mut us);
+        let mut urt = Runtime::new(us, view, (980.0, 680.0), Env::new(false, 1.0));
+        urt.frame(0.0);
+        if urt.find("btn-settings-open-update-url").is_some() {
+            exercise_click(&mut urt, "btn-settings-open-update-url", 0.1);
+        }
     }
 
     // Progress (Cancel + Logs), Running (Desktop + Jupyter + Diagnostics + Stop),
@@ -1234,36 +1259,71 @@ fn t2_tray_menu_and_keep_running_close_behavior() {
     );
     assert!(tray_tooltip(&running_state.session).contains("running"));
 
-    // Keep-running-in-tray defers window close without forcing ConfirmQuit.
+    // Stopping state must NOT offer a redundant "Cancel / Stop Session" menu item.
+    let mut stopping_state = AppState::default_for_scene();
+    SCENES
+        .iter()
+        .find(|&&(n, _)| n == "stopping")
+        .unwrap()
+        .1(&mut stopping_state);
+    let stopping_menu = build_tray_menu(&stopping_state.session);
+    assert!(
+        !stopping_menu
+            .iter()
+            .any(|i| matches!(i, TrayItem::Action { id, .. } if id == "stop-session")),
+        "tray menu must not offer stop-session while already Stopping"
+    );
+
+    // Keep-running-in-tray defers window close only when a system tray is actually installed.
     running_state.settings.keep_running_in_tray = true;
+    running_state.tray_host.mark_installed_for_test();
     let mut tx = Tx::default();
     let resp = on_close_request(&mut running_state, &mut tx);
     assert_eq!(resp, CloseResponse::Defer);
     assert_eq!(running_state.overlay, Overlay::None);
     assert!(running_state.status_notice.is_some());
+    assert!(running_state.tray_notified);
+
+    // Idle close without an installed tray closes cleanly (headless runs never hang).
+    let mut idle_state = AppState::default_for_scene();
+    let resp = on_close_request(&mut idle_state, &mut tx);
+    assert_eq!(resp, CloseResponse::Close);
 }
 
 #[test]
-fn t2_update_sequence_persists_and_download_is_disabled_while_session_active() {
-    use sciget_adapters::PersistedUpdateSequence;
+fn t2_update_sequence_persists_non_regressing_and_download_disabled_while_session_active() {
+    use sciget_adapters::{PersistedUpdateSequence, UPDATE_CHANNEL};
 
     use crate::state::UpdateUiStatus;
 
     let mut s = AppState::default_for_scene();
     let seq = PersistedUpdateSequence {
+        channel: UPDATE_CHANNEL.into(),
         last_sequence: 7,
         last_digest: "sha256:deadbeef".into(),
     };
     s.save_update_sequence(seq.clone());
+    assert_eq!(s.update_sequence, Some(seq.clone()));
+
+    // Stale lower sequence or mismatched channel must never regress the stored sequence.
+    s.save_update_sequence(PersistedUpdateSequence {
+        channel: UPDATE_CHANNEL.into(),
+        last_sequence: 6,
+        last_digest: "sha256:old".into(),
+    });
+    assert_eq!(s.update_sequence, Some(seq.clone()));
+    s.save_update_sequence(PersistedUpdateSequence {
+        channel: "beta".into(),
+        last_sequence: 99,
+        last_digest: "sha256:beta".into(),
+    });
     assert_eq!(s.update_sequence, Some(seq));
 
-    // When an update is available and Idle, the download button is enabled.
+    // When an update is available and Idle, the release page button is enabled.
     s.overlay = Overlay::Settings(SettingsTab::Updates);
     s.update_status = UpdateUiStatus::Available {
         version: "0.2.0".into(),
-        url: "https://github.com/scigetorg/sciget-app-v2/releases/download/v0.2.0/Sciget.dmg"
-            .into(),
-        notes: Some("M3 release".into()),
+        url: "https://github.com/scigetorg/sciget-app-v2/releases/tag/v0.2.0".into(),
     };
     let mut idle_rt = Runtime::new(s.clone(), view, (980.0, 680.0), Env::new(false, 1.0));
     idle_rt.frame(0.0);
@@ -1271,10 +1331,10 @@ fn t2_update_sequence_persists_and_download_is_disabled_while_session_active() {
         .elements()
         .into_iter()
         .find(|e| e.key.as_deref() == Some("btn-settings-open-update-url"))
-        .expect("update download button present when Idle");
+        .expect("update release button present when Idle");
     assert!(!idle_btn.disabled);
 
-    // When a session is active, the download button is disabled until the session stops.
+    // When a session is active, the release page button is disabled until the session stops.
     SCENES
         .iter()
         .find(|&&(n, _)| n == "running-vm")
@@ -1287,7 +1347,7 @@ fn t2_update_sequence_persists_and_download_is_disabled_while_session_active() {
         .elements()
         .into_iter()
         .find(|e| e.key.as_deref() == Some("btn-settings-open-update-url"))
-        .expect("update download button present when Running");
+        .expect("update release button present when Running");
     assert!(
         active_btn.disabled,
         "update install action must stay disabled while a session is active"

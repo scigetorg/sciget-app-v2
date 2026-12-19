@@ -705,7 +705,16 @@ fn transition_to_stopping(session: &mut Session, reason: StopReason) -> Vec<Effe
                 },
             ]
         }
-        Session::Stopping { .. } | Session::Idle | Session::Failed { .. } => Vec::new(),
+        Session::Stopping {
+            reason: current_reason,
+            ..
+        } => {
+            if reason == StopReason::AppQuit {
+                *current_reason = StopReason::AppQuit;
+            }
+            Vec::new()
+        }
+        Session::Idle | Session::Failed { .. } => Vec::new(),
     }
 }
 
@@ -963,5 +972,31 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn stopping_upgrades_reason_to_app_quit_without_duplicate_shutdown() {
+        let mut s = Session::Stopping {
+            spec: sample_spec(),
+            attempt: AttemptId(1),
+            reason: StopReason::UserStop,
+            retry_count: 0,
+        };
+
+        // AppQuit during an in-progress UserStop upgrades the stop reason without re-issuing shutdown.
+        let fx = step(&mut s, Event::StopRequested(StopReason::AppQuit));
+        assert!(fx.is_empty());
+        assert!(matches!(
+            s,
+            Session::Stopping {
+                reason: StopReason::AppQuit,
+                ..
+            }
+        ));
+
+        // When Stopped arrives, FinishAppQuit is emitted so quit cleanup never hangs.
+        let fx = step(&mut s, Event::Stopped { attempt: AttemptId(1) });
+        assert_eq!(s, Session::Idle);
+        assert!(fx.iter().any(|e| matches!(e, Effect::FinishAppQuit)));
     }
 }
