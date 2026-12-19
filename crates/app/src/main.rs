@@ -20,7 +20,7 @@ use crate::shell::{install_notifications, post_tray_background_notification};
 use crate::state::{APP_ID, APP_NAME, AppState, Overlay, SCENES};
 
 fn on_close_request(s: &mut AppState, tx: &mut Tx) -> CloseResponse {
-    if s.settings.keep_running_in_tray {
+    if s.settings.keep_running_in_tray && (s.app_handle.is_none() || s.tray_host.is_installed()) {
         if let Some(ref handle) = s.app_handle {
             handle.hide();
         }

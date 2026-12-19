@@ -1671,15 +1671,24 @@ fn settings_tab_content(s: &AppState, k: &Kit, tab: SettingsTab) -> El {
             );
             if let UpdateUiStatus::Available { url, .. } = &s.update_status {
                 let dl_url = url.clone();
+                let session_active = s.session.is_active();
                 actions = actions.child(
                     Button::new("Open Release Download")
                         .variant(ButtonVariant::Contrast)
+                        .disabled(session_active)
                         .on_press(move |_st: &mut AppState, tx: &mut Tx| {
                             let _ = tx.open_url(&dl_url);
                         })
                         .build(k)
                         .key("btn-settings-open-update-url"),
                 );
+                if session_active {
+                    actions = actions.child(
+                        text("Stop the active session before installing an update.")
+                            .font(k.ty.text_small)
+                            .color(k.c.text_muted),
+                    );
+                }
             }
 
             col()

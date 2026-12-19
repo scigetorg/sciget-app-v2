@@ -67,6 +67,10 @@ impl TrayHost {
                 "quit" => {
                     cb_handle.update(|state, tx| {
                         if state.session.is_active() {
+                            if let Some(ref handle) = state.app_handle {
+                                handle.show();
+                                handle.focus();
+                            }
                             state.dispatch_with_tx(Event::StopRequested(StopReason::AppQuit), tx);
                         } else {
                             state.jupyter_host.close();
@@ -86,6 +90,10 @@ impl TrayHost {
                 log::warn!("System tray unavailable: {err}");
             }
         }
+    }
+
+    pub fn is_installed(&self) -> bool {
+        self.tray.borrow().is_some()
     }
 
     pub fn sync_session(&self, session: &Session) {

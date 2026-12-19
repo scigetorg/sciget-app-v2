@@ -1242,3 +1242,54 @@ fn t2_tray_menu_and_keep_running_close_behavior() {
     assert_eq!(running_state.overlay, Overlay::None);
     assert!(running_state.status_notice.is_some());
 }
+
+#[test]
+fn t2_update_sequence_persists_and_download_is_disabled_while_session_active() {
+    use sciget_adapters::PersistedUpdateSequence;
+
+    use crate::state::UpdateUiStatus;
+
+    let mut s = AppState::default_for_scene();
+    let seq = PersistedUpdateSequence {
+        last_sequence: 7,
+        last_digest: "sha256:deadbeef".into(),
+    };
+    s.save_update_sequence(seq.clone());
+    assert_eq!(s.update_sequence, Some(seq));
+
+    // When an update is available and Idle, the download button is enabled.
+    s.overlay = Overlay::Settings(SettingsTab::Updates);
+    s.update_status = UpdateUiStatus::Available {
+        version: "0.2.0".into(),
+        url: "https://github.com/scigetorg/sciget-app-v2/releases/download/v0.2.0/Sciget.dmg"
+            .into(),
+        notes: Some("M3 release".into()),
+    };
+    let mut idle_rt = Runtime::new(s.clone(), view, (980.0, 680.0), Env::new(false, 1.0));
+    idle_rt.frame(0.0);
+    let idle_btn = idle_rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("btn-settings-open-update-url"))
+        .expect("update download button present when Idle");
+    assert!(!idle_btn.disabled);
+
+    // When a session is active, the download button is disabled until the session stops.
+    SCENES
+        .iter()
+        .find(|&&(n, _)| n == "running-vm")
+        .unwrap()
+        .1(&mut s);
+    s.overlay = Overlay::Settings(SettingsTab::Updates);
+    let mut active_rt = Runtime::new(s, view, (980.0, 680.0), Env::new(false, 1.0));
+    active_rt.frame(0.0);
+    let active_btn = active_rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("btn-settings-open-update-url"))
+        .expect("update download button present when Running");
+    assert!(
+        active_btn.disabled,
+        "update install action must stay disabled while a session is active"
+    );
+}

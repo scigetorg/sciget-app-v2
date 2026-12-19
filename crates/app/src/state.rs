@@ -8,9 +8,9 @@ use std::sync::Arc;
 use rune::prefs::Prefs;
 use rune::{AppHandle, ColorScheme, QuitCleanup, TextEdit, Tx};
 use sciget_adapters::{
-    BUNDLED_DOMAINS_JSON, BuiltinVmDiagnostics, CatalogSource, CatalogStore, TelemetryEvent,
-    build_telemetry_event, default_ndappx_cache_dir, import_legacy_electron_settings,
-    load_bundled_catalog, resolve_ndappx_executable,
+    BUNDLED_DOMAINS_JSON, BuiltinVmDiagnostics, CatalogSource, CatalogStore,
+    PersistedUpdateSequence, TelemetryEvent, build_telemetry_event, default_ndappx_cache_dir,
+    import_legacy_electron_settings, load_bundled_catalog, resolve_ndappx_executable,
 };
 use sciget_core::catalog::is_valid_tag;
 use sciget_core::{
@@ -36,6 +36,7 @@ pub const APP_NAME: &str = "Sciget";
 const MAX_LOG_LINES: usize = 200;
 const PREFS_SETTINGS_KEY: &str = "settings_v1";
 const PREFS_TELEMETRY_ID_KEY: &str = "anon_telemetry_id";
+const PREFS_UPDATE_SEQ_KEY: &str = "update_sequence_v1";
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum UpdateUiStatus {
@@ -129,6 +130,7 @@ pub struct AppState {
     pub glass_host: GlassHost,
     pub tray_host: TrayHost,
     pub update_status: UpdateUiStatus,
+    pub update_sequence: Option<PersistedUpdateSequence>,
     pub runner: Option<Arc<EffectRunner>>,
     pub app_handle: Option<AppHandle<AppState>>,
     pub pending_quit_cleanup: Rc<RefCell<Option<QuitCleanup>>>,
@@ -180,6 +182,7 @@ impl AppState {
             glass_host: GlassHost::default(),
             tray_host: TrayHost::default(),
             update_status: UpdateUiStatus::Idle,
+            update_sequence: None,
             runner: None,
             app_handle: None,
             pending_quit_cleanup: Rc::new(RefCell::new(None)),
@@ -206,6 +209,11 @@ impl AppState {
             let _ = prefs.set(PREFS_TELEMETRY_ID_KEY, &fresh);
             fresh
         };
+        if let Some(raw_seq) = prefs.get::<String>(PREFS_UPDATE_SEQ_KEY)
+            && let Ok(seq) = serde_json::from_str::<PersistedUpdateSequence>(&raw_seq)
+        {
+            self.update_sequence = Some(seq);
+        }
         self.telemetry_distinct_id = distinct_id;
         *self.prefs.borrow_mut() = prefs;
 
@@ -221,6 +229,12 @@ impl AppState {
         if needs_refresh && let Some(ref handle) = self.app_handle {
             refresh_catalog_async(handle.clone(), store, app_semver(), loaded.catalog);
         }
+
+        if self.settings.auto_check_updates
+            && std::env::var("SCIGET_UPDATE_PUBKEY").is_ok_and(|k| !k.trim().is_empty())
+        {
+            self.trigger_update_check();
+        }
     }
 
     pub fn save_settings(&self) {
@@ -229,10 +243,17 @@ impl AppState {
         }
     }
 
+    pub fn save_update_sequence(&mut self, seq: PersistedUpdateSequence) {
+        if let Ok(raw) = serde_json::to_string(&seq) {
+            let _ = self.prefs.borrow_mut().set(PREFS_UPDATE_SEQ_KEY, &raw);
+        }
+        self.update_sequence = Some(seq);
+    }
+
     pub fn trigger_update_check(&mut self) {
         if let Some(ref handle) = self.app_handle {
             self.update_status = UpdateUiStatus::Checking;
-            check_for_updates_async(handle.clone());
+            check_for_updates_async(handle.clone(), self.update_sequence.clone());
         } else {
             self.update_status = UpdateUiStatus::UpToDate {
                 detail: format!("v{} (headless check complete)", env!("CARGO_PKG_VERSION")),

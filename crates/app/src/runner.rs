@@ -14,10 +14,10 @@ use std::time::Duration;
 use rune::AppHandle;
 use sciget_adapters::{
     BuiltinVmAdapter, BuiltinVmDiagnostics, CatalogStore, DEFAULT_UPDATE_FEED_URL,
-    PreflightOutcome, PullOutcome, ShutdownOutcome, StartOutcome, UpdateCheckOutcome,
-    check_for_updates, current_target_key, detect_nfs_on_linux, detect_shared_host,
-    expand_storage_dir, fetch_release_tags, probe_container_engine, start_container,
-    stop_owned_container, wait_for_jupyter_ready,
+    PersistedUpdateSequence, PreflightOutcome, PullOutcome, ShutdownOutcome, StartOutcome,
+    UpdateCheckOutcome, check_for_updates, current_target_key, detect_nfs_on_linux,
+    detect_shared_host, expand_storage_dir, fetch_release_tags, probe_container_engine,
+    start_container, stop_owned_container, wait_for_jupyter_ready,
 };
 use sciget_core::container::{ContainerEngine, ContainerLaunchPlan, resolve_container_name};
 use sciget_core::{
@@ -836,7 +836,10 @@ pub fn fetch_release_tags_async(handle: AppHandle<AppState>, domain_id: String, 
 }
 
 /// Fetches and cryptographically verifies a signed `rune-update` `latest.json` manifest.
-pub fn check_for_updates_async(handle: AppHandle<AppState>) {
+pub fn check_for_updates_async(
+    handle: AppHandle<AppState>,
+    previous_sequence: Option<PersistedUpdateSequence>,
+) {
     spawn_worker("sciget-check-updates", move || {
         let feed_url = std::env::var("SCIGET_UPDATE_FEED_URL")
             .ok()
@@ -859,15 +862,20 @@ pub fn check_for_updates_async(handle: AppHandle<AppState>) {
         };
 
         let target = current_target_key();
+        let prev_seq_state = previous_sequence.as_ref().map(PersistedUpdateSequence::to_sequence_state);
         match check_for_updates(
             &feed_url,
             &[pubkey_b64.as_str()],
             env!("CARGO_PKG_VERSION"),
             target,
-            None,
+            prev_seq_state.as_ref(),
         ) {
-            Ok((UpdateCheckOutcome::UpToDate { current_version }, _)) => {
+            Ok((UpdateCheckOutcome::UpToDate { current_version }, next_seq)) => {
+                let persisted = next_seq.as_ref().map(PersistedUpdateSequence::from);
                 handle.update(move |state, _| {
+                    if let Some(seq) = persisted {
+                        state.save_update_sequence(seq);
+                    }
                     state.update_status = UpdateUiStatus::UpToDate {
                         detail: format!("You are up to date (v{current_version})"),
                     };
@@ -877,9 +885,13 @@ pub fn check_for_updates_async(handle: AppHandle<AppState>) {
                 UpdateCheckOutcome::Available {
                     version, url, notes, ..
                 },
-                _,
+                next_seq,
             )) => {
+                let persisted = next_seq.as_ref().map(PersistedUpdateSequence::from);
                 handle.update(move |state, _| {
+                    if let Some(seq) = persisted {
+                        state.save_update_sequence(seq);
+                    }
                     state.push_log(format!("Signed update available: v{version}"));
                     state.update_status = UpdateUiStatus::Available { version, url, notes };
                 });
