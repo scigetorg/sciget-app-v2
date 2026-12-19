@@ -1,6 +1,14 @@
 //! Backend adapters, catalog loading/caching, and platform integration.
 
+pub mod builtin_vm;
+
 use std::process::Command;
+
+pub use builtin_vm::{
+    BuiltinVmAdapter, BuiltinVmConfig, BuiltinVmDiagnostics, NDAPPX_BIN_ENV, NDAPPX_CACHE_DIR_ENV,
+    NDAPPX_POLL_MS_ENV, PreflightOutcome, PullOutcome, ShutdownOutcome, StartOutcome,
+    default_ndappx_cache_dir, expand_storage_dir, resolve_ndappx_executable,
+};
 
 use sciget_core::{Availability, BackendKind, BlockCode, Catalog, CatalogError};
 use semver::Version;

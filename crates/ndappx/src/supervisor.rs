@@ -1,9 +1,10 @@
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 
 use thiserror::Error;
 
@@ -29,6 +30,8 @@ pub struct SpawnConfig {
     pub executable: PathBuf,
     pub cache_dir: PathBuf,
     pub extra_args: Vec<String>,
+    /// Optional environment variables passed exclusively to the child process.
+    pub env: Vec<(String, String)>,
 }
 
 /// Owns one `NeurodeskAppX --headless` child process, keeping stdin open so
@@ -53,6 +56,7 @@ impl NdappxSupervisor {
             .arg("--cache-dir")
             .arg(&config.cache_dir)
             .args(&config.extra_args)
+            .envs(config.env.iter().map(|(k, v)| (k, v)))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -123,6 +127,10 @@ impl NdappxSupervisor {
         NdappxClient::new(self.conn.clone())
     }
 
+    pub fn client_with_poll_interval(&self, interval: Duration) -> NdappxClient {
+        NdappxClient::with_poll_interval(self.conn.clone(), interval)
+    }
+
     pub fn connection(&self) -> &ReadyConnection {
         &self.conn
     }
@@ -138,12 +146,21 @@ impl NdappxSupervisor {
         self.log_path.lock().ok().and_then(|p| p.clone())
     }
 
-    pub fn shutdown_gracefully(mut self, timeout_seconds: u32) -> Result<(), SupervisorError> {
+    pub fn try_exit_status(&mut self) -> Option<ExitStatus> {
+        self.child.try_wait().ok().flatten()
+    }
+
+    pub fn shutdown_gracefully(self, timeout_seconds: u32) -> Result<(), SupervisorError> {
         let client = self.client();
         client.shutdown(timeout_seconds)?;
+        self.finish_after_shutdown();
+        Ok(())
+    }
+
+    /// Closes stdin and reaps the child after `/v1/shutdown` has already succeeded.
+    pub fn finish_after_shutdown(mut self) {
         drop(self._stdin.take());
         let _ = self.child.wait();
-        Ok(())
     }
 }
 

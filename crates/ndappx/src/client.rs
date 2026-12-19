@@ -103,11 +103,28 @@ impl NdappxClient {
         operation_id: &str,
         mut on_update: impl FnMut(&OperationResponse),
     ) -> Result<OperationResponse, ClientError> {
+        self.poll_operation_until(operation_id, |op| {
+            on_update(op);
+            true
+        })
+        .map(|opt| opt.expect("unconditional poller always returns terminal op"))
+    }
+
+    /// Polls `operation_id` every `poll_interval` until it reaches a terminal state or
+    /// `on_update` returns `false` (indicating caller-side cancellation).
+    pub fn poll_operation_until(
+        &self,
+        operation_id: &str,
+        mut on_update: impl FnMut(&OperationResponse) -> bool,
+    ) -> Result<Option<OperationResponse>, ClientError> {
         loop {
             let op = self.get_operation(operation_id)?;
-            on_update(&op);
+            let keep_polling = on_update(&op);
             if op.state.is_terminal() {
-                return Ok(op);
+                return Ok(Some(op));
+            }
+            if !keep_polling {
+                return Ok(None);
             }
             thread::sleep(self.poll_interval);
         }

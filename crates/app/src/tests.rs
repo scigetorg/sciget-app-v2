@@ -1,9 +1,121 @@
-use rune::{CloseResponse, Env, QuitResponse, Runtime, Tx};
-use sciget_core::{BackendKind, Session, TelemetryConsent};
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::{Arc, OnceLock, mpsc};
+use std::time::{Duration, Instant};
 
+use rune::{CloseResponse, Env, QuitResponse, Runtime, Tx};
+use sciget_adapters::{BuiltinVmAdapter, BuiltinVmConfig};
+use sciget_core::{
+    BackendKind, BootPhase, CvmfsMode, DesktopSurfaceState, Event, GpuChoice, GpuOutcome,
+    HomeMode, JupyterWindowState, Session, SessionStage, SettingsTab, StopReason,
+    TelemetryConsent, ThemeMode,
+};
+
+use crate::runner::{EffectRunner, EventSink};
 use crate::state::{AppState, Overlay, SCENES};
-use crate::view::view;
+use crate::view::{jupyter_window_view, view};
 use crate::{on_close_request, on_quit_request};
+
+struct ChannelSink {
+    tx: mpsc::Sender<(Event, Option<String>)>,
+}
+
+impl EventSink for ChannelSink {
+    fn emit(&self, event: Event, log_line: Option<String>) {
+        let _ = self.tx.send((event, log_line));
+    }
+}
+
+fn fake_ndappx_binary() -> PathBuf {
+    static BIN: OnceLock<PathBuf> = OnceLock::new();
+    BIN.get_or_init(|| {
+        let bin_name = if cfg!(target_os = "windows") {
+            "fake-ndappx.exe"
+        } else {
+            "fake-ndappx"
+        };
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(deps_dir) = exe.parent()
+            && let Some(profile_dir) = deps_dir.parent()
+        {
+            let candidate = profile_dir.join(bin_name);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+        let status = Command::new(env!("CARGO"))
+            .args(["build", "-p", "sciget-testkit", "--bin", "fake-ndappx"])
+            .status()
+            .expect("invoke cargo build for fake-ndappx");
+        assert!(status.success(), "building fake-ndappx failed");
+        let exe = std::env::current_exe().expect("current_exe");
+        exe.parent()
+            .and_then(|d| d.parent())
+            .expect("target profile dir")
+            .join(bin_name)
+    })
+    .clone()
+}
+
+type EventRx = mpsc::Receiver<(Event, Option<String>)>;
+
+fn setup_t4_state(scenario: &str) -> (AppState, Arc<EffectRunner>, EventRx) {
+    let bin = fake_ndappx_binary();
+    let cache_dir = std::env::temp_dir().join(format!(
+        "sciget-app-v2-t4-{scenario}-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&cache_dir).expect("create temp cache dir");
+
+    let vm = Arc::new(BuiltinVmAdapter::new(BuiltinVmConfig {
+        executable: Some(bin),
+        cache_dir: Some(cache_dir),
+        poll_interval: Duration::from_millis(5),
+        child_env: vec![("FAKE_NDAPPX_SCENARIO".into(), scenario.into())],
+    }));
+
+    let (tx, rx) = mpsc::channel();
+    let sink = Arc::new(ChannelSink { tx });
+    let runner = Arc::new(EffectRunner::new(vm, sink));
+
+    let mut state = AppState::default_for_scene();
+    state.attach_runtime(Arc::clone(&runner), None);
+    (state, runner, rx)
+}
+
+fn pump_until(
+    state: &mut AppState,
+    rx: &mpsc::Receiver<(Event, Option<String>)>,
+    timeout: Duration,
+    mut pred: impl FnMut(&AppState, &[Event]) -> bool,
+) -> Vec<Event> {
+    let start = Instant::now();
+    let mut seen = Vec::new();
+    while !pred(state, &seen) {
+        let remaining = timeout
+            .checked_sub(start.elapsed())
+            .expect("timed out waiting for T4 session condition");
+        let (ev, log_line) = rx
+            .recv_timeout(remaining)
+            .expect("timed out receiving Event from EffectRunner");
+        if let Some(line) = log_line {
+            state.push_log(line);
+        }
+        seen.push(ev.clone());
+        state.dispatch(ev);
+    }
+    seen
+}
+
+fn click_key(rt: &mut Runtime<AppState>, key: &str, t: f64) {
+    let (x, y) = rt
+        .find(key)
+        .unwrap_or_else(|| panic!("expected control key '{key}' to be present"));
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(t);
+}
 
 #[test]
 fn state_ledger_every_scene_renders_in_light_and_dark() {
@@ -31,22 +143,13 @@ fn t2_catalog_launch_favorite_and_quit_guard() {
     );
     rt.frame(0.0);
 
-    // Toggle favorite on neuroimaging domain.
-    let (x, y) = rt.find("fav-neuroimaging").expect("fav button");
-    rt.pointer_down(x, y);
-    rt.pointer_up(x, y);
-    rt.frame(0.1);
+    click_key(&mut rt, "fav-neuroimaging", 0.1);
     assert!(rt.state.is_favorite("neuroimaging"));
 
-    // Launch neuroimaging on Built-in VM -> transitions to Preflight.
-    let (x, y) = rt.find("launch-neuroimaging").expect("launch button");
-    rt.pointer_down(x, y);
-    rt.pointer_up(x, y);
-    rt.frame(0.2);
+    click_key(&mut rt, "launch-neuroimaging", 0.2);
     assert!(matches!(rt.state.session, Session::Preflight { .. }));
     assert!(rt.find("session-progress-card").is_some());
 
-    // Closing or quitting while active defers and opens ConfirmQuit.
     let mut close_resp = CloseResponse::Close;
     rt.update(|s: &mut AppState, tx: &mut Tx| close_resp = on_close_request(s, tx));
     rt.frame(0.3);
@@ -68,26 +171,614 @@ fn t2_engine_picker_and_telemetry_consent_flows() {
     );
     rt.frame(0.0);
 
-    let (x, y) = rt.find("btn-engine-picker").unwrap();
-    rt.pointer_down(x, y);
-    rt.pointer_up(x, y);
-    rt.frame(0.1);
+    click_key(&mut rt, "btn-engine-picker", 0.1);
     assert_eq!(rt.state.overlay, Overlay::EnginePicker);
 
-    let (x, y) = rt.find("select-engine-Docker").unwrap();
-    rt.pointer_down(x, y);
-    rt.pointer_up(x, y);
-    rt.frame(0.2);
+    click_key(&mut rt, "select-engine-Docker", 0.2);
     assert_eq!(rt.state.settings.default_backend, BackendKind::Docker);
     assert_eq!(rt.state.overlay, Overlay::None);
 
-    // Open Consent overlay and accept telemetry.
     rt.update(|s: &mut AppState, _| s.overlay = Overlay::Consent);
     rt.frame(0.3);
-    let (x, y) = rt.find("btn-consent-accept").unwrap();
-    rt.pointer_down(x, y);
-    rt.pointer_up(x, y);
-    rt.frame(0.4);
+    click_key(&mut rt, "btn-consent-accept", 0.4);
     assert_eq!(rt.state.settings.telemetry_consent, TelemetryConsent::On);
     assert_eq!(rt.state.overlay, Overlay::None);
+}
+
+#[test]
+fn t2_settings_interactive_controls_and_folder_picker() {
+    let mut rt = Runtime::new(
+        AppState::default_for_scene(),
+        view,
+        (980.0, 680.0),
+        Env::new(false, 1.0),
+    );
+    rt.frame(0.0);
+
+    click_key(&mut rt, "btn-open-settings", 0.1);
+    assert_eq!(rt.state.overlay, Overlay::Settings(SettingsTab::General));
+
+    // General: Theme Light / Dark / System + tray toggle + backend buttons.
+    click_key(&mut rt, "btn-theme-dark", 0.2);
+    assert_eq!(rt.state.settings.theme, ThemeMode::Dark);
+    click_key(&mut rt, "btn-theme-light", 0.3);
+    assert_eq!(rt.state.settings.theme, ThemeMode::Light);
+    click_key(&mut rt, "btn-theme-system", 0.4);
+    assert_eq!(rt.state.settings.theme, ThemeMode::System);
+
+    let prev_tray = rt.state.settings.keep_running_in_tray;
+    click_key(&mut rt, "btn-settings-toggle-tray", 0.5);
+    assert_eq!(rt.state.settings.keep_running_in_tray, !prev_tray);
+
+    click_key(&mut rt, "btn-settings-backend-Docker", 0.6);
+    assert_eq!(rt.state.settings.default_backend, BackendKind::Docker);
+    click_key(&mut rt, "btn-settings-backend-BuiltinVm", 0.7);
+    assert_eq!(rt.state.settings.default_backend, BackendKind::BuiltinVm);
+
+    // Resources: CPU, RAM, GPU Auto/On/Off.
+    click_key(&mut rt, "settings-tab-Resources", 0.8);
+    assert_eq!(rt.state.overlay, Overlay::Settings(SettingsTab::Resources));
+
+    let base_cpus = rt.state.settings.resources.cpus;
+    click_key(&mut rt, "btn-settings-cpu-inc", 0.9);
+    assert_eq!(rt.state.settings.resources.cpus, base_cpus + 1);
+    click_key(&mut rt, "btn-settings-cpu-dec", 1.0);
+    assert_eq!(rt.state.settings.resources.cpus, base_cpus);
+
+    let base_ram = rt.state.settings.resources.memory_mib;
+    click_key(&mut rt, "btn-settings-ram-inc", 1.1);
+    assert_eq!(rt.state.settings.resources.memory_mib, base_ram + 1024);
+    click_key(&mut rt, "btn-settings-ram-dec", 1.2);
+    assert_eq!(rt.state.settings.resources.memory_mib, base_ram);
+
+    click_key(&mut rt, "btn-settings-gpu-on", 1.3);
+    assert_eq!(rt.state.settings.resources.gpu, GpuChoice::On);
+    click_key(&mut rt, "btn-settings-gpu-off", 1.4);
+    assert_eq!(rt.state.settings.resources.gpu, GpuChoice::Off);
+    click_key(&mut rt, "btn-settings-gpu-auto", 1.5);
+    assert_eq!(rt.state.settings.resources.gpu, GpuChoice::Auto);
+
+    // Storage: folder picker via Tx::open_folder, reset, home & CVMFS modes.
+    click_key(&mut rt, "settings-tab-Storage", 1.6);
+    click_key(&mut rt, "btn-settings-browse-storage", 1.7);
+    rt.resolve_file_dialog(Some(PathBuf::from("/data/neurodesk-storage")))
+        .expect("resolve pending folder dialog");
+    rt.frame(1.8);
+    assert_eq!(
+        rt.state.settings.storage_directory,
+        "/data/neurodesk-storage"
+    );
+
+    click_key(&mut rt, "btn-settings-reset-storage", 1.9);
+    assert_eq!(
+        rt.state.settings.storage_directory,
+        "~/neurodesktop-storage"
+    );
+
+    click_key(&mut rt, "btn-settings-home-ephemeral", 2.0);
+    assert_eq!(rt.state.settings.home_mode, HomeMode::Ephemeral);
+    click_key(&mut rt, "btn-settings-home-persistent", 2.1);
+    assert_eq!(rt.state.settings.home_mode, HomeMode::Persistent);
+
+    click_key(&mut rt, "btn-settings-cvmfs-download", 2.2);
+    assert_eq!(rt.state.settings.cvmfs_mode, CvmfsMode::Download);
+    click_key(&mut rt, "btn-settings-cvmfs-stream", 2.3);
+    assert_eq!(rt.state.settings.cvmfs_mode, CvmfsMode::Stream);
+}
+
+#[test]
+fn t2_diagnostics_drawer_and_jupyter_window_strip_tokens() {
+    let mut s = AppState::default_for_scene();
+    SCENES
+        .iter()
+        .find(|&&(name, _)| name == "running-vm")
+        .unwrap()
+        .1(&mut s);
+
+    let mut rt = Runtime::new(s, view, (980.0, 680.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    click_key(&mut rt, "btn-toggle-diagnostics", 0.1);
+    assert!(rt.state.diagnostics_open);
+    assert!(rt.find("diagnostics-drawer").is_some());
+
+    click_key(&mut rt, "btn-diagnostics-toggle-logs", 0.2);
+    assert!(rt.state.diagnostics_show_logs);
+    assert!(rt.find("diagnostics-log-tail").is_some());
+
+    let report = rt.state.redacted_diagnostics_report();
+    assert!(report.contains("http://127.0.0.1:18888/lab"));
+    assert!(!report.contains("token="));
+    assert!(!report.contains("?token"));
+
+    click_key(&mut rt, "btn-diagnostics-copy-report", 0.3);
+    assert!(rt.state.status_notice.is_some());
+
+    click_key(&mut rt, "btn-diagnostics-close", 0.4);
+    assert!(!rt.state.diagnostics_open);
+
+    // Render the secondary in-app Jupyter window view and verify toolbar & token stripping.
+    let jup_state = rt.state.clone();
+    let mut jup_rt = Runtime::new(
+        jup_state,
+        jupyter_window_view,
+        (1180.0, 800.0),
+        Env::new(true, 1.0),
+    );
+    jup_rt.frame(0.0);
+    assert!(jup_rt.find("jupyter-top-bar").is_some());
+    assert!(jup_rt.find("jupyter-native-view").is_some());
+    assert_eq!(
+        jup_rt.state.sanitized_jupyter_url().as_deref(),
+        Some("http://127.0.0.1:18888/lab")
+    );
+
+    click_key(&mut jup_rt, "btn-jupyter-reload", 0.1);
+    click_key(&mut jup_rt, "btn-jupyter-copy-url", 0.2);
+    assert!(jup_rt.state.status_notice.is_some());
+    click_key(&mut jup_rt, "btn-jupyter-diagnostics", 0.3);
+    assert!(jup_rt.state.diagnostics_open);
+    click_key(&mut jup_rt, "btn-jupyter-stop", 0.4);
+    assert_eq!(jup_rt.state.overlay, Overlay::ConfirmStop);
+}
+
+#[test]
+fn t4_full_stack_ok_launch_desktop_jupyter_and_stop() {
+    let (mut state, runner, rx) = setup_t4_state("ok");
+
+    state.launch_entry("neuroimaging");
+    assert!(matches!(state.session, Session::Preflight { .. }));
+
+    let seen = pump_until(&mut state, &rx, Duration::from_secs(10), |s, _| {
+        matches!(s.session, Session::Running { .. })
+    });
+
+    assert!(
+        seen.iter()
+            .any(|e| matches!(e, Event::PreflightPassed { .. })),
+        "expected PreflightPassed event"
+    );
+    assert!(
+        seen.iter()
+            .any(|e| matches!(e, Event::PullProgress { .. })),
+        "expected PullProgress event"
+    );
+    assert!(
+        seen.iter().any(|e| matches!(
+            e,
+            Event::BootPhaseChanged {
+                phase: BootPhase::StartingJupyter,
+                ..
+            }
+        )),
+        "expected BootPhase::StartingJupyter event"
+    );
+
+    match &state.session {
+        Session::Running { running, .. } => {
+            assert_eq!(running.vm_or_container_id, "vm_1");
+            assert_eq!(running.jupyter_window, JupyterWindowState::Open);
+            assert_eq!(
+                running.gpu,
+                GpuOutcome::HardwareAccelerated {
+                    renderer: Some("Fake VirGL".into())
+                }
+            );
+            let ep = running.jupyter.as_ref().expect("jupyter endpoint");
+            assert_eq!(ep.base_url, "http://127.0.0.1:18888/lab");
+            assert!(!ep.base_url.contains("fakejup"));
+        }
+        other => panic!("expected Running session, got {other:?}"),
+    }
+    assert!(state.jupyter_host.is_open());
+    assert_eq!(
+        state.sanitized_jupyter_url().as_deref(),
+        Some("http://127.0.0.1:18888/lab")
+    );
+
+    // Open integrated desktop through EffectRunner -> fake-ndappx /v1/vms/vm_1/glass.
+    state.dispatch(Event::OpenDesktopRequested);
+    pump_until(&mut state, &rx, Duration::from_secs(5), |s, _| {
+        matches!(
+            s.session,
+            Session::Running { ref running, .. } if running.desktop == DesktopSurfaceState::Open
+        )
+    });
+
+    // Stop cleanly -> closes Jupyter window and reaps NeurodeskAppX child.
+    state.dispatch(Event::StopRequested(StopReason::UserStop));
+    assert!(!state.jupyter_host.is_open());
+    pump_until(&mut state, &rx, Duration::from_secs(5), |s, _| {
+        matches!(s.session, Session::Idle)
+    });
+    assert!(!runner.has_active_supervisor());
+}
+
+#[test]
+fn t4_full_stack_pull_failed() {
+    let (mut state, runner, rx) = setup_t4_state("pull_failed");
+    state.launch_entry("neuroimaging");
+
+    pump_until(&mut state, &rx, Duration::from_secs(10), |s, _| {
+        matches!(s.session, Session::Failed { .. })
+    });
+
+    match &state.session {
+        Session::Failed { stage, error, .. } => {
+            assert_eq!(*stage, SessionStage::Pulling);
+            assert_eq!(error.code, "pull_failed");
+        }
+        other => panic!("expected Failed at Pulling, got {other:?}"),
+    }
+    assert!(!state.jupyter_host.is_open());
+    runner.force_drop_supervisor();
+}
+
+#[test]
+fn t4_full_stack_virtualization_denied() {
+    let (mut state, runner, rx) = setup_t4_state("virtualization_denied");
+    state.launch_entry("neuroimaging");
+
+    pump_until(&mut state, &rx, Duration::from_secs(10), |s, _| {
+        matches!(s.session, Session::Failed { .. })
+    });
+
+    match &state.session {
+        Session::Failed { stage, error, .. } => {
+            assert_eq!(*stage, SessionStage::Preflight);
+            assert_eq!(error.code, "kvm_permission_denied");
+        }
+        other => panic!("expected Failed at Preflight, got {other:?}"),
+    }
+    runner.force_drop_supervisor();
+}
+
+#[test]
+fn t4_full_stack_shutdown_504_once_retries_and_stops() {
+    let (mut state, runner, rx) = setup_t4_state("shutdown_504_once");
+    state.launch_entry("neuroimaging");
+
+    pump_until(&mut state, &rx, Duration::from_secs(10), |s, _| {
+        matches!(s.session, Session::Running { .. })
+    });
+
+    state.dispatch(Event::StopRequested(StopReason::UserStop));
+    let seen = pump_until(&mut state, &rx, Duration::from_secs(10), |s, _| {
+        matches!(s.session, Session::Idle)
+    });
+
+    assert!(
+        seen.iter()
+            .any(|e| matches!(e, Event::ShutdownTimedOut { .. })),
+        "expected HTTP 504 ShutdownTimedOut retry event before Stopped"
+    );
+    assert!(
+        seen.iter().any(|e| matches!(e, Event::Stopped { .. })),
+        "expected final Stopped event after 504 retry"
+    );
+    assert!(!runner.has_active_supervisor());
+}
+
+#[test]
+fn t4_full_stack_exit_early_reports_backend_exited() {
+    let (mut state, runner, rx) = setup_t4_state("exit_early");
+    state.launch_entry("neuroimaging");
+
+    let seen = pump_until(&mut state, &rx, Duration::from_secs(10), |s, _| {
+        matches!(s.session, Session::Failed { .. })
+    });
+
+    assert!(
+        seen.iter()
+            .any(|e| matches!(e, Event::BackendExitedUnexpectedly { .. })),
+        "expected BackendExitedUnexpectedly for exit_early"
+    );
+    match &state.session {
+        Session::Failed { stage, error, .. } => {
+            assert_eq!(*stage, SessionStage::Preflight);
+            assert_eq!(error.code, "backend_exited");
+        }
+        other => panic!("expected Failed(backend_exited), got {other:?}"),
+    }
+    assert!(!runner.has_active_supervisor());
+}
+
+fn is_interactive_role(role: &str) -> bool {
+    matches!(
+        role,
+        "button" | "textbox" | "text_input" | "switch" | "checkbox" | "radio" | "slider" | "tab"
+    )
+}
+
+fn collect_keyed_interactive_controls(rt: &Runtime<AppState>, out: &mut BTreeSet<String>) {
+    for el in rt.elements() {
+        if let Some(key) = el.key
+            && !el.disabled
+            && !el.inert
+            && is_interactive_role(el.role)
+        {
+            out.insert(key);
+        }
+    }
+}
+
+/// Control Coverage Ledger: discovers every enabled keyed interactive control rendered across
+/// every scene (including every Settings tab, Diagnostics drawer, status notice, and the
+/// secondary in-app Jupyter window) and verifies 100% of them are exercised in a live `Runtime`.
+#[test]
+fn control_coverage_ledger_every_keyed_interactive_control_is_exercised() {
+    let mut discovered = BTreeSet::new();
+
+    // 1. Discover controls across all registered main-window scenes.
+    for &(_name, setup) in SCENES {
+        let mut s = AppState::default_for_scene();
+        setup(&mut s);
+        let mut rt = Runtime::new(s, view, (980.0, 680.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        collect_keyed_interactive_controls(&rt, &mut discovered);
+    }
+
+    // Also discover controls when Docker backend enables non-VM catalog cards,
+    // when status notice is visible, and when the secondary Jupyter window is open.
+    {
+        let mut s = AppState::default_for_scene();
+        s.settings.default_backend = BackendKind::Docker;
+        s.status_notice = Some("Ready".into());
+        let mut rt = Runtime::new(s, view, (980.0, 680.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        collect_keyed_interactive_controls(&rt, &mut discovered);
+    }
+    {
+        let mut s = AppState::default_for_scene();
+        SCENES
+            .iter()
+            .find(|&&(name, _)| name == "running-vm")
+            .unwrap()
+            .1(&mut s);
+        let mut rt = Runtime::new(s, jupyter_window_view, (1180.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        collect_keyed_interactive_controls(&rt, &mut discovered);
+    }
+
+    assert!(
+        !discovered.is_empty(),
+        "expected discovered interactive controls"
+    );
+
+    // 2. Exercise every discovered control via real Runtime pointer clicks / interactions.
+    let mut exercised = BTreeSet::new();
+
+    // Helper: clicks a key on `rt` and records it in `exercised`.
+    let mut exercise_click = |rt: &mut Runtime<AppState>, key: &str, t: f64| {
+        click_key(rt, key, t);
+        exercised.insert(key.to_owned());
+    };
+
+    // Catalog + top-bar + notice controls (including Docker backend cards).
+    {
+        let mut s = AppState::default_for_scene();
+        s.settings.default_backend = BackendKind::Docker;
+        s.status_notice = Some("Notice".into());
+        let catalog_ids: Vec<String> = s.catalog.entries.iter().map(|e| e.id.clone()).collect();
+        let mut rt = Runtime::new(s, view, (980.0, 680.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+
+        exercise_click(&mut rt, "btn-dismiss-notice", 0.1);
+        exercise_click(&mut rt, "catalog-search", 0.2);
+        if rt.find("input").is_some() {
+            exercise_click(&mut rt, "input", 0.25);
+        }
+
+        for (i, id) in catalog_ids.iter().enumerate() {
+            let fav_key = format!("fav-{id}");
+            if rt.find(&fav_key).is_some() {
+                exercise_click(&mut rt, &fav_key, 0.3 + i as f64 * 0.05);
+            }
+        }
+        // Launch each catalog card from fresh Idle state so every launch-* control is exercised.
+        for id in &catalog_ids {
+            let mut ls = AppState::default_for_scene();
+            ls.settings.default_backend = BackendKind::Docker;
+            let mut lrt = Runtime::new(ls, view, (980.0, 680.0), Env::new(false, 1.0));
+            lrt.frame(0.0);
+            let launch_key = format!("launch-{id}");
+            if lrt.find(&launch_key).is_some() {
+                exercise_click(&mut lrt, &launch_key, 0.1);
+            }
+        }
+
+        exercise_click(&mut rt, "btn-engine-picker", 1.0);
+        for kind in [
+            BackendKind::BuiltinVm,
+            BackendKind::Docker,
+            BackendKind::Podman,
+        ] {
+            rt.update(|st: &mut AppState, _| st.overlay = Overlay::EnginePicker);
+            rt.frame(1.1);
+            exercise_click(&mut rt, &format!("select-engine-{kind:?}"), 1.2);
+        }
+
+        exercise_click(&mut rt, "btn-open-remote", 1.3);
+        exercise_click(&mut rt, "remote-url-input", 1.4);
+        exercise_click(&mut rt, "btn-connect-remote", 1.5);
+
+        exercise_click(&mut rt, "btn-open-about", 1.6);
+        exercise_click(&mut rt, "close", 1.7);
+        assert_eq!(rt.state.overlay, Overlay::None);
+
+        exercise_click(&mut rt, "btn-open-settings", 1.8);
+    }
+
+    // All Settings tabs and every control inside each tab.
+    {
+        let mut rt = Runtime::new(
+            AppState::default_for_scene(),
+            view,
+            (980.0, 680.0),
+            Env::new(false, 1.0),
+        );
+        rt.update(|st: &mut AppState, _| st.overlay = Overlay::Settings(SettingsTab::General));
+        rt.frame(0.0);
+
+        let tab_controls: &[(SettingsTab, &[&str])] = &[
+            (
+                SettingsTab::General,
+                &[
+                    "btn-theme-system",
+                    "btn-theme-light",
+                    "btn-theme-dark",
+                    "btn-settings-backend-BuiltinVm",
+                    "btn-settings-backend-Docker",
+                    "btn-settings-backend-Podman",
+                    "btn-settings-toggle-tray",
+                ],
+            ),
+            (
+                SettingsTab::Resources,
+                &[
+                    "btn-settings-cpu-dec",
+                    "btn-settings-cpu-inc",
+                    "btn-settings-ram-dec",
+                    "btn-settings-ram-inc",
+                    "btn-settings-gpu-auto",
+                    "btn-settings-gpu-on",
+                    "btn-settings-gpu-off",
+                ],
+            ),
+            (
+                SettingsTab::Storage,
+                &[
+                    "btn-settings-browse-storage",
+                    "btn-settings-reset-storage",
+                    "btn-settings-home-persistent",
+                    "btn-settings-home-ephemeral",
+                    "btn-settings-cvmfs-stream",
+                    "btn-settings-cvmfs-download",
+                ],
+            ),
+            (
+                SettingsTab::Privacy,
+                &["btn-settings-telemetry-off", "btn-settings-telemetry-on"],
+            ),
+            (SettingsTab::Updates, &["btn-settings-toggle-updates"]),
+            (SettingsTab::Advanced, &["btn-settings-reset-all"]),
+        ];
+
+        let mut t = 0.1;
+        for &(tab, keys) in tab_controls {
+            let tab_key = format!("settings-tab-{tab:?}");
+            exercise_click(&mut rt, &tab_key, t);
+            t += 0.1;
+            for &key in keys {
+                exercise_click(&mut rt, key, t);
+                if key == "btn-settings-browse-storage" {
+                    let _ = rt.resolve_file_dialog(None);
+                    rt.frame(t + 0.05);
+                }
+                t += 0.1;
+            }
+        }
+    }
+
+    // Progress (Cancel + Logs), Running (Desktop + Jupyter + Diagnostics + Stop),
+    // Failed (Retry + Software Retry + Dismiss), Consent, ConfirmStop, ConfirmQuit.
+    {
+        let mut s = AppState::default_for_scene();
+        SCENES
+            .iter()
+            .find(|&&(n, _)| n == "pulling")
+            .unwrap()
+            .1(&mut s);
+        let mut rt = Runtime::new(s, view, (980.0, 680.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        exercise_click(&mut rt, "btn-toggle-logs", 0.1);
+        exercise_click(&mut rt, "btn-cancel-session", 0.2);
+    }
+    {
+        let mut s = AppState::default_for_scene();
+        SCENES
+            .iter()
+            .find(|&&(n, _)| n == "running-vm")
+            .unwrap()
+            .1(&mut s);
+        let mut rt = Runtime::new(s, view, (980.0, 680.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        exercise_click(&mut rt, "btn-open-desktop", 0.1);
+        exercise_click(&mut rt, "btn-open-jupyter", 0.2);
+        exercise_click(&mut rt, "btn-toggle-diagnostics", 0.3);
+        exercise_click(&mut rt, "btn-diagnostics-copy-report", 0.4);
+        exercise_click(&mut rt, "btn-diagnostics-toggle-logs", 0.5);
+        exercise_click(&mut rt, "btn-diagnostics-close", 0.6);
+        exercise_click(&mut rt, "btn-stop-session", 0.7);
+        exercise_click(&mut rt, "btn-confirm-stop-cancel", 0.8);
+        exercise_click(&mut rt, "btn-stop-session", 0.9);
+        exercise_click(&mut rt, "btn-confirm-stop-ok", 1.0);
+    }
+    {
+        for key in ["btn-retry-session", "btn-retry-software", "btn-dismiss-failure"] {
+            let mut s = AppState::default_for_scene();
+            SCENES
+                .iter()
+                .find(|&&(n, _)| n == "failed")
+                .unwrap()
+                .1(&mut s);
+            let mut rt = Runtime::new(s, view, (980.0, 680.0), Env::new(false, 1.0));
+            rt.frame(0.0);
+            exercise_click(&mut rt, key, 0.1);
+        }
+    }
+    {
+        for key in ["btn-consent-decline", "btn-consent-accept"] {
+            let mut s = AppState::default_for_scene();
+            s.overlay = Overlay::Consent;
+            let mut rt = Runtime::new(s, view, (980.0, 680.0), Env::new(false, 1.0));
+            rt.frame(0.0);
+            exercise_click(&mut rt, key, 0.1);
+        }
+    }
+    {
+        for key in ["btn-confirm-quit-cancel", "btn-confirm-quit-ok"] {
+            let mut s = AppState::default_for_scene();
+            SCENES
+                .iter()
+                .find(|&&(n, _)| n == "confirm-quit")
+                .unwrap()
+                .1(&mut s);
+            let mut rt = Runtime::new(s, view, (980.0, 680.0), Env::new(false, 1.0));
+            rt.frame(0.0);
+            exercise_click(&mut rt, key, 0.1);
+        }
+    }
+    {
+        let mut s = AppState::default_for_scene();
+        SCENES
+            .iter()
+            .find(|&&(n, _)| n == "running-vm")
+            .unwrap()
+            .1(&mut s);
+        let mut rt = Runtime::new(s, jupyter_window_view, (1180.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        for (i, key) in [
+            "btn-jupyter-open-desktop",
+            "btn-jupyter-reload",
+            "btn-jupyter-copy-url",
+            "btn-jupyter-diagnostics",
+            "btn-jupyter-stop",
+        ]
+        .iter()
+        .enumerate()
+        {
+            exercise_click(&mut rt, key, 0.1 + i as f64 * 0.1);
+        }
+    }
+
+    // 3. Machine-checked ledger assertion: every discovered keyed control must be exercised!
+    let uncovered: Vec<&String> = discovered
+        .iter()
+        .filter(|k| !exercised.contains(*k))
+        .collect();
+    assert!(
+        uncovered.is_empty(),
+        "Control Coverage Ledger FAILED — unexercised keyed interactive controls: {uncovered:?}\nDiscovered: {discovered:?}"
+    );
 }
