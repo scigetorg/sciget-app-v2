@@ -479,12 +479,13 @@ impl AppState {
                         endpoint,
                         false,
                         supports_desktop,
+                        false,
                         self.app_handle.clone(),
                         tx,
                     );
                 }
                 Effect::CloseJupyterWindow => {
-                    self.jupyter_host.close();
+                    self.jupyter_host.close_managed();
                     self.glass_host.close();
                 }
                 Effect::NotifySessionReady { app_title } => {
@@ -581,6 +582,7 @@ impl AppState {
                         &endpoint,
                         true,
                         false,
+                        true,
                         self.app_handle.clone(),
                         tx,
                     );
@@ -757,14 +759,14 @@ impl AppState {
         if !self.log_lines.is_empty() {
             lines.push("--- Session Logs ---".into());
             for line in self.log_lines.iter().rev().take(15).rev() {
-                lines.push(line.clone());
+                lines.push(redact_secrets(line));
             }
         }
 
         if !diag.stderr_tail.is_empty() {
             lines.push("--- NeurodeskAppX Stderr ---".into());
             for line in diag.stderr_tail.iter().rev().take(15).rev() {
-                lines.push(line.clone());
+                lines.push(redact_secrets(line));
             }
         }
 
@@ -774,6 +776,76 @@ impl AppState {
 
 pub fn app_semver() -> Version {
     Version::new(2, 2, 0)
+}
+
+/// Scrubs `token=<...>`, `Bearer <...>`, and 64-char hex secrets from diagnostic lines so
+/// neither session logs nor raw sidecar stderr can leak credentials when copied.
+pub fn redact_secrets(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while !rest.is_empty() {
+        let lower = rest.to_ascii_lowercase();
+        let next_tok = lower.find("token=");
+        let next_bearer = lower.find("bearer ");
+        match (next_tok, next_bearer) {
+            (Some(ti), Some(bi)) if bi < ti => {
+                out.push_str(&rest[..bi]);
+                out.push_str("Bearer [REDACTED]");
+                let after = &rest[bi + 7..];
+                let end = after
+                    .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';'))
+                    .unwrap_or(after.len());
+                rest = &after[end..];
+            }
+            (Some(ti), _) => {
+                out.push_str(&rest[..ti]);
+                out.push_str("token=[REDACTED]");
+                let after = &rest[ti + 6..];
+                let end = after
+                    .find(|c: char| {
+                        c.is_whitespace() || matches!(c, '&' | '#' | '"' | '\'' | ',' | ';')
+                    })
+                    .unwrap_or(after.len());
+                rest = &after[end..];
+            }
+            (None, Some(bi)) => {
+                out.push_str(&rest[..bi]);
+                out.push_str("Bearer [REDACTED]");
+                let after = &rest[bi + 7..];
+                let end = after
+                    .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';'))
+                    .unwrap_or(after.len());
+                rest = &after[end..];
+            }
+            (None, None) => {
+                out.push_str(rest);
+                break;
+            }
+        }
+    }
+
+    // Also scrub standalone 64-hex-character Jupyter tokens.
+    let mut scrubbed = String::with_capacity(out.len());
+    let bytes = out.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_hexdigit() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_hexdigit() {
+                i += 1;
+            }
+            if i - start == 64 {
+                scrubbed.push_str("[REDACTED_HEX_TOKEN]");
+            } else {
+                scrubbed.push_str(&out[start..i]);
+            }
+        } else {
+            let ch = out[i..].chars().next().unwrap();
+            scrubbed.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    scrubbed
 }
 
 pub fn sample_spec(backend: BackendKind) -> LaunchSpec {

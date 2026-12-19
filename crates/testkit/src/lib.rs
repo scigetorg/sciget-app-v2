@@ -1,4 +1,4 @@
-//! Test doubles and loopback `fake-ndappx` protocol server for T1 and T4 tests.
+//! Test doubles and OpenAPI 3.1-conformant loopback `fake-ndappx` protocol server for T1 and T4 tests.
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -17,6 +17,13 @@ use sciget_ndappx::glass_bridge::{
 use sciget_ndappx::{
     DirtyRect, GlassFrame, GlassInputEvent, GlassServerMessage, PixelFormat, ReadyConnection,
 };
+use serde_json::{Value, json};
+
+pub const VENDORS_OPENAPI_JSON: &str =
+    include_str!("../../../third_party/ndappx/headless.openapi.json");
+
+const FAKE_JUPYTER_TOKEN: &str =
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FakeScenario {
@@ -24,6 +31,10 @@ pub enum FakeScenario {
     VirtualizationDenied,
     Shutdown504Once,
     PullFailed,
+    GpuFallback,
+    SlowPull,
+    SlowBoot,
+    CrashWhileRunning,
 }
 
 impl FakeScenario {
@@ -32,10 +43,16 @@ impl FakeScenario {
             "virtualization_denied" => Self::VirtualizationDenied,
             "shutdown_504_once" => Self::Shutdown504Once,
             "pull_failed" => Self::PullFailed,
+            "gpu_fallback" => Self::GpuFallback,
+            "slow_pull" => Self::SlowPull,
+            "slow_boot" => Self::SlowBoot,
+            "crash_while_running" => Self::CrashWhileRunning,
             _ => Self::Ok,
         }
     }
 }
+
+type IdempotencyRecord = (String, u16, Option<String>, String);
 
 #[derive(Debug)]
 struct ServerState {
@@ -43,8 +60,11 @@ struct ServerState {
     token: String,
     host_header: String,
     shutdown_attempts: AtomicU32,
+    shutting_down: AtomicBool,
+    vm_started: AtomicBool,
+    jupyter_port: AtomicU32,
     poll_counts: Mutex<HashMap<String, u32>>,
-    idempotency: Mutex<HashMap<String, (String, u16, String)>>,
+    idempotency: Mutex<HashMap<String, IdempotencyRecord>>,
     glass_inputs: Mutex<Vec<GlassInputEvent>>,
     stop: AtomicBool,
 }
@@ -77,6 +97,9 @@ impl FakeNdappxServer {
             token: token_str,
             host_header,
             shutdown_attempts: AtomicU32::new(0),
+            shutting_down: AtomicBool::new(false),
+            vm_started: AtomicBool::new(false),
+            jupyter_port: AtomicU32::new(18888),
             poll_counts: Mutex::new(HashMap::new()),
             idempotency: Mutex::new(HashMap::new()),
             glass_inputs: Mutex::new(Vec::new()),
@@ -106,6 +129,10 @@ impl FakeNdappxServer {
         }
     }
 
+    pub fn vm_started(&self) -> bool {
+        self.state.vm_started.load(Ordering::Acquire)
+    }
+
     pub fn recorded_glass_inputs(&self) -> Vec<GlassInputEvent> {
         self.state.glass_inputs.lock().unwrap().clone()
     }
@@ -122,6 +149,18 @@ impl Drop for FakeNdappxServer {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+fn error_envelope(code: &str, message: &str, retryable: bool) -> String {
+    json!({
+        "error": {
+            "code": code,
+            "message": message,
+            "details": {},
+            "retryable": retryable,
+        }
+    })
+    .to_string()
 }
 
 fn handle_http(mut stream: TcpStream, state: &Arc<ServerState>) {
@@ -172,16 +211,16 @@ fn handle_http(mut stream: TcpStream, state: &Arc<ServerState>) {
             &mut stream,
             401,
             None,
-            r#"{"code":"unauthorized","message":"missing or invalid bearer token"}"#,
+            &error_envelope("unauthorized", "missing or invalid bearer token", false),
         );
         return;
     }
     if headers.get("host").map(String::as_str) != Some(state.host_header.as_str()) {
         write_response(
             &mut stream,
-            400,
+            403,
             None,
-            r#"{"code":"invalid_host","message":"Host header mismatch"}"#,
+            &error_envelope("invalid_host", "Host header mismatch", false),
         );
         return;
     }
@@ -195,7 +234,11 @@ fn handle_http(mut stream: TcpStream, state: &Arc<ServerState>) {
                 &mut stream,
                 426,
                 None,
-                r#"{"code":"upgrade_required","message":"expected Upgrade: ndappx-glass-v1"}"#,
+                &error_envelope(
+                    "upgrade_required",
+                    "expected Upgrade: ndappx-glass-v1",
+                    false,
+                ),
             );
             return;
         }
@@ -218,12 +261,12 @@ fn handle_http(mut stream: TcpStream, state: &Arc<ServerState>) {
                 &mut stream,
                 400,
                 None,
-                r#"{"code":"missing_idempotency_key","message":"Idempotency-Key required"}"#,
+                &error_envelope("missing_idempotency_key", "Idempotency-Key required", false),
             );
             return;
         };
         let sig = format!("{method}:{path}:{body}");
-        if let Some((prev_sig, status, prev_body)) =
+        if let Some((prev_sig, status, prev_loc, prev_body)) =
             state.idempotency.lock().unwrap().get(&idem_key).cloned()
         {
             if prev_sig != sig {
@@ -231,19 +274,23 @@ fn handle_http(mut stream: TcpStream, state: &Arc<ServerState>) {
                     &mut stream,
                     409,
                     None,
-                    r#"{"code":"idempotency_conflict","message":"key reused with different payload"}"#,
+                    &error_envelope(
+                        "idempotency_conflict",
+                        "key reused with different payload",
+                        false,
+                    ),
                 );
             } else {
-                write_response(&mut stream, status, None, &prev_body);
+                write_response(&mut stream, status, prev_loc.as_deref(), &prev_body);
             }
             return;
         }
-        let (status, loc, resp_body) = dispatch_post(&path, state);
+        let (status, loc, resp_body) = dispatch_post(&path, &body, state);
         state
             .idempotency
             .lock()
             .unwrap()
-            .insert(idem_key, (sig, status, resp_body.clone()));
+            .insert(idem_key, (sig, status, loc.clone(), resp_body.clone()));
         write_response(&mut stream, status, loc.as_deref(), &resp_body);
         return;
     }
@@ -256,86 +303,329 @@ fn dispatch_get(path: &str, state: &ServerState) -> (u16, String) {
     match path {
         "/v1/info" => (
             200,
-            r#"{"protocol":"ndappx","api_version":1,"version":"0.11.0-fake","platform":"linux/amd64","capabilities":["glass","jupyter","gpu_auto","glass_stream"],"defaults":{"cpus":4,"memory_mib":8192,"image":"ghcr.io/neurodesk/neurodesktop:latest"}}"#.to_owned(),
+            json!({
+                "protocol": "ndappx",
+                "api_version": 1,
+                "version": "0.11.0-fake",
+                "state": if state.shutting_down.load(Ordering::Relaxed) { "shutting_down" } else { "ready" },
+                "platform": {
+                    "os": "linux",
+                    "arch": "amd64"
+                },
+                "capabilities": {
+                    "max_active_vms": 1,
+                    "native_glass": true,
+                    "gpu_acceleration": true,
+                    "glass_focus": true,
+                    "jupyter_first": true,
+                    "docker_archive": true,
+                    "glass_stream": true
+                },
+                "defaults": {
+                    "image": "ghcr.io/neurodesk/neurodesktop:latest",
+                    "memory_mib": 8192,
+                    "cpus": 4,
+                    "user": "jovyan",
+                    "home_mode": "persistent",
+                    "storage_path": "/tmp/neurodesktop-storage"
+                }
+            })
+            .to_string(),
         ),
         "/v1/virtualization" => match state.scenario {
             FakeScenario::VirtualizationDenied => (
                 200,
-                r#"{"accessible":false,"backend":"kvm","reason":"kvm_permission_denied","message":"Add your user to the kvm group"}"#.to_owned(),
+                json!({
+                    "supported": true,
+                    "accessible": false,
+                    "backend": "kvm",
+                    "reason": {
+                        "code": "permission_denied",
+                        "message": "Add your user to the kvm group"
+                    }
+                })
+                .to_string(),
             ),
             _ => (
                 200,
-                r#"{"accessible":true,"backend":"kvm"}"#.to_owned(),
+                json!({
+                    "supported": true,
+                    "accessible": true,
+                    "backend": "kvm",
+                    "reason": null
+                })
+                .to_string(),
             ),
         },
         p if p.starts_with("/v1/operations/") => {
             let op_id = p.trim_start_matches("/v1/operations/");
+            if state.shutting_down.load(Ordering::Relaxed) {
+                return (
+                    503,
+                    error_envelope("shutting_down", "backend is draining", false),
+                );
+            }
             let mut counts = state.poll_counts.lock().unwrap();
             let count = counts.entry(op_id.to_owned()).or_insert(0);
             *count += 1;
+
             if op_id == "op_pull_1" {
                 if state.scenario == FakeScenario::PullFailed {
                     return (
                         200,
-                        r#"{"id":"op_pull_1","state":"failed","error":{"code":"pull_failed","message":"registry unreachable"}}"#.to_owned(),
+                        json!({
+                            "operation_id": "op_pull_1",
+                            "kind": "image_pull",
+                            "resource_id": null,
+                            "state": "failed",
+                            "phase": "downloading",
+                            "progress": null,
+                            "created_at": "2026-12-19T00:00:00Z",
+                            "finished_at": "2026-12-19T00:00:01Z",
+                            "result": null,
+                            "error": {
+                                "code": "pull_failed",
+                                "message": "registry unreachable",
+                                "details": {},
+                                "retryable": true
+                            }
+                        })
+                        .to_string(),
                     );
                 }
-                if *count == 1 {
+                let stay_running = state.scenario == FakeScenario::SlowPull || *count == 1;
+                if stay_running {
                     return (
                         200,
-                        r#"{"id":"op_pull_1","state":"running","progress":{"phase":"downloading","completed_bytes":512000000,"total_bytes":1024000000,"rate_bytes_per_sec":50000000,"eta_seconds":10,"artifacts":[{"label":"neurodesktop","state":"downloading","completed_bytes":512000000,"total_bytes":1024000000}]}}"#.to_owned(),
+                        json!({
+                            "operation_id": "op_pull_1",
+                            "kind": "image_pull",
+                            "resource_id": null,
+                            "state": "running",
+                            "phase": "downloading",
+                            "progress": {
+                                "updated_at": "2026-12-19T00:00:01Z",
+                                "completed_bytes": 512000000u64,
+                                "total_bytes": 1024000000u64,
+                                "rate_bytes_per_second": 50000000.5,
+                                "eta_seconds": 10.25,
+                                "planning_complete": true,
+                                "artifacts": [
+                                    {
+                                        "artifact_id": "art_1",
+                                        "kind": "image_layer",
+                                        "name": "neurodesktop",
+                                        "reference": "ghcr.io/neurodesk/neurodesktop:latest",
+                                        "digest": "sha256:abcdef",
+                                        "state": "downloading",
+                                        "completed_bytes": 512000000u64,
+                                        "total_bytes": 1024000000u64,
+                                        "rate_bytes_per_second": 50000000.5,
+                                        "eta_seconds": 10.25,
+                                        "attempt": 1,
+                                        "error": null
+                                    }
+                                ]
+                            },
+                            "created_at": "2026-12-19T00:00:00Z",
+                            "finished_at": null,
+                            "result": null,
+                            "error": null
+                        })
+                        .to_string(),
                     );
                 }
                 return (
                     200,
-                    r#"{"id":"op_pull_1","state":"succeeded","resource_id":"img_1","result":{"image_id":"img_1"}}"#.to_owned(),
+                    json!({
+                        "operation_id": "op_pull_1",
+                        "kind": "image_pull",
+                        "resource_id": "img_1",
+                        "state": "succeeded",
+                        "phase": "complete",
+                        "progress": null,
+                        "created_at": "2026-12-19T00:00:00Z",
+                        "finished_at": "2026-12-19T00:00:02Z",
+                        "result": {
+                            "image_id": "img_1",
+                            "reference": "ghcr.io/neurodesk/neurodesktop:latest",
+                            "digest": "sha256:0123456789abcdef",
+                            "platform": "linux/amd64",
+                            "cache_hit": false,
+                            "kernel": {
+                                "kernel_id": "kern_1",
+                                "version": "6.12.0",
+                                "platform": "linux/amd64",
+                                "cache_hit": true
+                            }
+                        },
+                        "error": null
+                    })
+                    .to_string(),
                 );
             }
+
             if op_id == "op_vm_1" {
-                if *count == 1 {
+                let stay_booting = state.scenario == FakeScenario::SlowBoot || *count == 1;
+                if stay_booting {
                     return (
                         200,
-                        r#"{"id":"op_vm_1","state":"running","resource_id":"vm_1","progress":{"phase":"starting_jupyter"}}"#.to_owned(),
+                        json!({
+                            "operation_id": "op_vm_1",
+                            "kind": "vm_start",
+                            "resource_id": "vm_1",
+                            "state": "running",
+                            "phase": "desktop_starting",
+                            "progress": null,
+                            "created_at": "2026-12-19T00:00:02Z",
+                            "finished_at": null,
+                            "result": null,
+                            "error": null
+                        })
+                        .to_string(),
                     );
+                }
+                state.vm_started.store(true, Ordering::Release);
+                let jport = state.jupyter_port.load(Ordering::Relaxed);
+                // Return `url` WITHOUT `?token=` and separate `token` per OpenAPI spec
+                // so M7 (appending missing token) is also exercised!
+                let mut result = json!({
+                    "vm_id": "vm_1",
+                    "state": "running",
+                    "jupyter": {
+                        "url": format!("http://127.0.0.1:{jport}/lab"),
+                        "token": FAKE_JUPYTER_TOKEN
+                    }
+                });
+                if state.scenario == FakeScenario::GpuFallback {
+                    result["gpu_fallback"] = json!({
+                        "code": "gpu_host_render_node_denied",
+                        "message": "Host DRM render node unavailable",
+                        "details": {},
+                        "retryable": false
+                    });
                 }
                 return (
                     200,
-                    r#"{"id":"op_vm_1","state":"succeeded","resource_id":"vm_1","result":{"vm_id":"vm_1","gpu":{"mode":"hardware","renderer":"Fake VirGL"},"jupyter":{"url":"http://127.0.0.1:18888/lab?token=fakejup","token":"fakejup"}}}"#.to_owned(),
+                    json!({
+                        "operation_id": "op_vm_1",
+                        "kind": "vm_start",
+                        "resource_id": "vm_1",
+                        "state": "succeeded",
+                        "phase": "complete",
+                        "progress": null,
+                        "created_at": "2026-12-19T00:00:02Z",
+                        "finished_at": "2026-12-19T00:00:04Z",
+                        "result": result,
+                        "error": null
+                    })
+                    .to_string(),
                 );
             }
+
             if op_id == "op_glass_1" {
                 return (
                     200,
-                    r#"{"id":"op_glass_1","state":"succeeded","resource_id":"vm_1","result":{"glass_open":true}}"#.to_owned(),
+                    json!({
+                        "operation_id": "op_glass_1",
+                        "kind": "glass_spawn",
+                        "resource_id": "vm_1",
+                        "state": "succeeded",
+                        "phase": "complete",
+                        "progress": null,
+                        "created_at": "2026-12-19T00:00:04Z",
+                        "finished_at": "2026-12-19T00:00:05Z",
+                        "result": {
+                            "glass_id": "glass_1",
+                            "state": "open",
+                            "title": "Neurodesk",
+                            "width": 1440,
+                            "height": 900
+                        },
+                        "error": null
+                    })
+                    .to_string(),
                 );
             }
+
             (
-                200,
-                format!(
-                    r#"{{"id":"{op_id}","state":"succeeded","resource_id":"vm_1","result":{{"vm_id":"vm_1","jupyter":{{"url":"http://127.0.0.1:18888/lab?token=fakejup","token":"fakejup"}}}}}}"#
-                ),
+                404,
+                error_envelope("not_found", "unknown operation id", false),
             )
         }
-        _ => (404, r#"{"code":"not_found","message":"unknown route"}"#.to_owned()),
+        _ => (404, error_envelope("not_found", "unknown route", false)),
     }
 }
 
-fn dispatch_post(path: &str, state: &ServerState) -> (u16, Option<String>, String) {
+fn dispatch_post(path: &str, body: &str, state: &ServerState) -> (u16, Option<String>, String) {
     match path {
-        "/v1/images/pull" => (
-            202,
-            Some("/v1/operations/op_pull_1".to_owned()),
-            r#"{"id":"op_pull_1","state":"queued"}"#.to_owned(),
-        ),
-        "/v1/vms" => (
-            202,
-            Some("/v1/operations/op_vm_1".to_owned()),
-            r#"{"id":"op_vm_1","state":"queued","resource_id":"vm_1"}"#.to_owned(),
-        ),
+        "/v1/images/pull" => {
+            if let Ok(val) = serde_json::from_str::<Value>(body)
+                && let Some(obj) = val.as_object()
+            {
+                let allowed = ["reference", "policy", "platform", "timeout_seconds"];
+                if obj.keys().any(|k| !allowed.contains(&k.as_str())) {
+                    return (
+                        400,
+                        None,
+                        error_envelope("invalid_request", "unknown PullRequest field", false),
+                    );
+                }
+            }
+            (
+                202,
+                Some("/v1/operations/op_pull_1".to_owned()),
+                json!({
+                    "operation_id": "op_pull_1",
+                    "kind": "image_pull",
+                    "state": "queued",
+                    "resource_id": null
+                })
+                .to_string(),
+            )
+        }
+        "/v1/vms" => {
+            if let Ok(val) = serde_json::from_str::<Value>(body)
+                && let Some(port) = val
+                    .get("jupyter")
+                    .and_then(|j| j.get("host_port"))
+                    .and_then(|p| p.as_u64())
+            {
+                if !(1024..=65535).contains(&port) {
+                    return (
+                        422,
+                        None,
+                        error_envelope(
+                            "invalid_jupyter_port",
+                            "jupyter.host_port must be in 1024..=65535",
+                            false,
+                        ),
+                    );
+                }
+                state.jupyter_port.store(port as u32, Ordering::Relaxed);
+            }
+            (
+                202,
+                Some("/v1/operations/op_vm_1".to_owned()),
+                json!({
+                    "operation_id": "op_vm_1",
+                    "kind": "vm_start",
+                    "state": "queued",
+                    "resource_id": "vm_1"
+                })
+                .to_string(),
+            )
+        }
         p if p.starts_with("/v1/vms/") && p.ends_with("/glass") => (
             202,
             Some("/v1/operations/op_glass_1".to_owned()),
-            r#"{"id":"op_glass_1","state":"queued","resource_id":"vm_1"}"#.to_owned(),
+            json!({
+                "operation_id": "op_glass_1",
+                "kind": "glass_spawn",
+                "state": "queued",
+                "resource_id": "vm_1"
+            })
+            .to_string(),
         ),
         "/v1/shutdown" => {
             let n = state.shutdown_attempts.fetch_add(1, Ordering::Relaxed);
@@ -343,17 +633,17 @@ fn dispatch_post(path: &str, state: &ServerState) -> (u16, Option<String>, Strin
                 return (
                     504,
                     None,
-                    r#"{"code":"shutdown_timeout","message":"guest still shutting down"}"#
-                        .to_owned(),
+                    error_envelope("shutdown_timeout", "guest still shutting down", true),
                 );
             }
+            state.shutting_down.store(true, Ordering::Relaxed);
             state.stop.store(true, Ordering::Relaxed);
-            (200, None, r#"{"state":"stopped"}"#.to_owned())
+            (200, None, json!({ "state": "stopped" }).to_string())
         }
         _ => (
             404,
             None,
-            r#"{"code":"not_found","message":"unknown route"}"#.to_owned(),
+            error_envelope("not_found", "unknown route", false),
         ),
     }
 }
@@ -451,9 +741,12 @@ fn write_response(stream: &mut TcpStream, status: u16, location: Option<&str>, b
         202 => "Accepted",
         400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         409 => "Conflict",
+        422 => "Unprocessable Entity",
         426 => "Upgrade Required",
+        503 => "Service Unavailable",
         504 => "Gateway Timeout",
         _ => "Error",
     };
@@ -461,18 +754,168 @@ fn write_response(stream: &mut TcpStream, status: u16, location: Option<&str>, b
         .map(|l| format!("Location: {l}\r\n"))
         .unwrap_or_default();
     let resp = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{loc_line}Connection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\n{loc_line}Connection: close\r\n\r\n{body}",
         body.len()
     );
     let _ = stream.write_all(resp.as_bytes());
     let _ = stream.flush();
 }
 
+/// Minimal OpenAPI 3.1 / JSON Schema validator against `third_party/ndappx/headless.openapi.json`
+/// supporting `$ref`, `anyOf`, `type`, `const`, `enum`, `required`, `additionalProperties`,
+/// `properties`, `items`, `minimum`, `maximum`, and `minLength`.
+pub fn validate_against_openapi_schema(schema_name: &str, value: &Value) -> Result<(), String> {
+    let root: Value = serde_json::from_str(VENDORS_OPENAPI_JSON)
+        .map_err(|e| format!("failed to parse vendored OpenAPI spec: {e}"))?;
+    let schema = root
+        .pointer(&format!("/components/schemas/{schema_name}"))
+        .ok_or_else(|| format!("schema '{schema_name}' not found in headless.openapi.json"))?;
+    validate_node(&root, schema, value, schema_name)
+}
+
+fn validate_node(root: &Value, schema: &Value, value: &Value, path: &str) -> Result<(), String> {
+    if let Some(ref_str) = schema.get("$ref").and_then(Value::as_str) {
+        let ptr = ref_str
+            .strip_prefix('#')
+            .ok_or_else(|| format!("{path}: unsupported external $ref {ref_str}"))?;
+        let target = root
+            .pointer(ptr)
+            .ok_or_else(|| format!("{path}: unresolved $ref {ref_str}"))?;
+        return validate_node(root, target, value, path);
+    }
+
+    if let Some(any_of) = schema.get("anyOf").and_then(Value::as_array) {
+        let mut errs = Vec::new();
+        for branch in any_of {
+            match validate_node(root, branch, value, path) {
+                Ok(()) => return Ok(()),
+                Err(e) => errs.push(e),
+            }
+        }
+        return Err(format!(
+            "{path}: value did not match anyOf branches: {}",
+            errs.join(" | ")
+        ));
+    }
+
+    if let Some(expected_const) = schema.get("const")
+        && value != expected_const
+    {
+        return Err(format!(
+            "{path}: expected const {expected_const}, got {value}"
+        ));
+    }
+
+    if let Some(enum_vals) = schema.get("enum").and_then(Value::as_array)
+        && !enum_vals.contains(value)
+    {
+        return Err(format!(
+            "{path}: value {value} not in enum {enum_vals:?}"
+        ));
+    }
+
+    if let Some(ty) = schema.get("type").and_then(Value::as_str) {
+        match ty {
+            "null" => {
+                if !value.is_null() {
+                    return Err(format!("{path}: expected null, got {value}"));
+                }
+            }
+            "boolean" => {
+                if !value.is_boolean() {
+                    return Err(format!("{path}: expected boolean, got {value}"));
+                }
+            }
+            "integer" => {
+                let Some(n) = value.as_i64().or_else(|| value.as_u64().map(|u| u as i64)) else {
+                    return Err(format!("{path}: expected integer, got {value}"));
+                };
+                if let Some(min) = schema.get("minimum").and_then(Value::as_i64)
+                    && n < min
+                {
+                    return Err(format!("{path}: {n} < minimum {min}"));
+                }
+                if let Some(max) = schema.get("maximum").and_then(Value::as_i64)
+                    && n > max
+                {
+                    return Err(format!("{path}: {n} > maximum {max}"));
+                }
+            }
+            "number" => {
+                let Some(n) = value.as_f64() else {
+                    return Err(format!("{path}: expected number, got {value}"));
+                };
+                if let Some(min) = schema.get("minimum").and_then(Value::as_f64)
+                    && n < min
+                {
+                    return Err(format!("{path}: {n} < minimum {min}"));
+                }
+                if let Some(max) = schema.get("maximum").and_then(Value::as_f64)
+                    && n > max
+                {
+                    return Err(format!("{path}: {n} > maximum {max}"));
+                }
+            }
+            "string" => {
+                let Some(s) = value.as_str() else {
+                    return Err(format!("{path}: expected string, got {value}"));
+                };
+                if let Some(min_len) = schema.get("minLength").and_then(Value::as_u64)
+                    && (s.len() as u64) < min_len
+                {
+                    return Err(format!("{path}: string length < minLength {min_len}"));
+                }
+            }
+            "array" => {
+                let Some(arr) = value.as_array() else {
+                    return Err(format!("{path}: expected array, got {value}"));
+                };
+                if let Some(item_schema) = schema.get("items") {
+                    for (i, item) in arr.iter().enumerate() {
+                        validate_node(root, item_schema, item, &format!("{path}[{i}]"))?;
+                    }
+                }
+            }
+            "object" => {
+                let Some(obj) = value.as_object() else {
+                    return Err(format!("{path}: expected object, got {value}"));
+                };
+                if let Some(req) = schema.get("required").and_then(Value::as_array) {
+                    for k in req.iter().filter_map(Value::as_str) {
+                        if !obj.contains_key(k) {
+                            return Err(format!("{path}: missing required key '{k}'"));
+                        }
+                    }
+                }
+                let props = schema.get("properties").and_then(Value::as_object);
+                let disallow_extra = schema.get("additionalProperties") == Some(&Value::Bool(false));
+                for (k, v) in obj {
+                    if let Some(prop_schema) = props.and_then(|p| p.get(k)) {
+                        validate_node(root, prop_schema, v, &format!("{path}.{k}"))?;
+                    } else if disallow_extra {
+                        return Err(format!("{path}: unexpected additional property '{k}'"));
+                    } else if let Some(add_schema) =
+                        schema.get("additionalProperties").filter(|s| s.is_object())
+                    {
+                        validate_node(root, add_schema, v, &format!("{path}.{k}"))?;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
 
-    use sciget_ndappx::{ClientError, NdappxClient, OperationState, PullRequest};
+    use sciget_ndappx::{
+        ClientError, CreateVmRequest, CvmfsConfig, DisplayConfig, GlassRequest, HomeConfig,
+        JupyterRequestConfig, NdappxClient, NetworkConfig, OperationState, PullRequest,
+        StorageConfig, TimeoutRequest,
+    };
 
     use super::*;
 
@@ -486,23 +929,121 @@ mod tests {
 
         let info = client.info().unwrap();
         assert_eq!(info.protocol, "ndappx");
-        assert!(info.has_capability("glass_stream"));
+        assert!(info.capabilities.native_glass);
+        assert!(info.capabilities.jupyter_first);
+        assert!(info.capabilities.glass_stream);
+        // Validate strict OpenAPI v1 `Info` schema (excluding the planned Option 5A `glass_stream` extension).
+        let mut info_json = serde_json::to_value(&info).unwrap();
+        info_json
+            .get_mut("capabilities")
+            .and_then(Value::as_object_mut)
+            .unwrap()
+            .remove("glass_stream");
+        validate_against_openapi_schema("Info", &info_json).unwrap();
 
         let virt = client.virtualization().unwrap();
         assert!(virt.accessible);
+        validate_against_openapi_schema("Virtualization", &serde_json::to_value(&virt).unwrap())
+            .unwrap();
 
-        let pull = client
-            .pull_image(&PullRequest {
-                reference: "ghcr.io/neurodesk/neurodesktop:latest".into(),
-                refresh: None,
+        let pull_req = PullRequest {
+            reference: "ghcr.io/neurodesk/neurodesktop:latest".into(),
+            policy: None,
+            platform: None,
+            timeout_seconds: None,
+        };
+        validate_against_openapi_schema("PullRequest", &serde_json::to_value(&pull_req).unwrap())
+            .unwrap();
+
+        let pull = client.pull_image(&pull_req).unwrap();
+        validate_against_openapi_schema("Acceptance", &serde_json::to_value(&pull).unwrap())
+            .unwrap();
+
+        let mut seen = 0;
+        let done = client
+            .poll_operation(&pull.operation_id, |op| {
+                seen += 1;
+                validate_against_openapi_schema("Operation", &serde_json::to_value(op).unwrap())
+                    .unwrap();
             })
             .unwrap();
-        let mut seen = 0;
-        let done = client.poll_operation(&pull.id, |_| seen += 1).unwrap();
         assert_eq!(done.state, OperationState::Succeeded);
         assert!(seen >= 2);
 
+        let vm_req = CreateVmRequest {
+            image_id: "img_1".into(),
+            name: "sciget-neuroimaging".into(),
+            memory_mib: 8192,
+            cpus: 4,
+            user: "jovyan".into(),
+            home: HomeConfig {
+                mode: "persistent".into(),
+                id: Some("sciget-neuroimaging".into()),
+            },
+            storage: StorageConfig {
+                host_path: "/tmp/neurodesktop-storage".into(),
+                create: true,
+            },
+            shares: Vec::new(),
+            network: NetworkConfig {
+                enabled: true,
+                allow_internet: true,
+            },
+            display: DisplayConfig {
+                width: 1440,
+                height: 900,
+                gpu_acceleration: None,
+            },
+            cvmfs: CvmfsConfig {
+                enabled: true,
+                mirror: None,
+                cache_limit_bytes: Some(5 << 30),
+            },
+            jupyter: Some(JupyterRequestConfig { host_port: 18888 }),
+            boot_timeout_seconds: 600,
+            env: Default::default(),
+        };
+        validate_against_openapi_schema("VMRequest", &serde_json::to_value(&vm_req).unwrap())
+            .unwrap();
+
+        let vm_acc = client.create_vm(&vm_req).unwrap();
+        validate_against_openapi_schema("Acceptance", &serde_json::to_value(&vm_acc).unwrap())
+            .unwrap();
+        let vm_done = client
+            .poll_operation(&vm_acc.operation_id, |op| {
+                validate_against_openapi_schema("Operation", &serde_json::to_value(op).unwrap())
+                    .unwrap();
+            })
+            .unwrap();
+        assert_eq!(vm_done.state, OperationState::Succeeded);
+
+        let glass_req = GlassRequest {
+            focus_if_open: Some(true),
+            ..Default::default()
+        };
+        validate_against_openapi_schema("GlassRequest", &serde_json::to_value(&glass_req).unwrap())
+            .unwrap();
+        let glass_acc = client.open_glass("vm_1", &glass_req).unwrap();
+        validate_against_openapi_schema("Acceptance", &serde_json::to_value(&glass_acc).unwrap())
+            .unwrap();
+        let glass_done = client
+            .poll_operation(&glass_acc.operation_id, |op| {
+                validate_against_openapi_schema("Operation", &serde_json::to_value(op).unwrap())
+                    .unwrap();
+            })
+            .unwrap();
+        assert_eq!(glass_done.state, OperationState::Succeeded);
+
+        let timeout_req = TimeoutRequest {
+            timeout_seconds: 30,
+        };
+        validate_against_openapi_schema(
+            "TimeoutRequest",
+            &serde_json::to_value(&timeout_req).unwrap(),
+        )
+        .unwrap();
         let shut = client.shutdown(30).unwrap();
+        validate_against_openapi_schema("Shutdown", &serde_json::to_value(&shut).unwrap()).unwrap();
         assert_eq!(shut.state, "stopped");
     }
 
@@ -522,12 +1063,21 @@ mod tests {
     }
 
     #[test]
-    fn t1_protocol_virtualization_denied() {
+    fn t1_protocol_virtualization_denied_and_error_envelope_match_openapi() {
         let server = FakeNdappxServer::start(FakeScenario::VirtualizationDenied);
         let client = NdappxClient::new(server.connection.clone());
         let virt = client.virtualization().unwrap();
+        validate_against_openapi_schema("Virtualization", &serde_json::to_value(&virt).unwrap())
+            .unwrap();
         assert!(!virt.accessible);
-        assert_eq!(virt.reason.as_deref(), Some("kvm_permission_denied"));
+        assert_eq!(
+            virt.reason.as_ref().map(|r| r.code.as_str()),
+            Some("permission_denied")
+        );
+
+        let err_val: Value =
+            serde_json::from_str(&error_envelope("unauthorized", "bad token", false)).unwrap();
+        validate_against_openapi_schema("ErrorResponse", &err_val).unwrap();
     }
 
     #[test]

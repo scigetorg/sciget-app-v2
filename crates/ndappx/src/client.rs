@@ -8,8 +8,9 @@ use uuid::Uuid;
 
 use crate::readiness::ReadyConnection;
 use crate::types::{
-    ApiErrorBody, CreateVmRequest, GlassRequest, InfoResponse, OperationResponse, PullRequest,
-    ShutdownRequest, ShutdownResponse, VirtualizationResponse, VmStatusResponse,
+    AcceptanceResponse, ApiErrorBody, CreateVmRequest, ErrorResponse, GlassRequest, InfoResponse,
+    OperationResponse, PullRequest, ShutdownResponse, TimeoutRequest, VirtualizationResponse,
+    VmStatusResponse,
 };
 
 #[derive(Debug, Error)]
@@ -21,6 +22,7 @@ pub enum ClientError {
         status: u16,
         code: String,
         message: String,
+        retryable: bool,
     },
     #[error("shutdown timed out (504); backend still owns the VM")]
     ShutdownTimeout,
@@ -45,15 +47,9 @@ impl NdappxClient {
     }
 
     pub fn with_poll_interval(conn: ReadyConnection, poll_interval: Duration) -> Self {
-        let config = ureq::Agent::config_builder()
-            .proxy(None)
-            .max_redirects(0)
-            .http_status_as_error(false)
-            .timeout_global(Some(Duration::from_secs(60)))
-            .build();
         Self {
             conn,
-            agent: ureq::Agent::new_with_config(config),
+            agent: build_agent(Duration::from_secs(60)),
             poll_interval,
         }
     }
@@ -66,12 +62,12 @@ impl NdappxClient {
         self.get_json("/v1/virtualization")
     }
 
-    pub fn pull_image(&self, req: &PullRequest) -> Result<OperationResponse, ClientError> {
+    pub fn pull_image(&self, req: &PullRequest) -> Result<AcceptanceResponse, ClientError> {
         let key = Uuid::new_v4().to_string();
         self.post_accepted("/v1/images/pull", req, &key)
     }
 
-    pub fn create_vm(&self, req: &CreateVmRequest) -> Result<OperationResponse, ClientError> {
+    pub fn create_vm(&self, req: &CreateVmRequest) -> Result<AcceptanceResponse, ClientError> {
         let key = Uuid::new_v4().to_string();
         self.post_accepted("/v1/vms", req, &key)
     }
@@ -84,14 +80,21 @@ impl NdappxClient {
         &self,
         vm_id: &str,
         req: &GlassRequest,
-    ) -> Result<OperationResponse, ClientError> {
+    ) -> Result<AcceptanceResponse, ClientError> {
         let key = Uuid::new_v4().to_string();
         self.post_accepted(&format!("/v1/vms/{vm_id}/glass"), req, &key)
     }
 
-    pub fn stop_vm(&self, vm_id: &str) -> Result<OperationResponse, ClientError> {
+    pub fn stop_vm(
+        &self,
+        vm_id: &str,
+        timeout_seconds: u32,
+    ) -> Result<AcceptanceResponse, ClientError> {
         let key = Uuid::new_v4().to_string();
-        self.post_accepted(&format!("/v1/vms/{vm_id}/stop"), &serde_json::json!({}), &key)
+        let req = TimeoutRequest {
+            timeout_seconds: timeout_seconds.clamp(1, 300),
+        };
+        self.post_accepted(&format!("/v1/vms/{vm_id}/stop"), &req, &key)
     }
 
     pub fn get_operation(&self, operation_id: &str) -> Result<OperationResponse, ClientError> {
@@ -130,17 +133,23 @@ impl NdappxClient {
         }
     }
 
+    /// Requests graceful shutdown with a per-request HTTP timeout strictly larger than the
+    /// requested server `timeout_seconds` so the client never times out ahead of a `504`.
     pub fn shutdown(&self, timeout_seconds: u32) -> Result<ShutdownResponse, ClientError> {
+        let clamped = timeout_seconds.clamp(1, 300);
         let key = Uuid::new_v4().to_string();
-        let req = ShutdownRequest {
-            timeout_seconds: timeout_seconds.clamp(1, 300),
+        let req = TimeoutRequest {
+            timeout_seconds: clamped,
         };
         let url = format!("{}/v1/shutdown", self.conn.base_url);
-        let mut resp = self
-            .agent
+        let agent = build_agent(Duration::from_secs(u64::from(clamped) + 15));
+        let mut resp = agent
             .post(&url)
             .header("Host", &self.conn.host_header)
-            .header("Authorization", &format!("Bearer {}", self.conn.token.expose()))
+            .header(
+                "Authorization",
+                &format!("Bearer {}", self.conn.token.expose()),
+            )
             .header("Idempotency-Key", &key)
             .send_json(&req)
             .map_err(|e| ClientError::Transport(e.to_string()))?;
@@ -158,7 +167,10 @@ impl NdappxClient {
             .agent
             .get(&url)
             .header("Host", &self.conn.host_header)
-            .header("Authorization", &format!("Bearer {}", self.conn.token.expose()))
+            .header(
+                "Authorization",
+                &format!("Bearer {}", self.conn.token.expose()),
+            )
             .call()
             .map_err(|e| ClientError::Transport(e.to_string()))?;
         let status = resp.status().as_u16();
@@ -170,13 +182,16 @@ impl NdappxClient {
         path: &str,
         body: &B,
         idempotency_key: &str,
-    ) -> Result<OperationResponse, ClientError> {
+    ) -> Result<AcceptanceResponse, ClientError> {
         let url = format!("{}{path}", self.conn.base_url);
         let mut resp = self
             .agent
             .post(&url)
             .header("Host", &self.conn.host_header)
-            .header("Authorization", &format!("Bearer {}", self.conn.token.expose()))
+            .header(
+                "Authorization",
+                &format!("Bearer {}", self.conn.token.expose()),
+            )
             .header("Idempotency-Key", idempotency_key)
             .send_json(body)
             .map_err(|e| ClientError::Transport(e.to_string()))?;
@@ -187,20 +202,30 @@ impl NdappxClient {
             .get("location")
             .and_then(|v| v.to_str().ok())
             .map(ToOwned::to_owned);
-        let op: OperationResponse = decode_response(status, resp.body_mut())?;
+        let accepted: AcceptanceResponse = decode_response(status, resp.body_mut())?;
         if status == 202
             && let Some(loc) = location
         {
-            let expected = format!("/v1/operations/{}", op.id);
+            let expected = format!("/v1/operations/{}", accepted.operation_id);
             if loc != expected {
                 return Err(ClientError::InvalidLocation {
                     location: loc,
-                    op_id: op.id,
+                    op_id: accepted.operation_id,
                 });
             }
         }
-        Ok(op)
+        Ok(accepted)
     }
+}
+
+fn build_agent(timeout: Duration) -> ureq::Agent {
+    let config = ureq::Agent::config_builder()
+        .proxy(None)
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .timeout_global(Some(timeout))
+        .build();
+    ureq::Agent::new_with_config(config)
 }
 
 fn decode_response<T: DeserializeOwned>(
@@ -212,17 +237,26 @@ fn decode_response<T: DeserializeOwned>(
         .map_err(|e| ClientError::Transport(e.to_string()))?;
     if (200..300).contains(&status) {
         serde_json::from_str(&text).map_err(|e| ClientError::Decode(e.to_string()))
+    } else if let Ok(env) = serde_json::from_str::<ErrorResponse>(&text) {
+        Err(ClientError::Api {
+            status,
+            code: env.error.code,
+            message: env.error.message,
+            retryable: env.error.retryable,
+        })
     } else if let Ok(err) = serde_json::from_str::<ApiErrorBody>(&text) {
         Err(ClientError::Api {
             status,
             code: err.code,
             message: err.message,
+            retryable: err.retryable,
         })
     } else {
         Err(ClientError::Api {
             status,
             code: format!("http_{status}"),
             message: text,
+            retryable: false,
         })
     }
 }

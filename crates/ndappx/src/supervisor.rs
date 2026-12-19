@@ -4,14 +4,17 @@ use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use thiserror::Error;
 
 use crate::client::{ClientError, NdappxClient};
-use crate::readiness::{ReadyConnection, ReadyError, read_ready_from_stream};
+use crate::readiness::{
+    DEFAULT_READY_TIMEOUT, ReadyConnection, ReadyError, read_ready_from_stream_timeout,
+};
 
 const MAX_STDERR_LINES: usize = 200;
+const DEFAULT_EXIT_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Error)]
 pub enum SupervisorError {
@@ -32,6 +35,8 @@ pub struct SpawnConfig {
     pub extra_args: Vec<String>,
     /// Optional environment variables passed exclusively to the child process.
     pub env: Vec<(String, String)>,
+    /// Maximum time to wait for the stdout JSON readiness record (defaults to 30 s when `None`).
+    pub ready_timeout: Option<Duration>,
 }
 
 /// Owns one `NeurodeskAppX --headless` child process, keeping stdin open so
@@ -105,9 +110,11 @@ impl NdappxSupervisor {
             })
             .ok();
 
-        let conn = match read_ready_from_stream(stdout, Some(pid)) {
+        let timeout = config.ready_timeout.unwrap_or(DEFAULT_READY_TIMEOUT);
+        let conn = match read_ready_from_stream_timeout(stdout, Some(pid), timeout) {
             Ok(c) => c,
             Err(err) => {
+                drop(stdin);
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(SupervisorError::Readiness(err));
@@ -157,10 +164,26 @@ impl NdappxSupervisor {
         Ok(())
     }
 
-    /// Closes stdin and reaps the child after `/v1/shutdown` has already succeeded.
-    pub fn finish_after_shutdown(mut self) {
+    /// Closes stdin and waits up to 5 seconds for child exit before forcing termination,
+    /// preventing a hung child from wedging the UI in `Stopping`.
+    pub fn finish_after_shutdown(self) {
+        self.finish_after_shutdown_bounded(DEFAULT_EXIT_WAIT);
+    }
+
+    pub fn finish_after_shutdown_bounded(mut self, max_wait: Duration) {
         drop(self._stdin.take());
-        let _ = self.child.wait();
+        let deadline = Instant::now() + max_wait;
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) | Err(_) => return,
+                Ok(None) if Instant::now() >= deadline => {
+                    let _ = self.child.kill();
+                    let _ = self.child.wait();
+                    return;
+                }
+                Ok(None) => thread::sleep(Duration::from_millis(25)),
+            }
+        }
     }
 }
 

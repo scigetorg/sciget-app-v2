@@ -12,6 +12,9 @@ pub use glass_bridge::{
     DirtyRect, GlassBridge, GlassBridgeError, GlassCursor, GlassFrame, GlassInputEvent,
     GlassServerMessage, PixelFormat, RgbaSurface, TcpGlassClient, TcpGlassReader, TcpGlassWriter,
 };
-pub use readiness::{ReadyConnection, ReadyError, parse_ready_line, read_ready_from_stream};
+pub use readiness::{
+    DEFAULT_READY_TIMEOUT, ReadyConnection, ReadyError, parse_ready_line, read_ready_from_stream,
+    read_ready_from_stream_timeout,
+};
 pub use supervisor::{NdappxSupervisor, SpawnConfig, SupervisorError};
 pub use types::*;
