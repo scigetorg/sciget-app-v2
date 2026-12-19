@@ -3,3 +3,5 @@
 !tests/goldens/**/*.png
 .DS_Store
 Thumbs.db
+.env
+.env.*
