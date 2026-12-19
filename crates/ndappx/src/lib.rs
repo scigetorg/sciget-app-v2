@@ -10,7 +10,7 @@ pub mod types;
 pub use client::{ClientError, NdappxClient};
 pub use glass_bridge::{
     DirtyRect, GlassBridge, GlassBridgeError, GlassCursor, GlassFrame, GlassInputEvent,
-    GlassServerMessage, PixelFormat, RgbaSurface, TcpGlassClient,
+    GlassServerMessage, PixelFormat, RgbaSurface, TcpGlassClient, TcpGlassReader, TcpGlassWriter,
 };
 pub use readiness::{ReadyConnection, ReadyError, parse_ready_line, read_ready_from_stream};
 pub use supervisor::{NdappxSupervisor, SpawnConfig, SupervisorError};

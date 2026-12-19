@@ -13,6 +13,8 @@ sciget-core.workspace = true
 sciget-ndappx.workspace = true
 sciget-webview.workspace = true
 semver.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 sciget-testkit.workspace = true

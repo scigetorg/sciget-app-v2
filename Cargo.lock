@@ -2343,6 +2343,8 @@ dependencies = [
  "sciget-testkit",
  "sciget-webview",
  "semver",
+ "serde_json",
+ "uuid",
 ]
 
 [[package]]

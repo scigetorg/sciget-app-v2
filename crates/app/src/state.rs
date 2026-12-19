@@ -1,11 +1,18 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fmt;
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use rune::prefs::Prefs;
 use rune::{AppHandle, ColorScheme, QuitCleanup, TextEdit, Tx};
-use sciget_adapters::{BuiltinVmDiagnostics, load_bundled_catalog, resolve_ndappx_executable};
+use sciget_adapters::{
+    BUNDLED_DOMAINS_JSON, BuiltinVmDiagnostics, CatalogSource, CatalogStore, TelemetryEvent,
+    build_telemetry_event, default_ndappx_cache_dir, import_legacy_electron_settings,
+    load_bundled_catalog, resolve_ndappx_executable,
+};
+use sciget_core::catalog::is_valid_tag;
 use sciget_core::{
     ArtifactProgress, AttemptId, Availability, BackendCapabilities, BackendKind, BlockCode,
     BootPhase, Catalog, CatalogEntry, CvmfsMode, DesktopSurfaceState, Effect, Event, GpuChoice,
@@ -13,20 +20,32 @@ use sciget_core::{
     RunningSession, SecretToken, Session, SessionError, SessionStage, Settings, SettingsTab,
     StopReason, TelemetryConsent, ThemeMode, step,
 };
+use sciget_ndappx::TcpGlassClient;
 use sciget_webview::{sanitize_url_for_recents, strip_url_for_display};
 use semver::Version;
 
+use crate::glass_host::GlassHost;
 use crate::jupyter_host::JupyterHost;
-use crate::runner::EffectRunner;
+use crate::runner::{EffectRunner, fetch_release_tags_async, refresh_catalog_async};
 
 pub const APP_ID: &str = "org.sciget.desktop";
 pub const APP_NAME: &str = "Sciget";
 const MAX_LOG_LINES: usize = 200;
+const PREFS_SETTINGS_KEY: &str = "settings_v1";
+const PREFS_TELEMETRY_ID_KEY: &str = "anon_telemetry_id";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SceneWindow {
+    Main,
+    GlassDesktop,
+    JupyterWindow,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Overlay {
     None,
     EnginePicker,
+    VersionPicker(String),
     Settings(SettingsTab),
     RemoteConnect,
     Consent,
@@ -68,8 +87,13 @@ impl BackendStatus {
 #[derive(Clone)]
 pub struct AppState {
     pub catalog: Catalog,
+    pub catalog_store: Option<CatalogStore>,
     pub offline_banner: Option<String>,
     pub search_edit: TextEdit,
+    pub selected_versions: BTreeMap<String, String>,
+    pub available_versions: BTreeMap<String, Vec<String>>,
+    pub custom_version_edit: TextEdit,
+    pub custom_version_error: Option<String>,
     pub session: Session,
     pub next_attempt: AttemptId,
     pub overlay: Overlay,
@@ -83,9 +107,14 @@ pub struct AppState {
     pub status_notice: Option<String>,
     pub log_lines: Vec<String>,
     pub jupyter_host: JupyterHost,
+    pub glass_host: GlassHost,
     pub runner: Option<Arc<EffectRunner>>,
     pub app_handle: Option<AppHandle<AppState>>,
     pub pending_quit_cleanup: Rc<RefCell<Option<QuitCleanup>>>,
+    pub prefs: Rc<RefCell<Prefs>>,
+    pub telemetry_distinct_id: String,
+    pub last_telemetry_event: Option<TelemetryEvent>,
+    pub scene_window: SceneWindow,
 }
 
 impl fmt::Debug for AppState {
@@ -96,6 +125,7 @@ impl fmt::Debug for AppState {
             .field("settings", &self.settings)
             .field("diagnostics_open", &self.diagnostics_open)
             .field("jupyter_host", &self.jupyter_host)
+            .field("glass_host", &self.glass_host)
             .field("has_runner", &self.runner.is_some())
             .finish_non_exhaustive()
     }
@@ -103,11 +133,16 @@ impl fmt::Debug for AppState {
 
 impl AppState {
     pub fn default_for_scene() -> Self {
-        let catalog = load_bundled_catalog(&Version::new(2, 2, 0)).expect("bundled catalog valid");
+        let catalog = load_bundled_catalog(&app_semver()).expect("bundled catalog valid");
         Self {
             catalog,
+            catalog_store: None,
             offline_banner: None,
             search_edit: TextEdit::new(""),
+            selected_versions: BTreeMap::new(),
+            available_versions: BTreeMap::new(),
+            custom_version_edit: TextEdit::new("latest"),
+            custom_version_error: None,
             session: Session::Idle,
             next_attempt: AttemptId(1),
             overlay: Overlay::None,
@@ -121,9 +156,71 @@ impl AppState {
             status_notice: None,
             log_lines: vec!["Sciget App v2 initialized".into()],
             jupyter_host: JupyterHost::default(),
+            glass_host: GlassHost::default(),
             runner: None,
             app_handle: None,
             pending_quit_cleanup: Rc::new(RefCell::new(None)),
+            prefs: Rc::new(RefCell::new(Prefs::memory())),
+            telemetry_distinct_id: "anon-session".into(),
+            last_telemetry_event: None,
+            scene_window: SceneWindow::Main,
+        }
+    }
+
+    /// Loads persisted settings & disk-cached catalog for live desktop runs (never called headless).
+    pub fn initialize_live_persistence(&mut self, tx: &mut Tx) {
+        let mut prefs = Prefs::open(APP_ID);
+        if let Some(raw) = prefs.get::<String>(PREFS_SETTINGS_KEY)
+            && let Ok(saved) = serde_json::from_str::<Settings>(&raw)
+        {
+            self.settings = saved;
+            self.apply_theme_to_tx(tx);
+        }
+        let distinct_id = if let Some(existing) = prefs.get::<String>(PREFS_TELEMETRY_ID_KEY) {
+            existing
+        } else {
+            let fresh = uuid::Uuid::new_v4().to_string();
+            let _ = prefs.set(PREFS_TELEMETRY_ID_KEY, &fresh);
+            fresh
+        };
+        self.telemetry_distinct_id = distinct_id;
+        *self.prefs.borrow_mut() = prefs;
+
+        let store = CatalogStore::new(default_ndappx_cache_dir());
+        let loaded = store.load_startup(BUNDLED_DOMAINS_JSON, &app_semver());
+        self.catalog = loaded.catalog.clone();
+        if loaded.source == CatalogSource::DiskCache {
+            self.push_log("Loaded catalog from local disk cache");
+        }
+        let needs_refresh = !store.is_cache_fresh();
+        self.catalog_store = Some(store.clone());
+
+        if needs_refresh && let Some(ref handle) = self.app_handle {
+            refresh_catalog_async(handle.clone(), store, app_semver(), loaded.catalog);
+        }
+    }
+
+    pub fn save_settings(&self) {
+        if let Ok(raw) = serde_json::to_string(&self.settings) {
+            let _ = self.prefs.borrow_mut().set(PREFS_SETTINGS_KEY, &raw);
+        }
+    }
+
+    pub fn trigger_catalog_refresh(&mut self) {
+        let store = self
+            .catalog_store
+            .clone()
+            .unwrap_or_else(|| CatalogStore::new(default_ndappx_cache_dir()));
+        if let Some(ref handle) = self.app_handle {
+            self.status_notice = Some("Refreshing domain catalog…".into());
+            refresh_catalog_async(
+                handle.clone(),
+                store,
+                app_semver(),
+                self.catalog.clone(),
+            );
+        } else {
+            self.status_notice = Some("Catalog refresh requested".into());
         }
     }
 
@@ -177,14 +274,79 @@ impl AppState {
         } else {
             self.settings.favorites.push(id.to_owned());
         }
+        self.save_settings();
+    }
+
+    pub fn selected_version_for(&self, entry: &CatalogEntry) -> String {
+        self.selected_versions
+            .get(&entry.id)
+            .cloned()
+            .unwrap_or_else(|| entry.default_version.clone())
+    }
+
+    pub fn preset_versions_for(&self, entry: &CatalogEntry) -> Vec<String> {
+        let mut tags = Vec::new();
+        tags.push(entry.default_version.clone());
+        if let Some(fetched) = self.available_versions.get(&entry.id) {
+            for t in fetched {
+                if !tags.contains(t) {
+                    tags.push(t.clone());
+                }
+            }
+        }
+        if !tags.iter().any(|t| t == "latest") {
+            tags.push("latest".into());
+        }
+        tags.truncate(8);
+        tags
+    }
+
+    pub fn open_version_picker(&mut self, id: &str) {
+        let Some(entry) = self.catalog.get(id).cloned() else {
+            return;
+        };
+        let current = self.selected_version_for(&entry);
+        self.custom_version_edit = TextEdit::new(current);
+        self.custom_version_error = None;
+        self.overlay = Overlay::VersionPicker(entry.id.clone());
+
+        if !self.available_versions.contains_key(&entry.id)
+            && let Some(url) = entry.release_history_url.clone()
+            && let Some(ref handle) = self.app_handle
+        {
+            fetch_release_tags_async(handle.clone(), entry.id, url);
+        }
+    }
+
+    pub fn select_version(&mut self, id: &str, tag: String) {
+        if is_valid_tag(&tag) {
+            self.selected_versions.insert(id.to_owned(), tag);
+            self.custom_version_error = None;
+            self.overlay = Overlay::None;
+        } else {
+            self.custom_version_error = Some(format!("Invalid image tag: {tag}"));
+        }
+    }
+
+    pub fn apply_custom_version(&mut self, id: &str) {
+        let tag = self.custom_version_edit.text.trim().to_owned();
+        if tag.is_empty() || !is_valid_tag(&tag) {
+            self.custom_version_error =
+                Some("Tag must contain only letters, digits, '.', '_', or '-'".into());
+            return;
+        }
+        self.selected_versions.insert(id.to_owned(), tag);
+        self.custom_version_error = None;
+        self.overlay = Overlay::None;
     }
 
     pub fn can_launch_entry(&self, entry: &CatalogEntry) -> Result<String, &'static str> {
+        let custom = self.selected_versions.get(&entry.id).map(String::as_str);
         match self.settings.default_backend {
             BackendKind::BuiltinVm => entry
-                .vm_image(None)
+                .vm_image(custom)
                 .ok_or("Not yet certified for Built-in VM — switch to Docker or Podman"),
-            BackendKind::Docker | BackendKind::Podman => Ok(entry.container_image(None)),
+            BackendKind::Docker | BackendKind::Podman => Ok(entry.container_image(custom)),
         }
     }
 
@@ -201,13 +363,14 @@ impl AppState {
         let Ok(image) = self.can_launch_entry(&entry) else {
             return;
         };
+        let version = self.selected_version_for(&entry);
         let attempt = self.next_attempt;
         self.next_attempt = attempt.next();
         let spec = LaunchSpec {
             app_id: entry.id.clone(),
             app_title: entry.title.clone(),
             image,
-            version: entry.default_version.clone(),
+            version,
             backend: self.settings.default_backend,
             resources: self.settings.resources.clone(),
             storage_dir: self.settings.storage_directory.clone(),
@@ -218,8 +381,9 @@ impl AppState {
             env: self.settings.custom_env.clone(),
         };
         self.push_log(format!(
-            "Launching {} on {}",
+            "Launching {} ({}) on {}",
             spec.app_title,
+            spec.version,
             spec.backend.label()
         ));
         self.dispatch_with_tx(Event::Launch { spec, attempt }, tx);
@@ -237,12 +401,38 @@ impl AppState {
         effects
     }
 
+    /// Attaches a connected Option 5A `ndappx-glass-v1` stream on the UI thread,
+    /// opens the integrated Rune Glass Desktop window, and marks the desktop open.
+    pub fn attach_glass_stream(
+        &mut self,
+        attempt: AttemptId,
+        vm_id: &str,
+        client: TcpGlassClient,
+        tx: &mut Tx,
+    ) {
+        if self.session.attempt() != Some(attempt) {
+            return;
+        }
+        let app_title = self
+            .session
+            .spec()
+            .map(|sp| sp.app_title.clone())
+            .unwrap_or_else(|| APP_NAME.into());
+        self.glass_host
+            .open_with_stream(&app_title, vm_id, client, self.app_handle.clone(), tx);
+        self.push_log(format!(
+            "Attached integrated Glass desktop stream for {vm_id} (Option 5A)"
+        ));
+        self.dispatch_with_tx(Event::DesktopOpened { attempt }, tx);
+    }
+
     fn execute_effects(&mut self, effects: &[Effect], tx: &mut Tx) {
         let supports_desktop = match &self.session {
             Session::Running { running, .. } => running.capabilities.native_desktop,
             _ => false,
         };
 
+        let mut background_effects = Vec::new();
         for effect in effects {
             match effect {
                 Effect::OpenJupyterWindow {
@@ -260,28 +450,73 @@ impl AppState {
                 }
                 Effect::CloseJupyterWindow => {
                     self.jupyter_host.close();
+                    self.glass_host.close();
                 }
                 Effect::NotifySessionReady { app_title } => {
                     self.push_log(format!("{app_title} is ready"));
                     self.status_notice = Some(format!("{app_title} is ready"));
+                    self.record_telemetry_event("session_started", "ready");
                 }
                 Effect::FinishAppQuit => {
                     self.jupyter_host.close();
+                    self.glass_host.close();
                     if let Some(cleanup) = self.pending_quit_cleanup.borrow_mut().take() {
                         cleanup.finish();
                     }
                     tx.quit();
                 }
+                Effect::OpenDesktop { attempt, .. } => {
+                    if self.glass_host.focus_if_open() {
+                        self.dispatch_with_tx(Event::DesktopOpened { attempt: *attempt }, tx);
+                    } else {
+                        background_effects.push(effect.clone());
+                    }
+                }
                 Effect::RunPreflight { .. }
                 | Effect::PullImage { .. }
                 | Effect::StartSession { .. }
-                | Effect::OpenDesktop { .. }
-                | Effect::ShutdownBackend { .. } => {}
+                | Effect::ShutdownBackend { .. } => {
+                    background_effects.push(effect.clone());
+                }
             }
         }
 
-        if let Some(ref runner) = self.runner {
-            runner.execute_background(effects);
+        if !background_effects.is_empty()
+            && let Some(ref runner) = self.runner
+        {
+            runner.execute_background(&background_effects);
+        }
+    }
+
+    pub fn record_telemetry_event(&mut self, event_name: &str, outcome: &str) {
+        let (engine, app_id, gpu_mode) = match &self.session {
+            Session::Running { spec, running, .. } => {
+                let gpu = match running.gpu {
+                    GpuOutcome::HardwareAccelerated { .. } => "hardware",
+                    GpuOutcome::SoftwareRequested => "software",
+                    GpuOutcome::SoftwareFallback { .. } => "software_fallback",
+                    GpuOutcome::NotApplicable => "none",
+                };
+                (spec.backend.label(), spec.app_id.as_str(), gpu)
+            }
+            _ => (self.settings.default_backend.label(), "none", "none"),
+        };
+        let props = [
+            ("app_version", env!("CARGO_PKG_VERSION")),
+            ("platform", std::env::consts::OS),
+            ("arch", std::env::consts::ARCH),
+            ("engine", engine),
+            ("mini_app_id", app_id),
+            ("outcome", outcome),
+            ("gpu_mode", gpu_mode),
+        ];
+        if let Some(ev) = build_telemetry_event(
+            self.settings.telemetry_consent,
+            &self.telemetry_distinct_id,
+            event_name,
+            &props,
+        ) {
+            self.last_telemetry_event = Some(ev);
         }
     }
 
@@ -290,10 +525,13 @@ impl AppState {
         match sanitize_url_for_recents(&raw) {
             Ok(sanitized) => {
                 self.remote_error = None;
-                if !self.settings.recent_remote_urls.iter().any(|u| u == &sanitized) {
-                    self.settings.recent_remote_urls.insert(0, sanitized.clone());
-                    self.settings.recent_remote_urls.truncate(10);
-                }
+                self.settings
+                    .recent_remote_urls
+                    .retain(|u| u != &sanitized);
+                self.settings.recent_remote_urls.insert(0, sanitized.clone());
+                self.settings.recent_remote_urls.truncate(10);
+                self.save_settings();
+
                 if let Ok(auth_url) = SecretToken::new(&raw)
                     && let Ok(token) = SecretToken::new("remote")
                 {
@@ -320,16 +558,26 @@ impl AppState {
         }
     }
 
+    pub fn pick_recent_remote(&mut self, url: &str) {
+        self.remote_url_edit = TextEdit::new(url);
+        self.remote_error = None;
+    }
+
+    pub fn set_default_backend(&mut self, kind: BackendKind) {
+        self.settings.default_backend = kind;
+        self.save_settings();
+    }
+
     pub fn set_telemetry_consent(&mut self, consent: TelemetryConsent) {
         self.settings.telemetry_consent = consent;
         if self.overlay == Overlay::Consent {
             self.overlay = Overlay::None;
         }
+        self.save_settings();
     }
 
-    pub fn set_theme_with_tx(&mut self, mode: ThemeMode, tx: &mut Tx) {
-        self.settings.theme = mode;
-        let scheme = match mode {
+    fn apply_theme_to_tx(&self, tx: &mut Tx) {
+        let scheme = match self.settings.theme {
             ThemeMode::System => ColorScheme::System,
             ThemeMode::Light => ColorScheme::Light,
             ThemeMode::Dark => ColorScheme::Dark,
@@ -337,34 +585,61 @@ impl AppState {
         tx.set_color_scheme(scheme);
     }
 
+    pub fn set_theme_with_tx(&mut self, mode: ThemeMode, tx: &mut Tx) {
+        self.settings.theme = mode;
+        self.apply_theme_to_tx(tx);
+        self.save_settings();
+    }
+
     pub fn adjust_cpus(&mut self, delta: i32) {
         let next = (self.settings.resources.cpus as i32 + delta).clamp(1, 32) as u32;
         self.settings.resources.cpus = next;
+        self.save_settings();
     }
 
     pub fn adjust_memory_mib(&mut self, delta_mib: i32) {
-        let next = (self.settings.resources.memory_mib as i32 + delta_mib).clamp(2048, 65536) as u32;
+        let next =
+            (self.settings.resources.memory_mib as i32 + delta_mib).clamp(2048, 65536) as u32;
         self.settings.resources.memory_mib = next;
+        self.save_settings();
     }
 
     pub fn set_gpu_choice(&mut self, gpu: GpuChoice) {
         self.settings.resources.gpu = gpu;
+        self.save_settings();
     }
 
     pub fn set_storage_directory(&mut self, path: String) {
         if !path.trim().is_empty() {
             self.settings.storage_directory = path;
+            self.save_settings();
         }
     }
 
     pub fn reset_storage_directory(&mut self) {
         self.settings.storage_directory = Settings::default().storage_directory;
+        self.save_settings();
+    }
+
+    pub fn import_legacy_settings_from(&mut self, dir: &Path, tx: &mut Tx) {
+        let summary = import_legacy_electron_settings(dir, &mut self.settings);
+        self.apply_theme_to_tx(tx);
+        self.save_settings();
+        let notice = format!(
+            "Read-only import: {} setting(s), {} favorite(s), {} recent URL(s)",
+            summary.imported_fields.len(),
+            summary.imported_favorites,
+            summary.imported_recents
+        );
+        self.push_log(notice.clone());
+        self.status_notice = Some(notice);
     }
 
     pub fn reset_settings(&mut self) {
         let favorites = self.settings.favorites.clone();
         self.settings = Settings::default();
         self.settings.favorites = favorites;
+        self.save_settings();
         self.status_notice = Some("Settings reset to defaults".into());
     }
 
@@ -399,6 +674,7 @@ impl AppState {
     /// Builds a redacted diagnostics report guaranteed never to contain bearer or Jupyter tokens.
     pub fn redacted_diagnostics_report(&self) -> String {
         let diag = self.backend_diagnostics();
+        let (gw, gh) = self.glass_host.surface_size();
         let mut lines = vec![
             format!("Sciget App v2 {}", env!("CARGO_PKG_VERSION")),
             format!("Default backend: {}", self.settings.default_backend.label()),
@@ -410,6 +686,13 @@ impl AppState {
             ),
             format!("Storage: {}", self.settings.storage_directory),
             format!("Webview strategy: {:?}", self.jupyter_host.strategy()),
+            format!(
+                "Integrated Glass stream: connected={}, frames={}, surface={}x{}",
+                self.glass_host.is_connected(),
+                self.glass_host.frame_count(),
+                gw,
+                gh
+            ),
             format!(
                 "NeurodeskAppX binary: {}",
                 diag.resolved_binary
@@ -451,6 +734,10 @@ impl AppState {
 
         lines.join("\n")
     }
+}
+
+pub fn app_semver() -> Version {
+    Version::new(2, 2, 0)
 }
 
 pub fn sample_spec(backend: BackendKind) -> LaunchSpec {
@@ -515,6 +802,13 @@ pub const SCENES: &[SceneEntry] = &[
     ("engine-picker", |s| {
         s.overlay = Overlay::EnginePicker;
     }),
+    ("version-picker", |s| {
+        s.available_versions.insert(
+            "neuroimaging".into(),
+            vec!["2026-09-23".into(), "2026-07-11".into(), "2026-05-01".into()],
+        );
+        s.open_version_picker("neuroimaging");
+    }),
     ("preflight", |s| {
         s.session = Session::Preflight {
             spec: sample_spec(BackendKind::BuiltinVm),
@@ -566,6 +860,7 @@ pub const SCENES: &[SceneEntry] = &[
         if let Some(ref ep) = running.jupyter {
             s.jupyter_host.seed_for_scene("neurodesk", ep, true);
         }
+        s.glass_host.seed_for_scene("neurodesk");
         s.session = Session::Running {
             spec: sample_spec(BackendKind::BuiltinVm),
             attempt: AttemptId(1),
@@ -582,6 +877,7 @@ pub const SCENES: &[SceneEntry] = &[
         if let Some(ref ep) = running.jupyter {
             s.jupyter_host.seed_for_scene("neurodesk", ep, true);
         }
+        s.glass_host.seed_for_scene("neurodesk");
         s.session = Session::Running {
             spec: sample_spec(BackendKind::BuiltinVm),
             attempt: AttemptId(1),
@@ -637,6 +933,7 @@ pub const SCENES: &[SceneEntry] = &[
         s.overlay = Overlay::Settings(SettingsTab::Advanced);
     }),
     ("remote-connect", |s| {
+        s.settings.recent_remote_urls = vec!["https://play.neurodesk.org/".into()];
         s.overlay = Overlay::RemoteConnect;
     }),
     ("consent", |s| {
@@ -660,5 +957,37 @@ pub const SCENES: &[SceneEntry] = &[
             running: sample_running(BackendKind::BuiltinVm, GpuOutcome::SoftwareRequested),
         };
         s.overlay = Overlay::ConfirmQuit;
+    }),
+    ("glass-desktop", |s| {
+        let running = sample_running(
+            BackendKind::BuiltinVm,
+            GpuOutcome::HardwareAccelerated {
+                renderer: Some("Apple M3 Pro (VirGL)".into()),
+            },
+        );
+        s.glass_host.seed_for_scene("neurodesk");
+        s.session = Session::Running {
+            spec: sample_spec(BackendKind::BuiltinVm),
+            attempt: AttemptId(1),
+            running,
+        };
+        s.scene_window = SceneWindow::GlassDesktop;
+    }),
+    ("jupyter-window", |s| {
+        let running = sample_running(
+            BackendKind::BuiltinVm,
+            GpuOutcome::HardwareAccelerated {
+                renderer: Some("Apple M3 Pro (VirGL)".into()),
+            },
+        );
+        if let Some(ref ep) = running.jupyter {
+            s.jupyter_host.seed_for_scene("neurodesk", ep, true);
+        }
+        s.session = Session::Running {
+            spec: sample_spec(BackendKind::BuiltinVm),
+            attempt: AttemptId(1),
+            running,
+        };
+        s.scene_window = SceneWindow::JupyterWindow;
     }),
 ];
