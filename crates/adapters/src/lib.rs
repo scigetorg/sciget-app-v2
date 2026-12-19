@@ -1,5 +1,6 @@
 //! Backend adapters, catalog caching, release history, legacy settings import, and telemetry.
 
+pub mod builtin_vm;
 pub mod catalog_store;
 pub mod container;
 pub mod legacy_import;
@@ -7,6 +8,11 @@ pub mod nfs;
 pub mod releases;
 pub mod telemetry;
 
+pub use builtin_vm::{
+    BuiltinVmAdapter, BuiltinVmConfig, BuiltinVmDiagnostics, NDAPPX_BIN_ENV, NDAPPX_CACHE_DIR_ENV,
+    NDAPPX_POLL_MS_ENV, PreflightOutcome, PullOutcome, ShutdownOutcome, StartOutcome,
+    default_ndappx_cache_dir, expand_storage_dir, resolve_ndappx_executable,
+};
 pub use catalog_store::{CatalogSource, CatalogStore, CatalogStoreError, LoadedCatalog};
 pub use container::{
     ContainerError, detect_shared_host, probe_container_engine, start_container,

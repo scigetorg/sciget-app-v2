@@ -1,11 +1,19 @@
+mod jupyter_host;
+mod runner;
 mod state;
 #[cfg(test)]
 mod tests;
 mod theme;
 mod view;
 
-use rune::{App, AppSpec, CloseResponse, QuitResponse, Tx};
+use std::sync::Arc;
+use std::time::Duration;
 
+use rune::{App, AppSpec, CloseResponse, QuitCleanup, QuitResponse, Tx};
+use sciget_adapters::BuiltinVmAdapter;
+use sciget_core::{Event, Session, StopReason};
+
+use crate::runner::{AppHandleSink, EffectRunner};
 use crate::state::{APP_ID, APP_NAME, AppState, Overlay, SCENES};
 
 fn on_close_request(s: &mut AppState, _tx: &mut Tx) -> CloseResponse {
@@ -13,6 +21,7 @@ fn on_close_request(s: &mut AppState, _tx: &mut Tx) -> CloseResponse {
         s.overlay = Overlay::ConfirmQuit;
         CloseResponse::Defer
     } else {
+        s.jupyter_host.close();
         CloseResponse::Close
     }
 }
@@ -22,8 +31,33 @@ fn on_quit_request(s: &mut AppState, _tx: &mut Tx) -> QuitResponse {
         s.overlay = Overlay::ConfirmQuit;
         QuitResponse::Defer
     } else {
+        s.jupyter_host.close();
         QuitResponse::Quit
     }
+}
+
+fn on_quit_cleanup(s: &mut AppState, cleanup: QuitCleanup, tx: &mut Tx) {
+    s.jupyter_host.close();
+
+    if s.session.is_active() {
+        *s.pending_quit_cleanup.borrow_mut() = Some(cleanup);
+        if !matches!(s.session, Session::Stopping { .. }) {
+            s.dispatch_with_tx(Event::StopRequested(StopReason::AppQuit), tx);
+        }
+        return;
+    }
+
+    if let Some(runner) = s.runner.clone()
+        && runner.has_active_supervisor()
+    {
+        let _ = rune::task::spawn("sciget-quit-cleanup", move || {
+            runner.force_drop_supervisor();
+            cleanup.finish();
+        });
+        return;
+    }
+
+    cleanup.finish();
 }
 
 fn main() {
@@ -48,8 +82,22 @@ fn main() {
         )
     };
 
-    App::new(spec)
+    let app = App::new(spec)
         .on_close_request(on_close_request)
         .on_quit_request(on_quit_request)
-        .run();
+        .on_quit_cleanup(Duration::from_secs(30), on_quit_cleanup)
+        .keep_visible_during_quit_cleanup(true);
+
+    if !headless {
+        let handle = app.handle();
+        let vm = Arc::new(BuiltinVmAdapter::default());
+        let sink = Arc::new(AppHandleSink::new(handle.clone()));
+        let runner = Arc::new(EffectRunner::new(vm, sink));
+        let attach_handle = handle.clone();
+        handle.update(move |state, _tx| {
+            state.attach_runtime(runner, Some(attach_handle));
+        });
+    }
+
+    app.run();
 }
