@@ -137,9 +137,9 @@ fn main() -> ExitCode {
         }
         Some("stage-macos-bundle") => {
             let rest: Vec<String> = args.collect();
-            if !(4..=5).contains(&rest.len()) {
+            if !(4..=6).contains(&rest.len()) {
                 eprintln!(
-                    "Usage: xtask stage-macos-bundle <APP_BIN> <NDAPPX_BIN_OR_NONE> <OUT_APP_DIR> <VERSION> [BUILD_NUMBER]"
+                    "Usage: xtask stage-macos-bundle <APP_BIN> <NDAPPX_BIN_OR_NONE> <OUT_APP_DIR> <VERSION> [BUILD_NUMBER] [ICON_ICNS]"
                 );
                 return ExitCode::FAILURE;
             }
@@ -148,12 +148,21 @@ fn main() -> ExitCode {
             } else {
                 Some(Path::new(rest[1].as_str()))
             };
+            let icon_icns = rest
+                .get(5)
+                .filter(|s| !s.is_empty() && s.as_str() != "none")
+                .map(PathBuf::from)
+                .or_else(|| {
+                    let default = PathBuf::from("assets/icons/icon.icns");
+                    default.is_file().then_some(default)
+                });
             match stage_macos_app_bundle(
                 Path::new(&rest[0]),
                 ndappx,
                 Path::new(&rest[2]),
                 &rest[3],
                 rest.get(4).map(String::as_str),
+                icon_icns.as_deref(),
             ) {
                 Ok(()) => {
                     println!("Staged macOS app bundle at {}", rest[2]);
@@ -227,9 +236,22 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Some("render-homebrew-cask") => {
+            let rest: Vec<String> = args.collect();
+            match run_render_homebrew_cask(&rest) {
+                Ok(out_path) => {
+                    println!("Wrote verified Homebrew cask to {}", out_path.display());
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("render-homebrew-cask failed: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         _ => {
             eprintln!(
-                "Usage:\n  cargo run -p xtask -- snap-all [OUT_DIR]\n  cargo run -p xtask -- verify-openapi [PATH]\n  cargo run -p xtask -- generate-info-plist <OUT_PATH> <VERSION>\n  cargo run -p xtask -- stage-macos-bundle <APP_BIN> <NDAPPX_BIN|none> <OUT_APP_DIR> <VERSION>\n  cargo run -p xtask -- sign-macos-inside-out <APP> <HELPER> <ENTITLEMENTS> <IDENTITY> [--dry-run]\n  cargo run -p xtask -- keygen\n  cargo run -p xtask -- sign-manifest --version <VER> --sequence <N> --out <PATH> [--notes <TEXT>] --target <KEY>=<FILE>=<URL>..."
+                "Usage:\n  cargo run -p xtask -- snap-all [OUT_DIR]\n  cargo run -p xtask -- verify-openapi [PATH]\n  cargo run -p xtask -- generate-info-plist <OUT_PATH> <VERSION> [BUILD_NUMBER]\n  cargo run -p xtask -- stage-macos-bundle <APP_BIN> <NDAPPX_BIN|none> <OUT_APP_DIR> <VERSION> [BUILD_NUMBER] [ICON_ICNS]\n  cargo run -p xtask -- sign-macos-inside-out <APP> <HELPER> <ENTITLEMENTS> <IDENTITY> [--dry-run]\n  cargo run -p xtask -- keygen\n  cargo run -p xtask -- sign-manifest --version <VER> --sequence <N> --out <PATH> [--notes <TEXT>] --target <KEY>=<FILE>=<URL>...\n  cargo run -p xtask -- render-homebrew-cask --version <VER> --arm64-dmg <PATH> --x64-dmg <PATH> --out <PATH>"
             );
             ExitCode::FAILURE
         }
@@ -288,6 +310,7 @@ fn generate_sciget_info_plist(
     let mut plist = InfoPlist::new("Sciget", "org.sciget.desktop", "sciget-app-v2", &bundle_ver)
         .with_short_version(&short_ver);
     plist.display_name = Some("Sciget".into());
+    plist.icon_file = Some("Sciget.icns".into());
     plist.minimum_system_version = Some("13.0".into());
     plist.category = Some("public.app-category.developer-tools".into());
     plist.copyright = Some("Copyright © SciGet Contributors (BSD-3-Clause)".into());
@@ -295,18 +318,25 @@ fn generate_sciget_info_plist(
     render_info_plist(&plist).map_err(|e| e.to_string())
 }
 
-/// Assembles `Sciget.app/Contents/{Info.plist,MacOS/sciget-app-v2,Helpers/NeurodeskAppX}`.
+/// Assembles `Sciget.app/Contents/{Info.plist,MacOS/sciget-app-v2,Resources/Sciget.icns,Helpers/NeurodeskAppX}`.
 fn stage_macos_app_bundle(
     app_bin: &Path,
     ndappx_bin: Option<&Path>,
     out_app_dir: &Path,
     version: &str,
     build_number: Option<&str>,
+    icon_icns: Option<&Path>,
 ) -> Result<(), String> {
     let contents = out_app_dir.join("Contents");
     let macos_dir = contents.join("MacOS");
     fs::create_dir_all(&macos_dir).map_err(|e| e.to_string())?;
     fs::copy(app_bin, macos_dir.join("sciget-app-v2")).map_err(|e| e.to_string())?;
+
+    if let Some(icon) = icon_icns {
+        let resources_dir = contents.join("Resources");
+        fs::create_dir_all(&resources_dir).map_err(|e| e.to_string())?;
+        fs::copy(icon, resources_dir.join("Sciget.icns")).map_err(|e| e.to_string())?;
+    }
 
     if let Some(helper) = ndappx_bin {
         let helpers_dir = contents.join("Helpers");
@@ -548,6 +578,88 @@ fn run_sign_manifest(args: &[String]) -> Result<PathBuf, String> {
     Ok(out_path)
 }
 
+fn render_homebrew_cask_ruby(version: &str, arm64_sha256: &str, x64_sha256: &str) -> String {
+    format!(
+        r#"# Homebrew Cask for Sciget App v2 (org.sciget.desktop).
+# Installs side-by-side alongside legacy Electron sciget-app.
+
+cask "sciget-app-v2" do
+  arch arm: "arm64", intel: "x64"
+
+  version "{version}"
+  sha256 arm:   "{arm64_sha256}",
+         intel: "{x64_sha256}"
+
+  url "https://github.com/scigetorg/sciget-app-v2/releases/download/v#{{version}}/Sciget-#{{version}}-macos-#{{arch}}.dmg"
+  name "Sciget"
+  desc "Native Rust desktop launcher for Sciget and Neurodesktop"
+  homepage "https://github.com/scigetorg/sciget-app-v2"
+
+  depends_on macos: ">= :ventura"
+
+  app "Sciget.app"
+
+  zap trash: [
+    "~/Library/Application Support/org.sciget.desktop",
+    "~/Library/Preferences/org.sciget.desktop.plist",
+  ]
+end
+"#
+    )
+}
+
+fn sha256_file_hex(path: &Path) -> Result<String, String> {
+    let mut file = File::open(path).map_err(|e| format!("open '{}': {e}", path.display()))?;
+    let (_size, checksum) = sha256_reader(&mut file).map_err(|e| e.to_string())?;
+    Ok(checksum.to_hex())
+}
+
+fn run_render_homebrew_cask(args: &[String]) -> Result<PathBuf, String> {
+    let mut version: Option<String> = None;
+    let mut arm64_dmg: Option<PathBuf> = None;
+    let mut x64_dmg: Option<PathBuf> = None;
+    let mut out_path: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--version" => {
+                i += 1;
+                version = args.get(i).cloned();
+            }
+            "--arm64-dmg" => {
+                i += 1;
+                arm64_dmg = args.get(i).map(PathBuf::from);
+            }
+            "--x64-dmg" => {
+                i += 1;
+                x64_dmg = args.get(i).map(PathBuf::from);
+            }
+            "--out" => {
+                i += 1;
+                out_path = args.get(i).map(PathBuf::from);
+            }
+            other => return Err(format!("unknown flag '{other}'")),
+        }
+        i += 1;
+    }
+
+    let version = version.ok_or_else(|| "missing --version".to_owned())?;
+    let arm64_dmg = arm64_dmg.ok_or_else(|| "missing --arm64-dmg".to_owned())?;
+    let x64_dmg = x64_dmg.ok_or_else(|| "missing --x64-dmg".to_owned())?;
+    let out_path = out_path.ok_or_else(|| "missing --out".to_owned())?;
+
+    let arm64_sha = sha256_file_hex(&arm64_dmg)?;
+    let x64_sha = sha256_file_hex(&x64_dmg)?;
+    let ruby = render_homebrew_cask_ruby(&version, &arm64_sha, &x64_sha);
+
+    if let Some(parent) = out_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    fs::write(&out_path, ruby).map_err(|e| e.to_string())?;
+    Ok(out_path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -591,11 +703,67 @@ mod tests {
         let xml = generate_sciget_info_plist("0.2.0-alpha.1", Some("42")).expect("render Info.plist");
         assert!(xml.contains("<string>org.sciget.desktop</string>"));
         assert!(xml.contains("<string>sciget-app-v2</string>"));
+        assert!(xml.contains("<string>Sciget.icns</string>"));
         assert!(xml.contains("<string>13.0</string>"));
         assert!(xml.contains("<string>sciget</string>"));
         assert!(xml.contains("<string>0.2.0</string>"));
         assert!(xml.contains("<string>42</string>"));
         assert!(!xml.contains("alpha.1"), "Apple bundle versions must be numeric only");
+    }
+
+    #[test]
+    fn stages_macos_bundle_with_icon_and_renders_verified_homebrew_cask() {
+        let base = env::temp_dir().join(format!("xtask-bundle-cask-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let fake_bin = base.join("sciget-app-v2");
+        let fake_icon = base.join("icon.icns");
+        let app_dir = base.join("Sciget.app");
+        fs::write(&fake_bin, b"binary").unwrap();
+        fs::write(&fake_icon, b"icns-bytes").unwrap();
+
+        stage_macos_app_bundle(
+            &fake_bin,
+            None,
+            &app_dir,
+            "0.1.0-alpha.1",
+            Some("100"),
+            Some(&fake_icon),
+        )
+        .expect("stage macOS bundle");
+        assert!(app_dir.join("Contents/MacOS/sciget-app-v2").is_file());
+        assert!(app_dir.join("Contents/Resources/Sciget.icns").is_file());
+        assert!(app_dir.join("Contents/Info.plist").is_file());
+
+        let arm_dmg = base.join("Sciget-0.1.0-alpha.1-macos-arm64.dmg");
+        let x64_dmg = base.join("Sciget-0.1.0-alpha.1-macos-x64.dmg");
+        let cask_out = base.join("sciget-app-v2.rb");
+        fs::write(&arm_dmg, b"arm64-dmg-bytes").unwrap();
+        fs::write(&x64_dmg, b"x64-dmg-bytes").unwrap();
+
+        run_render_homebrew_cask(&[
+            "--version".into(),
+            "0.1.0-alpha.1".into(),
+            "--arm64-dmg".into(),
+            arm_dmg.display().to_string(),
+            "--x64-dmg".into(),
+            x64_dmg.display().to_string(),
+            "--out".into(),
+            cask_out.display().to_string(),
+        ])
+        .expect("render homebrew cask");
+
+        let cask = fs::read_to_string(&cask_out).unwrap();
+        let arm_sha = rune_update::packaging::sha256_checksum(b"arm64-dmg-bytes");
+        let x64_sha = rune_update::packaging::sha256_checksum(b"x64-dmg-bytes");
+        assert!(cask.contains("version \"0.1.0-alpha.1\""));
+        assert!(cask.contains(&arm_sha.to_hex()));
+        assert!(cask.contains(&x64_sha.to_hex()));
+        assert!(!cask.contains("REPLACE_WITH_"));
+        assert!(!cask.contains(":no_check"));
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

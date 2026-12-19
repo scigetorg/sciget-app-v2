@@ -20,6 +20,11 @@ InstallDir "$LOCALAPPDATA\Sciget"
 RequestExecutionLevel user
 Unicode True
 
+!ifdef ICON_FILE
+  !define MUI_ICON "${ICON_FILE}"
+  !define MUI_UNICON "${ICON_FILE}"
+!endif
+
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
@@ -31,18 +36,28 @@ Unicode True
 Section "Sciget Desktop" SecMain
   SetOutPath "$INSTDIR"
   File "/oname=sciget-app-v2.exe" "${APP_BIN}"
+!ifdef ICON_FILE
+  File "/oname=sciget.ico" "${ICON_FILE}"
+!endif
 !ifdef NDAPPX_BIN
   File "/oname=NeurodeskAppX.exe" "${NDAPPX_BIN}"
 !endif
 
   CreateDirectory "$SMPROGRAMS\Sciget"
+!ifdef ICON_FILE
+  CreateShortcut "$SMPROGRAMS\Sciget\Sciget.lnk" "$INSTDIR\sciget-app-v2.exe" "" "$INSTDIR\sciget.ico" 0
+!else
   CreateShortcut "$SMPROGRAMS\Sciget\Sciget.lnk" "$INSTDIR\sciget-app-v2.exe"
+!endif
   WriteUninstaller "$INSTDIR\Uninstall.exe"
 
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\org.sciget.desktop" "DisplayName" "Sciget"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\org.sciget.desktop" "DisplayVersion" "${VERSION}"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\org.sciget.desktop" "Publisher" "SciGet"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\org.sciget.desktop" "UninstallString" '"$INSTDIR\Uninstall.exe"'
+!ifdef ICON_FILE
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\org.sciget.desktop" "DisplayIcon" "$INSTDIR\sciget.ico"
+!endif
 SectionEnd
 
 Section "Uninstall"
@@ -58,6 +73,7 @@ Section "Uninstall"
   Delete "$SMPROGRAMS\Sciget\Sciget.lnk"
   RMDir "$SMPROGRAMS\Sciget"
   Delete "$INSTDIR\sciget-app-v2.exe"
+  Delete "$INSTDIR\sciget.ico"
   Delete "$INSTDIR\NeurodeskAppX.exe"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir "$INSTDIR"

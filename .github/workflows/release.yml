@@ -142,7 +142,8 @@ jobs:
             "$NDAPPX_ARG" \
             dist/Sciget.app \
             "$VERSION" \
-            "$SEQUENCE"
+            "$SEQUENCE" \
+            assets/icons/icon.icns
       - name: Check Apple signing configuration
         id: apple_sign_cfg
         env:
@@ -281,8 +282,9 @@ jobs:
           New-Item -ItemType Directory -Force -Path out | Out-Null
           $ver = $env:VERSION
           $appBin = (Resolve-Path "target\release\sciget-app-v2.exe").Path
+          $iconFile = (Resolve-Path "assets\icons\icon.ico").Path
           $zipFiles = @($appBin)
-          $nsisArgs = @("/DVERSION=$ver", "/DAPP_BIN=$appBin")
+          $nsisArgs = @("/DVERSION=$ver", "/DAPP_BIN=$appBin", "/DICON_FILE=$iconFile")
 
           if (-not [string]::IsNullOrWhiteSpace($env:NDAPPX_URL)) {
             if ([string]::IsNullOrWhiteSpace($env:NDAPPX_SHA256)) {
@@ -422,6 +424,7 @@ jobs:
             --define "_version $RPM_VER" \
             --define "_app_bin $PWD/target/release/sciget-app-v2" \
             --define "_desktop_file $PWD/packaging/linux/org.sciget.desktop.desktop" \
+            --define "_icon_file $PWD/assets/icons/icon.png" \
             "${RPM_NDAPPX_ARGS[@]}"
           cp rpmbuild/RPMS/*/*.rpm out/
 
@@ -497,6 +500,16 @@ jobs:
             --out release-bundle/latest.json \
             "${EXTRA_ARGS[@]}" \
             "${TARGET_ARGS[@]}"
+
+          ARM_DMG="release-bundle/Sciget-${VERSION}-macos-arm64.dmg"
+          X64_DMG="release-bundle/Sciget-${VERSION}-macos-x64.dmg"
+          if [ -f "$ARM_DMG" ] && [ -f "$X64_DMG" ]; then
+            cargo run -p xtask -- render-homebrew-cask \
+              --version "$VERSION" \
+              --arm64-dmg "$ARM_DMG" \
+              --x64-dmg "$X64_DMG" \
+              --out release-bundle/sciget-app-v2.rb
+          fi
 
           (cd release-bundle && sha256sum * > SHA256SUMS.txt)
       - name: Attest build provenance for release bundle & SHA256SUMS.txt

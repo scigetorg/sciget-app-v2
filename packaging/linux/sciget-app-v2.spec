@@ -17,6 +17,10 @@ mkdir -p %{buildroot}%{_bindir}
 mkdir -p %{buildroot}%{_datadir}/applications
 install -m 0755 %{_app_bin} %{buildroot}%{_bindir}/sciget-app-v2
 install -m 0644 %{_desktop_file} %{buildroot}%{_datadir}/applications/org.sciget.desktop.desktop
+%if 0%{?_icon_file:1}
+mkdir -p %{buildroot}%{_datadir}/icons/hicolor/512x512/apps
+install -m 0644 %{_icon_file} %{buildroot}%{_datadir}/icons/hicolor/512x512/apps/org.sciget.desktop.png
+%endif
 %if 0%{?_ndappx_bin:1}
 mkdir -p %{buildroot}%{_libexecdir}/sciget
 install -m 0755 %{_ndappx_bin} %{buildroot}%{_libexecdir}/sciget/NeurodeskAppX
@@ -25,6 +29,9 @@ install -m 0755 %{_ndappx_bin} %{buildroot}%{_libexecdir}/sciget/NeurodeskAppX
 %files
 %{_bindir}/sciget-app-v2
 %{_datadir}/applications/org.sciget.desktop.desktop
+%if 0%{?_icon_file:1}
+%{_datadir}/icons/hicolor/512x512/apps/org.sciget.desktop.png
+%endif
 %if 0%{?_ndappx_bin:1}
 %{_libexecdir}/sciget/NeurodeskAppX
 %endif
