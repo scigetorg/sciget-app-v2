@@ -1,6 +1,10 @@
-# AppArmor profile for Sciget App v2 on Ubuntu 23.10+ (unprivileged user namespaces).
-# Scoped exclusively to the Sciget launcher and bundled NeurodeskAppX helper so
-# WebKitGTK sandboxing and unprivileged containers work without disabling AppArmor globally.
+# AppArmor profile for Sciget App v2 on Ubuntu 24.04+ (AppArmor 4.0 unprivileged userns).
+# Scoped exclusively to the Sciget launcher so WebKitGTK sandboxing works without disabling
+# kernel.apparmor_restrict_unprivileged_userns globally.
+#
+# Note: `/usr/libexec/sciget/NeurodeskAppX Ux` intentionally executes the bundled VM sidecar
+# unconfined (matching `flags=(unconfined)` on the launcher) so KVM / virtiofsd / CVMFS mounts
+# work cleanly across kernels.
 
 abi <abi/4.0>,
 include <tunables/global>
@@ -8,7 +12,6 @@ include <tunables/global>
 profile sciget-app-v2 /usr/bin/sciget-app-v2 flags=(unconfined) {
   userns,
 
-  # Allow launching the bundled NeurodeskAppX sidecar and container CLIs.
   /usr/libexec/sciget/NeurodeskAppX Ux,
 
   include if exists <local/sciget-app-v2>

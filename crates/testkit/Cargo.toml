@@ -15,5 +15,8 @@ sciget-ndappx.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
+[dev-dependencies]
+ureq.workspace = true
+
 [lints]
 workspace = true

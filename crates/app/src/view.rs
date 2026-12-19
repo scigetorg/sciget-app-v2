@@ -4,6 +4,7 @@ use rune::{
     row, spacer, text,
 };
 use rune_kit::{Badge, Button, ButtonVariant, Callout, Card, Dialog, Kit, Progress, TextInput};
+use sciget_adapters::{configured_update_pubkeys, is_system_packaged_linux};
 use sciget_core::{
     Availability, BackendKind, CvmfsMode, DesktopSurfaceState, Event, GpuChoice, GpuOutcome,
     HomeMode, JupyterWindowState, Session, SettingsTab, StopReason, TelemetryConsent, ThemeMode,
@@ -1648,32 +1649,53 @@ fn settings_tab_content(s: &AppState, k: &Kit, tab: SettingsTab) -> El {
             ),
 
         SettingsTab::Updates => {
+            let system_managed = is_system_packaged_linux();
+            let has_signing_key = !configured_update_pubkeys().is_empty();
             let status_text = match &s.update_status {
-                UpdateUiStatus::Idle => format!(
-                    "Current version: v{} • Ed25519 signed manifest verification enabled",
-                    env!("CARGO_PKG_VERSION")
-                ),
+                UpdateUiStatus::Idle => {
+                    if system_managed {
+                        format!(
+                            "Current version: v{} • Updates are managed by your system package manager (apt/dnf)",
+                            env!("CARGO_PKG_VERSION")
+                        )
+                    } else if has_signing_key {
+                        format!(
+                            "Current version: v{} • Ed25519 signed manifest verification active",
+                            env!("CARGO_PKG_VERSION")
+                        )
+                    } else {
+                        format!(
+                            "Current version: v{} • Signed update verification activates in official release builds",
+                            env!("CARGO_PKG_VERSION")
+                        )
+                    }
+                }
                 UpdateUiStatus::Checking => "Checking signed release manifest…".into(),
                 UpdateUiStatus::UpToDate { detail } => detail.clone(),
-                UpdateUiStatus::Available { version, notes, .. } => match notes {
-                    Some(n) => format!("Update v{version} available: {n}"),
-                    None => format!("Signed update v{version} is available"),
-                },
+                UpdateUiStatus::Available { version, .. } => {
+                    format!("Signed update v{version} is available on GitHub Releases")
+                }
                 UpdateUiStatus::Error(err) => format!("Update check failed: {err}"),
             };
 
+            let is_checking = matches!(s.update_status, UpdateUiStatus::Checking);
             let mut actions = row().gap(space::S2).center_y().child(
-                Button::new("Check for Updates Now")
-                    .variant(ButtonVariant::Neutral)
-                    .on_press(|st: &mut AppState| st.trigger_update_check())
-                    .build(k)
-                    .key("btn-settings-check-updates"),
+                Button::new(if is_checking {
+                    "Checking…"
+                } else {
+                    "Check for Updates Now"
+                })
+                .variant(ButtonVariant::Neutral)
+                .disabled(is_checking)
+                .on_press(|st: &mut AppState| st.trigger_update_check())
+                .build(k)
+                .key("btn-settings-check-updates"),
             );
-            if let UpdateUiStatus::Available { url, .. } = &s.update_status {
+            if !system_managed && let UpdateUiStatus::Available { url, .. } = &s.update_status {
                 let dl_url = url.clone();
                 let session_active = s.session.is_active();
                 actions = actions.child(
-                    Button::new("Open Release Download")
+                    Button::new("Open Release Page")
                         .variant(ButtonVariant::Contrast)
                         .disabled(session_active)
                         .on_press(move |_st: &mut AppState, tx: &mut Tx| {

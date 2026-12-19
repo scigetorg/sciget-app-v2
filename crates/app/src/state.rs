@@ -9,8 +9,9 @@ use rune::prefs::Prefs;
 use rune::{AppHandle, ColorScheme, QuitCleanup, TextEdit, Tx};
 use sciget_adapters::{
     BUNDLED_DOMAINS_JSON, BuiltinVmDiagnostics, CatalogSource, CatalogStore,
-    PersistedUpdateSequence, TelemetryEvent, build_telemetry_event, default_ndappx_cache_dir,
-    import_legacy_electron_settings, load_bundled_catalog, resolve_ndappx_executable,
+    PersistedUpdateSequence, TelemetryEvent, UPDATE_CHANNEL, build_telemetry_event,
+    configured_update_pubkeys, default_ndappx_cache_dir, import_legacy_electron_settings,
+    load_bundled_catalog, resolve_ndappx_executable,
 };
 use sciget_core::catalog::is_valid_tag;
 use sciget_core::{
@@ -48,8 +49,8 @@ pub enum UpdateUiStatus {
     },
     Available {
         version: String,
+        /// Trusted GitHub release page / download URL verified against the signed version.
         url: String,
-        notes: Option<String>,
     },
     Error(String),
 }
@@ -129,8 +130,10 @@ pub struct AppState {
     pub jupyter_host: JupyterHost,
     pub glass_host: GlassHost,
     pub tray_host: TrayHost,
+    pub tray_notified: bool,
     pub update_status: UpdateUiStatus,
     pub update_sequence: Option<PersistedUpdateSequence>,
+    pub update_check_req_id: u64,
     pub runner: Option<Arc<EffectRunner>>,
     pub app_handle: Option<AppHandle<AppState>>,
     pub pending_quit_cleanup: Rc<RefCell<Option<QuitCleanup>>>,
@@ -181,8 +184,10 @@ impl AppState {
             jupyter_host: JupyterHost::default(),
             glass_host: GlassHost::default(),
             tray_host: TrayHost::default(),
+            tray_notified: false,
             update_status: UpdateUiStatus::Idle,
             update_sequence: None,
+            update_check_req_id: 0,
             runner: None,
             app_handle: None,
             pending_quit_cleanup: Rc::new(RefCell::new(None)),
@@ -211,6 +216,7 @@ impl AppState {
         };
         if let Some(raw_seq) = prefs.get::<String>(PREFS_UPDATE_SEQ_KEY)
             && let Ok(seq) = serde_json::from_str::<PersistedUpdateSequence>(&raw_seq)
+            && seq.channel == UPDATE_CHANNEL
         {
             self.update_sequence = Some(seq);
         }
@@ -230,9 +236,7 @@ impl AppState {
             refresh_catalog_async(handle.clone(), store, app_semver(), loaded.catalog);
         }
 
-        if self.settings.auto_check_updates
-            && std::env::var("SCIGET_UPDATE_PUBKEY").is_ok_and(|k| !k.trim().is_empty())
-        {
+        if self.settings.auto_check_updates && !configured_update_pubkeys().is_empty() {
             self.trigger_update_check();
         }
     }
@@ -243,7 +247,18 @@ impl AppState {
         }
     }
 
+    /// Persists the monotonic update sequence for `UPDATE_CHANNEL`, never allowing rollback to a
+    /// lower sequence number even if overlapping checks race.
     pub fn save_update_sequence(&mut self, seq: PersistedUpdateSequence) {
+        if seq.channel != UPDATE_CHANNEL {
+            return;
+        }
+        if let Some(ref cur) = self.update_sequence
+            && cur.channel == seq.channel
+            && seq.last_sequence < cur.last_sequence
+        {
+            return;
+        }
         if let Ok(raw) = serde_json::to_string(&seq) {
             let _ = self.prefs.borrow_mut().set(PREFS_UPDATE_SEQ_KEY, &raw);
         }
@@ -251,12 +266,20 @@ impl AppState {
     }
 
     pub fn trigger_update_check(&mut self) {
+        if matches!(self.update_status, UpdateUiStatus::Checking) {
+            return;
+        }
         if let Some(ref handle) = self.app_handle {
+            self.update_check_req_id = self.update_check_req_id.wrapping_add(1);
+            let req_id = self.update_check_req_id;
             self.update_status = UpdateUiStatus::Checking;
-            check_for_updates_async(handle.clone(), self.update_sequence.clone());
+            check_for_updates_async(handle.clone(), req_id, self.update_sequence.clone());
         } else {
             self.update_status = UpdateUiStatus::UpToDate {
-                detail: format!("v{} (headless check complete)", env!("CARGO_PKG_VERSION")),
+                detail: format!(
+                    "v{} (update verification requires a live signed release build)",
+                    env!("CARGO_PKG_VERSION")
+                ),
             };
         }
     }
@@ -1057,6 +1080,21 @@ pub const SCENES: &[SceneEntry] = &[
     }),
     ("settings-updates", |s| {
         s.overlay = Overlay::Settings(SettingsTab::Updates);
+    }),
+    ("settings-updates-checking", |s| {
+        s.overlay = Overlay::Settings(SettingsTab::Updates);
+        s.update_status = UpdateUiStatus::Checking;
+    }),
+    ("settings-updates-available", |s| {
+        s.overlay = Overlay::Settings(SettingsTab::Updates);
+        s.update_status = UpdateUiStatus::Available {
+            version: "0.2.0".into(),
+            url: "https://github.com/scigetorg/sciget-app-v2/releases/tag/v0.2.0".into(),
+        };
+    }),
+    ("settings-updates-error", |s| {
+        s.overlay = Overlay::Settings(SettingsTab::Updates);
+        s.update_status = UpdateUiStatus::Error("Offline — unable to reach release feed".into());
     }),
     ("settings-advanced", |s| {
         s.overlay = Overlay::Settings(SettingsTab::Advanced);

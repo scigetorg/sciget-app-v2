@@ -76,6 +76,10 @@ impl NdappxClient {
         self.get_json(&format!("/v1/vms/{vm_id}"))
     }
 
+    pub fn diagnostics(&self, vm_id: &str) -> Result<serde_json::Value, ClientError> {
+        self.get_json(&format!("/v1/vms/{vm_id}/diagnostics"))
+    }
+
     pub fn open_glass(
         &self,
         vm_id: &str,

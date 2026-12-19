@@ -7,19 +7,81 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version (e.g. 0.1.0-alpha.1)"
-        required: false
-        default: "0.1.0-alpha.1"
+        description: "Release version (must match Cargo.toml, e.g. 0.1.0-alpha.1)"
+        required: true
+        type: string
       sequence:
-        description: "Monotonic update manifest sequence number"
-        required: false
-        default: "1"
+        description: "Monotonic update manifest sequence number (strictly increasing integer >= 1)"
+        required: true
+        type: string
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
+  resolve-metadata:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      sequence: ${{ steps.meta.outputs.sequence }}
+      is_tag: ${{ steps.meta.outputs.is_tag }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - name: Validate release version, workspace match, and monotonic sequence
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_SEQUENCE: ${{ inputs.sequence }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            VERSION="$INPUT_VERSION"
+            SEQUENCE="$INPUT_SEQUENCE"
+            IS_TAG="false"
+          else
+            VERSION="${REF_NAME#v}"
+            # Deterministic, strictly monotonic sequence across tag builds and job re-runs.
+            SEQUENCE="$(git show -s --format=%ct HEAD)"
+            IS_TAG="true"
+          fi
+
+          if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "::error::Invalid semver release version: $VERSION"
+            exit 1
+          fi
+          if ! printf '%s' "$SEQUENCE" | grep -Eq '^[1-9][0-9]*$'; then
+            echo "::error::Invalid monotonic sequence number: $SEQUENCE"
+            exit 1
+          fi
+
+          WORKSPACE_VER="$(awk -F'"' '/^version *= *"/ { print $2; exit }' Cargo.toml)"
+          if [ "$IS_TAG" = "true" ] && [ "$VERSION" != "$WORKSPACE_VER" ]; then
+            echo "::error::Tag version ($VERSION) does not match Cargo.toml workspace version ($WORKSPACE_VER)"
+            exit 1
+          fi
+
+          IS_PRERELEASE="false"
+          if printf '%s' "$VERSION" | grep -q '-'; then
+            IS_PRERELEASE="true"
+          fi
+
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "sequence=$SEQUENCE" >> "$GITHUB_OUTPUT"
+          echo "is_tag=$IS_TAG" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=$IS_PRERELEASE" >> "$GITHUB_OUTPUT"
+
   package-macos:
+    needs: [resolve-metadata]
     strategy:
       fail-fast: false
       matrix:
@@ -36,6 +98,11 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+      - name: Verify zstd availability
+        run: |
+          if ! command -v zstd >/dev/null 2>&1; then
+            brew install zstd
+          fi
       - name: Install pinned Rust toolchain
         uses: dtolnay/rust-toolchain@master
         with:
@@ -45,21 +112,28 @@ jobs:
         with:
           shared-key: release-${{ matrix.target_key }}
           cache-on-failure: true
-      - name: Resolve release version
-        id: ver
-        run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "version=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
-          else
-            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
-          fi
-      - name: Build release binary
+      - name: Build release binary (with compile-time Ed25519 trust keys)
+        env:
+          SCIGET_UPDATE_PUBKEY: ${{ vars.SCIGET_UPDATE_PUBKEY }}
+          SCIGET_UPDATE_PUBKEY_NEXT: ${{ vars.SCIGET_UPDATE_PUBKEY_NEXT }}
         run: cargo build --release -p sciget-app-v2
-      - name: Stage Sciget.app bundle
+      - name: Stage Sciget.app bundle (with SHA-256 verified NeurodeskAppX on ARM64)
+        env:
+          VERSION: ${{ needs.resolve-metadata.outputs.version }}
+          SEQUENCE: ${{ needs.resolve-metadata.outputs.sequence }}
+          BUNDLE_NDAPPX: ${{ matrix.bundle_ndappx }}
+          NDAPPX_URL: ${{ vars.NDAPPX_MACOS_ARM64_URL }}
+          NDAPPX_SHA256: ${{ vars.NDAPPX_MACOS_ARM64_SHA256 }}
         run: |
+          set -euo pipefail
           NDAPPX_ARG="none"
-          if [ "${{ matrix.bundle_ndappx }}" = "true" ] && [ -n "${{ vars.NDAPPX_MACOS_ARM64_URL }}" ]; then
-            curl -fsSL "${{ vars.NDAPPX_MACOS_ARM64_URL }}" -o NeurodeskAppX
+          if [ "$BUNDLE_NDAPPX" = "true" ] && [ -n "$NDAPPX_URL" ]; then
+            if [ -z "$NDAPPX_SHA256" ]; then
+              echo "::error::NDAPPX_MACOS_ARM64_SHA256 must be pinned whenever NDAPPX_MACOS_ARM64_URL is set"
+              exit 1
+            fi
+            curl -fsSL --proto '=https' --tlsv1.2 "$NDAPPX_URL" -o NeurodeskAppX
+            printf '%s  NeurodeskAppX\n' "$NDAPPX_SHA256" | shasum -a 256 -c -
             chmod +x NeurodeskAppX
             NDAPPX_ARG="NeurodeskAppX"
           fi
@@ -67,46 +141,114 @@ jobs:
             target/release/sciget-app-v2 \
             "$NDAPPX_ARG" \
             dist/Sciget.app \
-            "${{ steps.ver.outputs.version }}"
-      - name: Inside-out Apple code signing (no --deep) & notarization
-        if: env.APPLE_SIGNING_IDENTITY != ''
+            "$VERSION" \
+            "$SEQUENCE"
+      - name: Check Apple signing configuration
+        id: apple_sign_cfg
         env:
+          IS_TAG: ${{ needs.resolve-metadata.outputs.is_tag }}
+          IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          CERT_P12_B64: ${{ secrets.APPLE_CERT_P12_B64 }}
+        run: |
+          set -euo pipefail
+          if [ -n "$IDENTITY" ] && [ -n "$CERT_P12_B64" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            if [ "$IS_TAG" = "true" ]; then
+              echo "::error::APPLE_SIGNING_IDENTITY and APPLE_CERT_P12_B64 are required for tagged macOS releases"
+              exit 1
+            fi
+            echo "::notice::Skipping Apple code signing on unsigned workflow_dispatch dry-run"
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Import Apple Developer ID certificate into temporary keychain
+        if: steps.apple_sign_cfg.outputs.enabled == 'true'
+        env:
+          CERT_P12_B64: ${{ secrets.APPLE_CERT_P12_B64 }}
+          CERT_P12_PASSWORD: ${{ secrets.APPLE_CERT_P12_PASSWORD }}
+          KEYCHAIN_PASSWORD: ${{ runner.temp }}-${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          KEYCHAIN="$RUNNER_TEMP/sciget-signing.keychain-db"
+          P12_FILE="$RUNNER_TEMP/sciget-cert.p12"
+          printf '%s' "$CERT_P12_B64" | base64 --decode > "$P12_FILE"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security import "$P12_FILE" -P "$CERT_P12_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN"
+          security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security list-keychains -d user -s "$KEYCHAIN" login.keychain-db
+          rm -f "$P12_FILE"
+      - name: Inside-out Apple code signing (no --deep), DMG packaging & notarization
+        env:
+          VERSION: ${{ needs.resolve-metadata.outputs.version }}
+          ARCH_LABEL: ${{ matrix.arch_label }}
+          TARGET_KEY: ${{ matrix.target_key }}
+          SIGN_ENABLED: ${{ steps.apple_sign_cfg.outputs.enabled }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
           APPLE_NOTARY_APPLE_ID: ${{ secrets.APPLE_NOTARY_APPLE_ID }}
           APPLE_NOTARY_TEAM_ID: ${{ secrets.APPLE_NOTARY_TEAM_ID }}
           APPLE_NOTARY_PASSWORD: ${{ secrets.APPLE_NOTARY_PASSWORD }}
         run: |
-          HELPER_REL="none"
-          if [ -f dist/Sciget.app/Contents/Helpers/NeurodeskAppX ]; then
-            HELPER_REL="Contents/Helpers/NeurodeskAppX"
-          fi
-          cargo run -p xtask -- sign-macos-inside-out \
-            dist/Sciget.app \
-            "$HELPER_REL" \
-            packaging/macos/ndappx.entitlements.plist \
-            "$APPLE_SIGNING_IDENTITY"
-          if [ -n "$APPLE_NOTARY_APPLE_ID" ]; then
-            ditto -c -k --keepParent dist/Sciget.app dist/Sciget-notary.zip
-            xcrun notarytool submit dist/Sciget-notary.zip \
-              --apple-id "$APPLE_NOTARY_APPLE_ID" \
-              --team-id "$APPLE_NOTARY_TEAM_ID" \
-              --password "$APPLE_NOTARY_PASSWORD" \
-              --wait
-            xcrun stapler staple dist/Sciget.app
-            rm -f dist/Sciget-notary.zip
-          fi
-      - name: Package DMG and tar.zst archive
-        run: |
+          set -euo pipefail
           mkdir -p out
-          hdiutil create -volname "Sciget" -srcfolder dist/Sciget.app -ov -format UDZO \
-            "out/Sciget-${{ steps.ver.outputs.version }}-macos-${{ matrix.arch_label }}.dmg"
-          tar --zstd -cf "out/Sciget-${{ matrix.target_key }}.tar.zst" -C dist Sciget.app
+          DMG_PATH="out/Sciget-${VERSION}-macos-${ARCH_LABEL}.dmg"
+
+          if [ "$SIGN_ENABLED" = "true" ]; then
+            HELPER_REL="none"
+            if [ -f dist/Sciget.app/Contents/Helpers/NeurodeskAppX ]; then
+              HELPER_REL="Contents/Helpers/NeurodeskAppX"
+            fi
+            cargo run -p xtask -- sign-macos-inside-out \
+              dist/Sciget.app \
+              "$HELPER_REL" \
+              packaging/macos/ndappx.entitlements.plist \
+              "$APPLE_SIGNING_IDENTITY"
+
+            if [ -n "$APPLE_NOTARY_APPLE_ID" ]; then
+              # Store credentials in keychain profile instead of passing password in argv.
+              printf '%s\n' "$APPLE_NOTARY_PASSWORD" | xcrun notarytool store-credentials "sciget-notary" \
+                --apple-id "$APPLE_NOTARY_APPLE_ID" \
+                --team-id "$APPLE_NOTARY_TEAM_ID" \
+                --keychain "$RUNNER_TEMP/sciget-signing.keychain-db"
+
+              ditto -c -k --keepParent dist/Sciget.app dist/Sciget-notary.zip
+              xcrun notarytool submit dist/Sciget-notary.zip \
+                --keychain-profile "sciget-notary" \
+                --keychain "$RUNNER_TEMP/sciget-signing.keychain-db" \
+                --wait
+              xcrun stapler staple dist/Sciget.app
+              rm -f dist/Sciget-notary.zip
+            fi
+          fi
+
+          hdiutil create -volname "Sciget" -srcfolder dist/Sciget.app -ov -format UDZO "$DMG_PATH"
+
+          if [ "$SIGN_ENABLED" = "true" ]; then
+            codesign --force --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$DMG_PATH"
+            if [ -n "$APPLE_NOTARY_APPLE_ID" ]; then
+              xcrun notarytool submit "$DMG_PATH" \
+                --keychain-profile "sciget-notary" \
+                --keychain "$RUNNER_TEMP/sciget-signing.keychain-db" \
+                --wait
+              xcrun stapler staple "$DMG_PATH"
+            fi
+          fi
+
+          tar --zstd -cf "out/Sciget-${TARGET_KEY}.tar.zst" -C dist Sciget.app
+      - name: Clean up temporary Apple signing keychain
+        if: always() && steps.apple_sign_cfg.outputs.enabled == 'true'
+        run: |
+          security delete-keychain "$RUNNER_TEMP/sciget-signing.keychain-db" 2>/dev/null || true
+          rm -f "$RUNNER_TEMP/sciget-cert.p12"
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.target_key }}
           path: out/*
+          retention-days: 7
 
   package-windows:
+    needs: [resolve-metadata]
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
@@ -120,21 +262,46 @@ jobs:
         with:
           shared-key: release-windows-x86_64
           cache-on-failure: true
-      - name: Resolve release version
-        id: ver
-        shell: pwsh
-        run: |
-          $v = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.version }}" } else { "${{ github.ref_name }}".TrimStart("v") }
-          "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-      - name: Build release binary
+      - name: Build release binary (with compile-time Ed25519 trust keys)
+        env:
+          SCIGET_UPDATE_PUBKEY: ${{ vars.SCIGET_UPDATE_PUBKEY }}
+          SCIGET_UPDATE_PUBKEY_NEXT: ${{ vars.SCIGET_UPDATE_PUBKEY_NEXT }}
         run: cargo build --release -p sciget-app-v2
-      - name: Build NSIS installer & zip archive
+      - name: Fetch SHA-256 verified NeurodeskAppX.exe, Authenticode sign, and package NSIS + zip
         shell: pwsh
+        env:
+          VERSION: ${{ needs.resolve-metadata.outputs.version }}
+          IS_TAG: ${{ needs.resolve-metadata.outputs.is_tag }}
+          NDAPPX_URL: ${{ vars.NDAPPX_WINDOWS_X64_URL }}
+          NDAPPX_SHA256: ${{ vars.NDAPPX_WINDOWS_X64_SHA256 }}
+          SIGN_PFX_B64: ${{ secrets.WINDOWS_SIGN_PFX_B64 }}
+          SIGN_PFX_PASSWORD: ${{ secrets.WINDOWS_SIGN_PFX_PASSWORD }}
         run: |
+          $ErrorActionPreference = "Stop"
           New-Item -ItemType Directory -Force -Path out | Out-Null
-          $ver = "${{ steps.ver.outputs.version }}"
+          $ver = $env:VERSION
           $appBin = (Resolve-Path "target\release\sciget-app-v2.exe").Path
-          $outExe = Join-Path (Resolve-Path "out").Path "Sciget-Setup-$ver-windows-x64.exe"
+          $zipFiles = @($appBin)
+          $nsisArgs = @("/DVERSION=$ver", "/DAPP_BIN=$appBin")
+
+          if (-not [string]::IsNullOrWhiteSpace($env:NDAPPX_URL)) {
+            if ([string]::IsNullOrWhiteSpace($env:NDAPPX_SHA256)) {
+              throw "NDAPPX_WINDOWS_X64_SHA256 must be pinned whenever NDAPPX_WINDOWS_X64_URL is set"
+            }
+            Invoke-WebRequest -Uri $env:NDAPPX_URL -OutFile "NeurodeskAppX.exe"
+            $actualHash = (Get-FileHash -Path "NeurodeskAppX.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actualHash -ne $env:NDAPPX_SHA256.Trim().ToLowerInvariant()) {
+              throw "NeurodeskAppX.exe SHA-256 mismatch: got $actualHash"
+            }
+            $ndappxAbs = (Resolve-Path "NeurodeskAppX.exe").Path
+            $nsisArgs += "/DNDAPPX_BIN=$ndappxAbs"
+            $zipFiles += $ndappxAbs
+          }
+
+          $signEnabled = -not [string]::IsNullOrWhiteSpace($env:SIGN_PFX_B64)
+          if ((-not $signEnabled) -and ($env:IS_TAG -eq "true")) {
+            throw "WINDOWS_SIGN_PFX_B64 is required for tagged Windows releases"
+          }
 
           $makensis = (Get-Command makensis -ErrorAction SilentlyContinue)?.Source
           if (-not $makensis -and (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe")) {
@@ -145,15 +312,40 @@ jobs:
             $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
           }
 
-          & $makensis "/DVERSION=$ver" "/DAPP_BIN=$appBin" "/DOUT_FILE=$outExe" packaging\windows\installer.nsi
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Compress-Archive -Path $appBin -DestinationPath "out\Sciget-windows-x86_64.zip" -Force
+          $pfxPath = Join-Path $env:RUNNER_TEMP "sciget-win-sign.pfx"
+          try {
+            if ($signEnabled) {
+              [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:SIGN_PFX_B64))
+              $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" | Select-Object -Last 1 -ExpandProperty FullName
+              foreach ($bin in $zipFiles) {
+                & $signtool sign /f $pfxPath /p $env:SIGN_PFX_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $bin
+                if ($LASTEXITCODE -ne 0) { throw "signtool failed for $bin" }
+              }
+            }
+
+            $outExe = Join-Path (Resolve-Path "out").Path "Sciget-Setup-$ver-windows-x64.exe"
+            $nsisArgs += "/DOUT_FILE=$outExe"
+            $nsisArgs += "packaging\windows\installer.nsi"
+            & $makensis @nsisArgs
+            if ($LASTEXITCODE -ne 0) { throw "makensis failed with exit code $LASTEXITCODE" }
+
+            if ($signEnabled) {
+              & $signtool sign /f $pfxPath /p $env:SIGN_PFX_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $outExe
+              if ($LASTEXITCODE -ne 0) { throw "signtool failed for installer $outExe" }
+            }
+
+            Compress-Archive -Path $zipFiles -DestinationPath "out\Sciget-windows-x86_64.zip" -Force
+          } finally {
+            Remove-Item -Force -ErrorAction SilentlyContinue $pfxPath
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: release-windows-x86_64
           path: out/*
+          retention-days: 7
 
   package-linux:
+    needs: [resolve-metadata]
     strategy:
       fail-fast: false
       matrix:
@@ -161,11 +353,13 @@ jobs:
           - os: ubuntu-latest
             target_key: linux-x86_64
             deb_arch: amd64
-            build_rpm: true
+            ndappx_url_var: NDAPPX_LINUX_X64_URL
+            ndappx_sha_var: NDAPPX_LINUX_X64_SHA256
           - os: ubuntu-24.04-arm
             target_key: linux-aarch64
             deb_arch: arm64
-            build_rpm: false
+            ndappx_url_var: NDAPPX_LINUX_ARM64_URL
+            ndappx_sha_var: NDAPPX_LINUX_ARM64_SHA256
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
@@ -183,47 +377,70 @@ jobs:
         with:
           shared-key: release-${{ matrix.target_key }}
           cache-on-failure: true
-      - name: Resolve release version
-        id: ver
-        run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "version=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
-          else
-            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
-          fi
-      - name: Build release binary
+      - name: Build release binary (with compile-time Ed25519 trust keys)
+        env:
+          SCIGET_UPDATE_PUBKEY: ${{ vars.SCIGET_UPDATE_PUBKEY }}
+          SCIGET_UPDATE_PUBKEY_NEXT: ${{ vars.SCIGET_UPDATE_PUBKEY_NEXT }}
         run: cargo build --release -p sciget-app-v2
-      - name: Build .deb, .rpm, and .tar.zst packages
+      - name: Build .deb, .rpm, and .tar.zst packages (with SHA-256 verified NeurodeskAppX)
+        env:
+          VERSION: ${{ needs.resolve-metadata.outputs.version }}
+          DEB_ARCH: ${{ matrix.deb_arch }}
+          TARGET_KEY: ${{ matrix.target_key }}
+          NDAPPX_URL: ${{ vars[matrix.ndappx_url_var] }}
+          NDAPPX_SHA256: ${{ vars[matrix.ndappx_sha_var] }}
         run: |
-          mkdir -p out
-          VER="${{ steps.ver.outputs.version }}"
-          ./packaging/linux/build-deb.sh \
-            "$VER" \
-            "${{ matrix.deb_arch }}" \
-            target/release/sciget-app-v2 \
-            "out/sciget-app-v2_${VER}_${{ matrix.deb_arch }}.deb"
+          set -euo pipefail
+          mkdir -p out dist-linux
+          cp target/release/sciget-app-v2 dist-linux/sciget-app-v2
 
-          if [ "${{ matrix.build_rpm }}" = "true" ]; then
-            RPM_VER="$(echo "$VER" | cut -d- -f1)"
-            rpmbuild -bb packaging/linux/sciget-app-v2.spec \
-              --define "_topdir $PWD/rpmbuild" \
-              --define "_version $RPM_VER" \
-              --define "_app_bin $PWD/target/release/sciget-app-v2" \
-              --define "_desktop_file $PWD/packaging/linux/org.sciget.desktop.desktop"
-            cp rpmbuild/RPMS/*/*.rpm out/
+          NDAPPX_PATH=""
+          RPM_NDAPPX_ARGS=()
+          if [ -n "$NDAPPX_URL" ]; then
+            if [ -z "$NDAPPX_SHA256" ]; then
+              echo "::error::SHA-256 checksum variable must be pinned whenever NeurodeskAppX URL is set"
+              exit 1
+            fi
+            curl -fsSL --proto '=https' --tlsv1.2 "$NDAPPX_URL" -o dist-linux/NeurodeskAppX
+            printf '%s  dist-linux/NeurodeskAppX\n' "$NDAPPX_SHA256" | sha256sum -c -
+            chmod +x dist-linux/NeurodeskAppX
+            NDAPPX_PATH="$PWD/dist-linux/NeurodeskAppX"
+            RPM_NDAPPX_ARGS=(--define "_ndappx_bin $NDAPPX_PATH")
           fi
 
-          tar --zstd -cf "out/Sciget-${{ matrix.target_key }}.tar.zst" \
-            -C target/release sciget-app-v2
+          ./packaging/linux/build-deb.sh \
+            "$VERSION" \
+            "$DEB_ARCH" \
+            target/release/sciget-app-v2 \
+            "out/sciget-app-v2_${VERSION}_${DEB_ARCH}.deb" \
+            "$NDAPPX_PATH"
+
+          # RPM supports `~` pre-release sorting since RPM 4.10 (0.1.0~alpha.1 < 0.1.0).
+          RPM_VER="${VERSION//-/\~}"
+          rpmbuild -bb packaging/linux/sciget-app-v2.spec \
+            --define "_topdir $PWD/rpmbuild" \
+            --define "_version $RPM_VER" \
+            --define "_app_bin $PWD/target/release/sciget-app-v2" \
+            --define "_desktop_file $PWD/packaging/linux/org.sciget.desktop.desktop" \
+            "${RPM_NDAPPX_ARGS[@]}"
+          cp rpmbuild/RPMS/*/*.rpm out/
+
+          tar --zstd -cf "out/Sciget-${TARGET_KEY}.tar.zst" -C dist-linux .
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.target_key }}
           path: out/*
+          retention-days: 7
 
   sign-update-manifest:
-    needs: [package-macos, package-windows, package-linux]
+    needs: [resolve-metadata, package-macos, package-windows, package-linux]
     runs-on: ubuntu-latest
+    environment: release
     timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v4
       - name: Install pinned Rust toolchain
@@ -238,23 +455,19 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: dist-artifacts
-      - name: Resolve release metadata
-        id: meta
-        run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "version=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
-            echo "sequence=${{ inputs.sequence }}" >> "$GITHUB_OUTPUT"
-          else
-            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
-            echo "sequence=${{ github.run_number }}" >> "$GITHUB_OUTPUT"
-          fi
-      - name: Generate Ed25519-signed latest.json manifest & SHA256SUMS
+      - name: Generate & self-verify Ed25519-signed latest.json manifest & SHA256SUMS
         env:
+          VERSION: ${{ needs.resolve-metadata.outputs.version }}
+          SEQUENCE: ${{ needs.resolve-metadata.outputs.sequence }}
+          IS_TAG: ${{ needs.resolve-metadata.outputs.is_tag }}
+          REPO: ${{ github.repository }}
           SCIGET_UPDATE_SIGNING_KEY: ${{ secrets.SCIGET_UPDATE_SIGNING_KEY }}
+          SCIGET_UPDATE_PUBKEY: ${{ vars.SCIGET_UPDATE_PUBKEY }}
         run: |
+          set -euo pipefail
           mkdir -p release-bundle
           find dist-artifacts -type f -exec cp {} release-bundle/ \;
-          BASE_URL="https://github.com/${{ github.repository }}/releases/download/v${{ steps.meta.outputs.version }}"
+          BASE_URL="https://github.com/${REPO}/releases/download/v${VERSION}"
 
           TARGET_ARGS=()
           for pair in \
@@ -270,14 +483,74 @@ jobs:
             fi
           done
 
+          EXTRA_ARGS=()
+          if [ -n "$SCIGET_UPDATE_PUBKEY" ]; then
+            EXTRA_ARGS+=(--verify-pubkey "$SCIGET_UPDATE_PUBKEY")
+          fi
+          if [ "$IS_TAG" != "true" ] && [ -z "$SCIGET_UPDATE_SIGNING_KEY" ]; then
+            EXTRA_ARGS+=(--allow-unsigned)
+          fi
+
           cargo run -p xtask -- sign-manifest \
-            --version "${{ steps.meta.outputs.version }}" \
-            --sequence "${{ steps.meta.outputs.sequence }}" \
+            --version "$VERSION" \
+            --sequence "$SEQUENCE" \
             --out release-bundle/latest.json \
+            "${EXTRA_ARGS[@]}" \
             "${TARGET_ARGS[@]}"
 
           (cd release-bundle && sha256sum * > SHA256SUMS.txt)
+      - name: Attest build provenance for release bundle & SHA256SUMS.txt
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: release-bundle/*
       - uses: actions/upload-artifact@v4
         with:
           name: release-bundle
           path: release-bundle/*
+          retention-days: 14
+
+  publish-release:
+    needs: [resolve-metadata, sign-update-manifest]
+    if: needs.resolve-metadata.outputs.is_tag == 'true'
+    runs-on: ubuntu-latest
+    environment: release
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-bundle
+          path: release-bundle
+      - name: Publish versioned GitHub Release and update rolling update-feed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          VERSION: ${{ needs.resolve-metadata.outputs.version }}
+          IS_PRERELEASE: ${{ needs.resolve-metadata.outputs.is_prerelease }}
+        run: |
+          set -euo pipefail
+          TAG="v${VERSION}"
+          PRERELEASE_FLAG=()
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            PRERELEASE_FLAG=(--prerelease)
+          fi
+
+          gh release create "$TAG" release-bundle/* \
+            --repo "$REPO" \
+            --title "Sciget ${TAG}" \
+            --generate-notes \
+            --verify-tag \
+            "${PRERELEASE_FLAG[@]}"
+
+          # Maintain rolling `update-feed` release so `latest.json` resolves even for prereleases.
+          if gh release view update-feed --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload update-feed release-bundle/latest.json release-bundle/SHA256SUMS.txt \
+              --repo "$REPO" --clobber
+          else
+            gh release create update-feed release-bundle/latest.json release-bundle/SHA256SUMS.txt \
+              --repo "$REPO" \
+              --title "Sciget Signed Update Feed" \
+              --notes "Rolling Ed25519-signed update manifest for Sciget App v2." \
+              --prerelease
+          fi

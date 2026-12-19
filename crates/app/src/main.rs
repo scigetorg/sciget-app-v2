@@ -20,16 +20,23 @@ use crate::shell::{install_notifications, post_tray_background_notification};
 use crate::state::{APP_ID, APP_NAME, AppState, Overlay, SCENES};
 
 fn on_close_request(s: &mut AppState, tx: &mut Tx) -> CloseResponse {
-    if s.settings.keep_running_in_tray && (s.app_handle.is_none() || s.tray_host.is_installed()) {
+    if s.settings.keep_running_in_tray && s.tray_host.is_installed() {
         if let Some(ref handle) = s.app_handle {
             handle.hide();
         }
         s.status_notice = Some("Sciget continues running in the system tray".into());
-        post_tray_background_notification();
+        if s.session.is_active() && !s.tray_notified {
+            s.tray_notified = true;
+            post_tray_background_notification();
+        }
         return CloseResponse::Defer;
     }
 
     if s.session.is_active() {
+        if let Some(ref handle) = s.app_handle {
+            handle.show();
+            handle.focus();
+        }
         s.overlay = Overlay::ConfirmQuit;
         CloseResponse::Defer
     } else {
@@ -42,6 +49,10 @@ fn on_close_request(s: &mut AppState, tx: &mut Tx) -> CloseResponse {
 
 fn on_quit_request(s: &mut AppState, _tx: &mut Tx) -> QuitResponse {
     if s.session.is_active() {
+        if let Some(ref handle) = s.app_handle {
+            handle.show();
+            handle.focus();
+        }
         s.overlay = Overlay::ConfirmQuit;
         QuitResponse::Defer
     } else {
@@ -102,6 +113,19 @@ fn main() {
         .keep_running()
         .on_close_request(on_close_request)
         .on_quit_request(on_quit_request)
+        .on_reopen(|s: &mut AppState, _has_visible, _| {
+            if let Some(ref handle) = s.app_handle {
+                handle.show();
+                handle.focus();
+            }
+            true
+        })
+        .on_open_args(|s: &mut AppState, _launch_args, _| {
+            if let Some(ref handle) = s.app_handle {
+                handle.show();
+                handle.focus();
+            }
+        })
         .on_quit_cleanup(Duration::from_secs(30), on_quit_cleanup)
         .keep_visible_during_quit_cleanup(true);
 
