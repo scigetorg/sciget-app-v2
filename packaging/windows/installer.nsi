@@ -1,0 +1,55 @@
+; Sciget App v2 Windows NSIS Installer
+; Installs side-by-side with Electron sciget-app (AppUserModelID: org.sciget.desktop)
+
+!include "MUI2.nsh"
+
+!ifndef VERSION
+  !define VERSION "0.1.0-alpha.1"
+!endif
+!ifndef APP_BIN
+  !define APP_BIN "target\release\sciget-app-v2.exe"
+!endif
+!ifndef OUT_FILE
+  !define OUT_FILE "dist\Sciget-Setup-${VERSION}-x64.exe"
+!endif
+
+Name "Sciget ${VERSION}"
+OutFile "${OUT_FILE}"
+InstallDir "$LOCALAPPDATA\Sciget"
+RequestExecutionLevel user
+Unicode True
+
+!insertmacro MUI_PAGE_WELCOME
+!insertmacro MUI_PAGE_DIRECTORY
+!insertmacro MUI_PAGE_INSTFILES
+!insertmacro MUI_PAGE_FINISH
+!insertmacro MUI_UNPAGE_CONFIRM
+!insertmacro MUI_UNPAGE_INSTFILES
+!insertmacro MUI_LANGUAGE "English"
+
+Section "Sciget Desktop" SecMain
+  SetOutPath "$INSTDIR"
+  File "/oname=sciget-app-v2.exe" "${APP_BIN}"
+!ifdef NDAPPX_BIN
+  File "/oname=NeurodeskAppX.exe" "${NDAPPX_BIN}"
+!endif
+
+  CreateDirectory "$SMPROGRAMS\Sciget"
+  CreateShortcut "$SMPROGRAMS\Sciget\Sciget.lnk" "$INSTDIR\sciget-app-v2.exe"
+  WriteUninstaller "$INSTDIR\Uninstall.exe"
+
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\org.sciget.desktop" "DisplayName" "Sciget"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\org.sciget.desktop" "DisplayVersion" "${VERSION}"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\org.sciget.desktop" "Publisher" "SciGet"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\org.sciget.desktop" "UninstallString" '"$INSTDIR\Uninstall.exe"'
+SectionEnd
+
+Section "Uninstall"
+  Delete "$SMPROGRAMS\Sciget\Sciget.lnk"
+  RMDir "$SMPROGRAMS\Sciget"
+  Delete "$INSTDIR\sciget-app-v2.exe"
+  Delete "$INSTDIR\NeurodeskAppX.exe"
+  Delete "$INSTDIR\Uninstall.exe"
+  RMDir "$INSTDIR"
+  DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\org.sciget.desktop"
+SectionEnd

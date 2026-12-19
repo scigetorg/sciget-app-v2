@@ -13,10 +13,11 @@ use std::time::Duration;
 
 use rune::AppHandle;
 use sciget_adapters::{
-    BuiltinVmAdapter, BuiltinVmDiagnostics, CatalogStore, PreflightOutcome, PullOutcome,
-    ShutdownOutcome, StartOutcome, detect_nfs_on_linux, detect_shared_host, expand_storage_dir,
-    fetch_release_tags, probe_container_engine, start_container, stop_owned_container,
-    wait_for_jupyter_ready,
+    BuiltinVmAdapter, BuiltinVmDiagnostics, CatalogStore, DEFAULT_UPDATE_FEED_URL,
+    PreflightOutcome, PullOutcome, ShutdownOutcome, StartOutcome, UpdateCheckOutcome,
+    check_for_updates, current_target_key, detect_nfs_on_linux, detect_shared_host,
+    expand_storage_dir, fetch_release_tags, probe_container_engine, start_container,
+    stop_owned_container, wait_for_jupyter_ready,
 };
 use sciget_core::container::{ContainerEngine, ContainerLaunchPlan, resolve_container_name};
 use sciget_core::{
@@ -27,7 +28,7 @@ use sciget_core::{
 use sciget_ndappx::TcpGlassClient;
 use semver::Version;
 
-use crate::state::{AppState, BackendStatus};
+use crate::state::{AppState, BackendStatus, UpdateUiStatus};
 
 /// Destination for events and connected Glass streams emitted by background `EffectRunner` workers.
 pub trait EventSink: Send + Sync + 'static {
@@ -830,6 +831,65 @@ pub fn fetch_release_tags_async(handle: AppHandle<AppState>, domain_id: String, 
         Ok(_) => {}
         Err(err) => {
             log::debug!("Could not load release history for {domain_id}: {err}");
+        }
+    });
+}
+
+/// Fetches and cryptographically verifies a signed `rune-update` `latest.json` manifest.
+pub fn check_for_updates_async(handle: AppHandle<AppState>) {
+    spawn_worker("sciget-check-updates", move || {
+        let feed_url = std::env::var("SCIGET_UPDATE_FEED_URL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_UPDATE_FEED_URL.to_owned());
+        let pubkey = std::env::var("SCIGET_UPDATE_PUBKEY")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+
+        let Some(pubkey_b64) = pubkey else {
+            handle.update(|state, _| {
+                state.update_status = UpdateUiStatus::UpToDate {
+                    detail: format!(
+                        "v{} (release signing key will activate with first signed tag)",
+                        env!("CARGO_PKG_VERSION")
+                    ),
+                };
+            });
+            return;
+        };
+
+        let target = current_target_key();
+        match check_for_updates(
+            &feed_url,
+            &[pubkey_b64.as_str()],
+            env!("CARGO_PKG_VERSION"),
+            target,
+            None,
+        ) {
+            Ok((UpdateCheckOutcome::UpToDate { current_version }, _)) => {
+                handle.update(move |state, _| {
+                    state.update_status = UpdateUiStatus::UpToDate {
+                        detail: format!("You are up to date (v{current_version})"),
+                    };
+                });
+            }
+            Ok((
+                UpdateCheckOutcome::Available {
+                    version, url, notes, ..
+                },
+                _,
+            )) => {
+                handle.update(move |state, _| {
+                    state.push_log(format!("Signed update available: v{version}"));
+                    state.update_status = UpdateUiStatus::Available { version, url, notes };
+                });
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                handle.update(move |state, _| {
+                    state.update_status = UpdateUiStatus::Error(msg);
+                });
+            }
         }
     });
 }

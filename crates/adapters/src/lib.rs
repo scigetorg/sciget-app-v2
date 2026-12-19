@@ -8,6 +8,7 @@ pub mod nfs;
 pub mod prefs;
 pub mod releases;
 pub mod telemetry;
+pub mod updater;
 
 pub use builtin_vm::{
     BuiltinVmAdapter, BuiltinVmConfig, BuiltinVmDiagnostics, NDAPPX_BIN_ENV, NDAPPX_CACHE_DIR_ENV,
@@ -27,6 +28,10 @@ pub use prefs::{
 };
 pub use releases::{fetch_release_tags, parse_release_tags};
 pub use telemetry::{TelemetryEvent, build_telemetry_event};
+pub use updater::{
+    DEFAULT_UPDATE_FEED_URL, UPDATE_APP_ID, UPDATE_ARTIFACT_ID, UPDATE_CHANNEL, UpdateCheckError,
+    UpdateCheckOutcome, check_for_updates, current_target_key, verify_signed_manifest,
+};
 
 use sciget_core::{Catalog, CatalogError};
 use semver::Version;

@@ -286,7 +286,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d045de693cb712d0b22c6a64be5b953f67b3ce00ab5ad3dd5d8b441886ab8e1a"
 dependencies = [
  "quote",
- "syn 3.0.10",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -1530,6 +1530,11 @@ version = "0.1.0"
 source = "git+https://github.com/anomalyco/rune?rev=eb14bfae9493861ab40c76f392642a5830d41011#eb14bfae9493861ab40c76f392642a5830d41011"
 
 [[package]]
+name = "rune-base64"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/rune?rev=eb14bfae9493861ab40c76f392642a5830d41011#eb14bfae9493861ab40c76f392642a5830d41011"
+
+[[package]]
 name = "rune-codecs"
 version = "0.1.0"
 source = "git+https://github.com/anomalyco/rune?rev=eb14bfae9493861ab40c76f392642a5830d41011#eb14bfae9493861ab40c76f392642a5830d41011"
@@ -1830,6 +1835,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "rune-notify"
+version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=eb14bfae9493861ab40c76f392642a5830d41011#eb14bfae9493861ab40c76f392642a5830d41011"
+dependencies = [
+ "js-sys",
+ "rune-core",
+ "rune-dbus",
+ "rune-objc",
+ "rune-win32",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "rune-objc"
 version = "0.1.0"
 source = "git+https://github.com/anomalyco/rune?rev=eb14bfae9493861ab40c76f392642a5830d41011#eb14bfae9493861ab40c76f392642a5830d41011"
@@ -1863,6 +1881,14 @@ source = "git+https://github.com/anomalyco/rune?rev=eb14bfae9493861ab40c76f39264
 dependencies = [
  "libc",
  "rune-json",
+]
+
+[[package]]
+name = "rune-rand"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/rune?rev=eb14bfae9493861ab40c76f392642a5830d41011#eb14bfae9493861ab40c76f392642a5830d41011"
+dependencies = [
+ "libc",
 ]
 
 [[package]]
@@ -1966,6 +1992,11 @@ dependencies = [
  "rune-spell",
  "rune-text",
 ]
+
+[[package]]
+name = "rune-sha"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/rune?rev=eb14bfae9493861ab40c76f392642a5830d41011#eb14bfae9493861ab40c76f392642a5830d41011"
 
 [[package]]
 name = "rune-shape"
@@ -2151,6 +2182,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "rune-update"
+version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=eb14bfae9493861ab40c76f392642a5830d41011#eb14bfae9493861ab40c76f392642a5830d41011"
+dependencies = [
+ "rune-base64",
+ "rune-json",
+ "rune-rand",
+ "rune-sha",
+]
+
+[[package]]
 name = "rune-vector"
 version = "0.0.1"
 source = "git+https://github.com/anomalyco/rune?rev=eb14bfae9493861ab40c76f392642a5830d41011#eb14bfae9493861ab40c76f392642a5830d41011"
@@ -2317,7 +2359,9 @@ dependencies = [
 name = "sciget-adapters"
 version = "0.1.0-alpha.1"
 dependencies = [
+ "base64 0.22.1",
  "log",
+ "rune-update",
  "sciget-core",
  "sciget-ndappx",
  "sciget-webview",
@@ -2337,6 +2381,7 @@ dependencies = [
  "log",
  "rune",
  "rune-kit",
+ "rune-notify",
  "sciget-adapters",
  "sciget-core",
  "sciget-ndappx",
@@ -3448,6 +3493,8 @@ dependencies = [
 name = "xtask"
 version = "0.1.0-alpha.1"
 dependencies = [
+ "base64 0.22.1",
+ "rune-update",
  "serde_json",
 ]
 

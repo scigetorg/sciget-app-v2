@@ -1,6 +1,7 @@
 mod glass_host;
 mod jupyter_host;
 mod runner;
+mod shell;
 mod state;
 #[cfg(test)]
 mod tests;
@@ -15,15 +16,26 @@ use sciget_adapters::BuiltinVmAdapter;
 use sciget_core::{Event, Session, StopReason};
 
 use crate::runner::{AppHandleSink, EffectRunner, probe_backends_async};
+use crate::shell::{install_notifications, post_tray_background_notification};
 use crate::state::{APP_ID, APP_NAME, AppState, Overlay, SCENES};
 
-fn on_close_request(s: &mut AppState, _tx: &mut Tx) -> CloseResponse {
+fn on_close_request(s: &mut AppState, tx: &mut Tx) -> CloseResponse {
+    if s.settings.keep_running_in_tray {
+        if let Some(ref handle) = s.app_handle {
+            handle.hide();
+        }
+        s.status_notice = Some("Sciget continues running in the system tray".into());
+        post_tray_background_notification();
+        return CloseResponse::Defer;
+    }
+
     if s.session.is_active() {
         s.overlay = Overlay::ConfirmQuit;
         CloseResponse::Defer
     } else {
         s.jupyter_host.close();
         s.glass_host.close();
+        tx.quit();
         CloseResponse::Close
     }
 }
@@ -87,6 +99,7 @@ fn main() {
     };
 
     let app = App::new(spec)
+        .keep_running()
         .on_close_request(on_close_request)
         .on_quit_request(on_quit_request)
         .on_quit_cleanup(Duration::from_secs(30), on_quit_cleanup)
@@ -94,13 +107,16 @@ fn main() {
 
     if !headless {
         let handle = app.handle();
+        install_notifications(handle.clone());
         let vm = Arc::new(BuiltinVmAdapter::default());
         let sink = Arc::new(AppHandleSink::new(handle.clone()));
         let runner = Arc::new(EffectRunner::new(Arc::clone(&vm), sink));
         let attach_handle = handle.clone();
+        let tray_handle = handle.clone();
         handle.update(move |state, tx| {
             state.attach_runtime(runner, Some(attach_handle));
             state.initialize_live_persistence(tx);
+            state.tray_host.install(tray_handle);
         });
         probe_backends_async(handle, vm);
     }
