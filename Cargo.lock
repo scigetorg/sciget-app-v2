@@ -658,7 +658,7 @@ dependencies = [
  "gobject-sys",
  "libc",
  "system-deps 9.0.1",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2320,11 +2320,14 @@ dependencies = [
  "log",
  "sciget-core",
  "sciget-ndappx",
+ "sciget-webview",
  "semver",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "ureq",
  "url",
+ "uuid",
 ]
 
 [[package]]
@@ -3075,7 +3078,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3201,6 +3204,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "282be5f36a8ce781fad8c8ae18fa3f9beff57ec1b52cb3de0789201425d9a33d"
 dependencies = [
  "windows-targets 0.52.6",
+]
+
+[[package]]
+name = "windows-sys"
+version = "0.61.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
+dependencies = [
+ "windows-link 0.2.1",
 ]
 
 [[package]]
@@ -3433,6 +3445,9 @@ dependencies = [
 [[package]]
 name = "xtask"
 version = "0.1.0-alpha.1"
+dependencies = [
+ "serde_json",
+]
 
 [[package]]
 name = "yoke"
