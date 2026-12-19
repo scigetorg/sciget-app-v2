@@ -1,0 +1,19 @@
+[package]
+name = "sciget-testkit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "fake-ndappx"
+path = "src/bin/fake_ndappx.rs"
+
+[dependencies]
+base64.workspace = true
+sciget-core.workspace = true
+sciget-ndappx.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

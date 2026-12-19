@@ -1,0 +1,211 @@
+use std::thread;
+use std::time::Duration;
+
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use thiserror::Error;
+use uuid::Uuid;
+
+use crate::readiness::ReadyConnection;
+use crate::types::{
+    ApiErrorBody, CreateVmRequest, GlassRequest, InfoResponse, OperationResponse, PullRequest,
+    ShutdownRequest, ShutdownResponse, VirtualizationResponse, VmStatusResponse,
+};
+
+#[derive(Debug, Error)]
+pub enum ClientError {
+    #[error("HTTP transport error: {0}")]
+    Transport(String),
+    #[error("API error ({status}): {code} — {message}")]
+    Api {
+        status: u16,
+        code: String,
+        message: String,
+    },
+    #[error("shutdown timed out (504); backend still owns the VM")]
+    ShutdownTimeout,
+    #[error("response Location header '{location}' did not match operation '{op_id}'")]
+    InvalidLocation { location: String, op_id: String },
+    #[error("JSON decode error: {0}")]
+    Decode(String),
+}
+
+/// Blocking loopback HTTP client for `NeurodeskAppX --headless`.
+/// Proxies and redirects are explicitly disabled per `docs/headless.md`.
+#[derive(Debug)]
+pub struct NdappxClient {
+    conn: ReadyConnection,
+    agent: ureq::Agent,
+    poll_interval: Duration,
+}
+
+impl NdappxClient {
+    pub fn new(conn: ReadyConnection) -> Self {
+        Self::with_poll_interval(conn, Duration::from_millis(500))
+    }
+
+    pub fn with_poll_interval(conn: ReadyConnection, poll_interval: Duration) -> Self {
+        let config = ureq::Agent::config_builder()
+            .proxy(None)
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .timeout_global(Some(Duration::from_secs(60)))
+            .build();
+        Self {
+            conn,
+            agent: ureq::Agent::new_with_config(config),
+            poll_interval,
+        }
+    }
+
+    pub fn info(&self) -> Result<InfoResponse, ClientError> {
+        self.get_json("/v1/info")
+    }
+
+    pub fn virtualization(&self) -> Result<VirtualizationResponse, ClientError> {
+        self.get_json("/v1/virtualization")
+    }
+
+    pub fn pull_image(&self, req: &PullRequest) -> Result<OperationResponse, ClientError> {
+        let key = Uuid::new_v4().to_string();
+        self.post_accepted("/v1/images/pull", req, &key)
+    }
+
+    pub fn create_vm(&self, req: &CreateVmRequest) -> Result<OperationResponse, ClientError> {
+        let key = Uuid::new_v4().to_string();
+        self.post_accepted("/v1/vms", req, &key)
+    }
+
+    pub fn vm_status(&self, vm_id: &str) -> Result<VmStatusResponse, ClientError> {
+        self.get_json(&format!("/v1/vms/{vm_id}"))
+    }
+
+    pub fn open_glass(
+        &self,
+        vm_id: &str,
+        req: &GlassRequest,
+    ) -> Result<OperationResponse, ClientError> {
+        let key = Uuid::new_v4().to_string();
+        self.post_accepted(&format!("/v1/vms/{vm_id}/glass"), req, &key)
+    }
+
+    pub fn stop_vm(&self, vm_id: &str) -> Result<OperationResponse, ClientError> {
+        let key = Uuid::new_v4().to_string();
+        self.post_accepted(&format!("/v1/vms/{vm_id}/stop"), &serde_json::json!({}), &key)
+    }
+
+    pub fn get_operation(&self, operation_id: &str) -> Result<OperationResponse, ClientError> {
+        self.get_json(&format!("/v1/operations/{operation_id}"))
+    }
+
+    pub fn poll_operation(
+        &self,
+        operation_id: &str,
+        mut on_update: impl FnMut(&OperationResponse),
+    ) -> Result<OperationResponse, ClientError> {
+        loop {
+            let op = self.get_operation(operation_id)?;
+            on_update(&op);
+            if op.state.is_terminal() {
+                return Ok(op);
+            }
+            thread::sleep(self.poll_interval);
+        }
+    }
+
+    pub fn shutdown(&self, timeout_seconds: u32) -> Result<ShutdownResponse, ClientError> {
+        let key = Uuid::new_v4().to_string();
+        let req = ShutdownRequest {
+            timeout_seconds: timeout_seconds.clamp(1, 300),
+        };
+        let url = format!("{}/v1/shutdown", self.conn.base_url);
+        let mut resp = self
+            .agent
+            .post(&url)
+            .header("Host", &self.conn.host_header)
+            .header("Authorization", &format!("Bearer {}", self.conn.token.expose()))
+            .header("Idempotency-Key", &key)
+            .send_json(&req)
+            .map_err(|e| ClientError::Transport(e.to_string()))?;
+
+        let status = resp.status().as_u16();
+        if status == 504 {
+            return Err(ClientError::ShutdownTimeout);
+        }
+        decode_response(status, resp.body_mut())
+    }
+
+    fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, ClientError> {
+        let url = format!("{}{path}", self.conn.base_url);
+        let mut resp = self
+            .agent
+            .get(&url)
+            .header("Host", &self.conn.host_header)
+            .header("Authorization", &format!("Bearer {}", self.conn.token.expose()))
+            .call()
+            .map_err(|e| ClientError::Transport(e.to_string()))?;
+        let status = resp.status().as_u16();
+        decode_response(status, resp.body_mut())
+    }
+
+    fn post_accepted<B: Serialize>(
+        &self,
+        path: &str,
+        body: &B,
+        idempotency_key: &str,
+    ) -> Result<OperationResponse, ClientError> {
+        let url = format!("{}{path}", self.conn.base_url);
+        let mut resp = self
+            .agent
+            .post(&url)
+            .header("Host", &self.conn.host_header)
+            .header("Authorization", &format!("Bearer {}", self.conn.token.expose()))
+            .header("Idempotency-Key", idempotency_key)
+            .send_json(body)
+            .map_err(|e| ClientError::Transport(e.to_string()))?;
+
+        let status = resp.status().as_u16();
+        let location = resp
+            .headers()
+            .get("location")
+            .and_then(|v| v.to_str().ok())
+            .map(ToOwned::to_owned);
+        let op: OperationResponse = decode_response(status, resp.body_mut())?;
+        if status == 202
+            && let Some(loc) = location
+        {
+            let expected = format!("/v1/operations/{}", op.id);
+            if loc != expected {
+                return Err(ClientError::InvalidLocation {
+                    location: loc,
+                    op_id: op.id,
+                });
+            }
+        }
+        Ok(op)
+    }
+}
+
+fn decode_response<T: DeserializeOwned>(
+    status: u16,
+    body: &mut ureq::Body,
+) -> Result<T, ClientError> {
+    let text = body
+        .read_to_string()
+        .map_err(|e| ClientError::Transport(e.to_string()))?;
+    if (200..300).contains(&status) {
+        serde_json::from_str(&text).map_err(|e| ClientError::Decode(e.to_string()))
+    } else if let Ok(err) = serde_json::from_str::<ApiErrorBody>(&text) {
+        Err(ClientError::Api {
+            status,
+            code: err.code,
+            message: err.message,
+        })
+    } else {
+        Err(ClientError::Api {
+            status,
+            code: format!("http_{status}"),
+            message: text,
+        })
+    }
+}

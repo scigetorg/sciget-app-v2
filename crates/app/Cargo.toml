@@ -1,0 +1,21 @@
+[package]
+name = "sciget-app-v2"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+log.workspace = true
+rune = { workspace = true, default-features = true, features = ["native-file-dialog"] }
+rune-kit.workspace = true
+sciget-adapters.workspace = true
+sciget-core.workspace = true
+sciget-ndappx.workspace = true
+sciget-webview.workspace = true
+semver.workspace = true
+
+[dev-dependencies]
+sciget-testkit.workspace = true
+
+[lints]
+workspace = true

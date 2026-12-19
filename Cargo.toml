@@ -1,0 +1,46 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/core",
+    "crates/ndappx",
+    "crates/webview",
+    "crates/adapters",
+    "crates/app",
+    "crates/testkit",
+    "xtask",
+]
+
+[workspace.package]
+version = "0.1.0-alpha.1"
+edition = "2024"
+license = "BSD-3-Clause"
+repository = "https://github.com/scigetorg/sciget-app-v2"
+authors = ["SciGet Contributors"]
+
+[workspace.dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "eb14bfae9493861ab40c76f392642a5830d41011" }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "eb14bfae9493861ab40c76f392642a5830d41011", default-features = false }
+rune-update = { git = "https://github.com/anomalyco/rune", rev = "eb14bfae9493861ab40c76f392642a5830d41011" }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "3", default-features = false, features = ["json", "rustls"] }
+uuid = { version = "1", features = ["v4"] }
+url = "2"
+semver = "1"
+base64 = "0.22"
+thiserror = "2"
+log = "0.4"
+
+sciget-core = { path = "crates/core" }
+sciget-ndappx = { path = "crates/ndappx" }
+sciget-webview = { path = "crates/webview" }
+sciget-adapters = { path = "crates/adapters" }
+sciget-testkit = { path = "crates/testkit" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }

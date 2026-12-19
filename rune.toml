@@ -1,0 +1,8 @@
+[dev]
+bin = "sciget-app-v2"
+patch = ["crates/app/src/view.rs"]
+
+[bundle]
+name = "Sciget"
+identifier = "org.sciget.desktop"
+bin = "sciget-app-v2"

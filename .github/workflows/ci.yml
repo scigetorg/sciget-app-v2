@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test-and-headless-snap:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            name: linux-x64
+          - os: macos-15
+            name: macos-arm64
+          - os: windows-latest
+            name: windows-x64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.1
+      - name: Check KVM availability on Linux
+        if: runner.os == 'Linux'
+        run: |
+          if [ -e /dev/kvm ]; then
+            ls -la /dev/kvm
+          else
+            echo "/dev/kvm not present on this runner"
+          fi
+      - name: Run workspace unit, protocol, and Rune Runtime tests
+        run: cargo test --workspace
+      - name: Render headless PNG snapshot and element tree
+        run: |
+          cargo run -p sciget-app-v2 -- --scene catalog --snap catalog-${{ matrix.name }}.png --settle
+          cargo run -p sciget-app-v2 -- --scene running-vm --snap running-vm-${{ matrix.name }}.png --settle
+      - name: Upload headless snapshots
+        uses: actions/upload-artifact@v4
+        with:
+          name: snaps-${{ matrix.name }}
+          path: "*.png"

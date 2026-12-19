@@ -1,0 +1,5 @@
+/target
+*.png
+!tests/goldens/**/*.png
+.DS_Store
+Thumbs.db

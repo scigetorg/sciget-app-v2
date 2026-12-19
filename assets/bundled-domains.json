@@ -1,0 +1,161 @@
+{
+  "schemaVersion": 1,
+  "domains": {
+    "neuroimaging": {
+      "source_repositories": [
+        "NeuroDesk/neurocontainers"
+      ],
+      "eessi_stacks": [
+        "2025.06"
+      ],
+      "title": "neurodesk",
+      "description": "Neuroimaging tools and resources for neuroimaging research and analysis.",
+      "registry": "docker.io/vnmd/neurodesktop",
+      "defaultVersion": "2026-09-23",
+      "releaseHistoryUrl": "https://raw.githubusercontent.com/neurodesk/neurodesk.github.io/refs/heads/main/src/content/docs/overview/release-history/index.mdx",
+      "containerName": "neurodesktop",
+      "volumeMount": "neurodesk-home",
+      "defaultStorageMount": "neurodesktop-storage",
+      "remoteUrl": [
+        "https://play.neurodesk.cloud.edu.au/",
+        "https://play-america.neurodesk.org/",
+        "https://play-europe.neurodesk.org/"
+      ],
+      "appJsonUrl": "https://apps-catalog.scigetorg.workers.dev/neuroimaging/apps.json",
+      "eessiCatalogUrl": "https://apps-catalog.scigetorg.workers.dev/neuroimaging/eessi.json",
+      "downloadUrls": [
+        "https://object-store.rc.nectar.org.au/v1/AUTH_dead991e1fa847e3afcca2d3a7041f5d/neurodesk/{file}",
+        "https://neurocontainers.s3.us-east-2.amazonaws.com/{file}"
+      ]
+    },
+    "microscopy": {
+      "source_repositories": [
+        "NeuroDesk/neurocontainers"
+      ],
+      "eessi_stacks": [
+        "2025.06"
+      ],
+      "title": "microscopy",
+      "description": "Image processing, segmentation, and quantitative analysis",
+      "registry": "ghcr.io/scigetorg/microdesktop",
+      "defaultVersion": "latest",
+      "containerName": "microscopy",
+      "volumeMount": "microscopy-home",
+      "defaultStorageMount": "microscopy-storage",
+      "remoteUrl": [
+        "https://play-australia.sciget.org/"
+      ],
+      "appJsonUrl": "https://apps-catalog.scigetorg.workers.dev/microscopy/apps.json",
+      "eessiCatalogUrl": "https://apps-catalog.scigetorg.workers.dev/microscopy/eessi.json",
+      "downloadUrls": [
+        "https://object-store.rc.nectar.org.au/v1/AUTH_dead991e1fa847e3afcca2d3a7041f5d/neurodesk/{file}",
+        "https://neurocontainers.s3.us-east-2.amazonaws.com/{file}"
+      ]
+    },
+    "datascience": {
+      "source_repositories": [
+        "NeuroDesk/neurocontainers"
+      ],
+      "eessi_stacks": [
+        "2025.06"
+      ],
+      "title": "datadesktop",
+      "description": "General-purpose data science: tabular analytics, SQL, statistics, and machine learning",
+      "registry": "ghcr.io/scigetorg/datadesktop",
+      "defaultVersion": "latest",
+      "containerName": "datadesktop",
+      "volumeMount": "datadesktop-home",
+      "defaultStorageMount": "datadesktop-storage",
+      "appJsonUrl": "https://apps-catalog.scigetorg.workers.dev/datascience/apps.json",
+      "eessiCatalogUrl": "https://apps-catalog.scigetorg.workers.dev/datascience/eessi.json",
+      "downloadUrls": [
+        "https://object-store.rc.nectar.org.au/v1/AUTH_dead991e1fa847e3afcca2d3a7041f5d/neurodesk/{file}",
+        "https://neurocontainers.s3.us-east-2.amazonaws.com/{file}"
+      ]
+    },
+    "dermatology": {
+      "source_repositories": [
+        "NeuroDesk/neurocontainers"
+      ],
+      "eessi_stacks": [
+        "2025.06"
+      ],
+      "title": "dermdesktop",
+      "description": "Dermatology research: dermoscopy, dermatopathology whole-slide imaging, 3D surface imaging, and clinical image analysis",
+      "registry": "ghcr.io/scigetorg/dermdesktop",
+      "defaultVersion": "latest",
+      "containerName": "dermdesktop",
+      "volumeMount": "dermdesktop-home",
+      "defaultStorageMount": "dermdesktop-storage",
+      "appJsonUrl": "https://apps-catalog.scigetorg.workers.dev/dermatology/apps.json",
+      "eessiCatalogUrl": "https://apps-catalog.scigetorg.workers.dev/dermatology/eessi.json",
+      "downloadUrls": [
+        "https://object-store.rc.nectar.org.au/v1/AUTH_dead991e1fa847e3afcca2d3a7041f5d/neurodesk/{file}",
+        "https://neurocontainers.s3.us-east-2.amazonaws.com/{file}"
+      ]
+    },
+    "preclinical": {
+      "source_repositories": [
+        "NeuroDesk/neurocontainers"
+      ],
+      "eessi_stacks": [
+        "2025.06"
+      ],
+      "title": "preclinicaldesktop",
+      "description": "Preclinical imaging research: small-animal MRI, CT, PET/SPECT, registration, segmentation, and quantitative analysis",
+      "registry": "ghcr.io/scigetorg/preclinicaldesktop",
+      "defaultVersion": "latest",
+      "containerName": "preclinicaldesktop",
+      "volumeMount": "preclinicaldesktop-home",
+      "defaultStorageMount": "preclinicaldesktop-storage",
+      "appJsonUrl": "https://apps-catalog.scigetorg.workers.dev/preclinical/apps.json",
+      "eessiCatalogUrl": "https://apps-catalog.scigetorg.workers.dev/preclinical/eessi.json",
+      "downloadUrls": [
+        "https://object-store.rc.nectar.org.au/v1/AUTH_dead991e1fa847e3afcca2d3a7041f5d/neurodesk/{file}",
+        "https://neurocontainers.s3.us-east-2.amazonaws.com/{file}"
+      ]
+    },
+    "molecular-imaging": {
+      "source_repositories": [
+        "NeuroDesk/neurocontainers"
+      ],
+      "eessi_stacks": [
+        "2025.06"
+      ],
+      "title": "moleculardesktop",
+      "description": "Molecular imaging research: PET, SPECT, kinetic modelling, radiomics, multimodal registration, and quantitative analysis",
+      "registry": "ghcr.io/scigetorg/moleculardesktop",
+      "defaultVersion": "latest",
+      "containerName": "moleculardesktop",
+      "volumeMount": "moleculardesktop-home",
+      "defaultStorageMount": "moleculardesktop-storage",
+      "appJsonUrl": "https://apps-catalog.scigetorg.workers.dev/molecular-imaging/apps.json",
+      "eessiCatalogUrl": "https://apps-catalog.scigetorg.workers.dev/molecular-imaging/eessi.json",
+      "downloadUrls": [
+        "https://object-store.rc.nectar.org.au/v1/AUTH_dead991e1fa847e3afcca2d3a7041f5d/neurodesk/{file}",
+        "https://neurocontainers.s3.us-east-2.amazonaws.com/{file}"
+      ]
+    },
+    "genomics": {
+      "source_repositories": [
+        "NeuroDesk/neurocontainers"
+      ],
+      "eessi_stacks": [
+        "2025.06"
+      ],
+      "title": "genomicsdesktop",
+      "description": "Genomics and single-cell bioinformatics: Viash Hub, OpenPipelines, Nextflow, EESSI genomics tools, and single-cell analysis",
+      "registry": "ghcr.io/scigetorg/genomicsdesktop",
+      "defaultVersion": "latest",
+      "containerName": "genomicsdesktop",
+      "volumeMount": "genomicsdesktop-home",
+      "defaultStorageMount": "genomicsdesktop-storage",
+      "appJsonUrl": "https://apps-catalog.scigetorg.workers.dev/genomics/apps.json",
+      "eessiCatalogUrl": "https://apps-catalog.scigetorg.workers.dev/genomics/eessi.json",
+      "downloadUrls": [
+        "https://object-store.rc.nectar.org.au/v1/AUTH_dead991e1fa847e3afcca2d3a7041f5d/neurodesk/{file}",
+        "https://neurocontainers.s3.us-east-2.amazonaws.com/{file}"
+      ]
+    }
+  }
+}
