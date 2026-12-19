@@ -15,9 +15,17 @@ use sciget_ndappx::{GlassInputEvent, TcpGlassClient};
 
 use crate::glass_host::physical_key_to_evdev;
 use crate::runner::{EffectRunner, EventSink};
-use crate::state::{AppState, Overlay, SCENES};
+use crate::state::{AppState, Overlay, SCENES, redact_secrets};
 use crate::view::{glass_window_view, jupyter_window_view, view};
 use crate::{on_close_request, on_quit_request};
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
 
 enum SinkMsg {
     Event(Event, Option<String>),
@@ -78,7 +86,7 @@ fn fake_ndappx_binary() -> PathBuf {
 
 type EventRx = mpsc::Receiver<SinkMsg>;
 
-fn setup_t4_state(scenario: &str) -> (AppState, Arc<EffectRunner>, EventRx) {
+fn setup_t4_state(scenario: &str) -> (AppState, Arc<EffectRunner>, EventRx, TempDirGuard) {
     let bin = fake_ndappx_binary();
     let cache_dir = std::env::temp_dir().join(format!(
         "sciget-app-v2-t4-{scenario}-{}",
@@ -88,8 +96,9 @@ fn setup_t4_state(scenario: &str) -> (AppState, Arc<EffectRunner>, EventRx) {
 
     let vm = Arc::new(BuiltinVmAdapter::new(BuiltinVmConfig {
         executable: Some(bin),
-        cache_dir: Some(cache_dir),
+        cache_dir: Some(cache_dir.clone()),
         poll_interval: Duration::from_millis(5),
+        ready_timeout: Duration::from_secs(10),
         child_env: vec![("FAKE_NDAPPX_SCENARIO".into(), scenario.into())],
     }));
 
@@ -99,7 +108,7 @@ fn setup_t4_state(scenario: &str) -> (AppState, Arc<EffectRunner>, EventRx) {
 
     let mut state = AppState::default_for_scene();
     state.attach_runtime(Arc::clone(&runner), None);
-    (state, runner, rx)
+    (state, runner, rx, TempDirGuard(cache_dir))
 }
 
 fn pump_until(
@@ -352,8 +361,23 @@ fn t2_diagnostics_drawer_and_jupyter_window_strip_tokens() {
 }
 
 #[test]
+fn t2_redacted_diagnostics_scrubs_tokens_from_logs_and_stderr() {
+    let hex64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let raw = format!(
+        "GET http://127.0.0.1:18888/lab?token=mysecret&foo=1 Authorization: Bearer abcdef123 raw={hex64}"
+    );
+    let clean = redact_secrets(&raw);
+    assert!(!clean.contains("mysecret"));
+    assert!(!clean.contains("abcdef123"));
+    assert!(!clean.contains(hex64));
+    assert!(clean.contains("token=[REDACTED]"));
+    assert!(clean.contains("Bearer [REDACTED]"));
+    assert!(clean.contains("[REDACTED_HEX_TOKEN]"));
+}
+
+#[test]
 fn t4_full_stack_ok_launch_desktop_jupyter_and_stop() {
-    let (mut state, runner, rx) = setup_t4_state("ok");
+    let (mut state, runner, rx, _guard) = setup_t4_state("ok");
 
     state.launch_entry("neuroimaging");
     assert!(matches!(state.session, Session::Preflight { .. }));
@@ -389,21 +413,20 @@ fn t4_full_stack_ok_launch_desktop_jupyter_and_stop() {
             assert_eq!(running.jupyter_window, JupyterWindowState::Open);
             assert_eq!(
                 running.gpu,
-                GpuOutcome::HardwareAccelerated {
-                    renderer: Some("Fake VirGL".into())
-                }
+                GpuOutcome::HardwareAccelerated { renderer: None }
             );
             let ep = running.jupyter.as_ref().expect("jupyter endpoint");
-            assert_eq!(ep.base_url, "http://127.0.0.1:18888/lab");
-            assert!(!ep.base_url.contains("fakejup"));
+            assert!(ep.base_url.starts_with("http://127.0.0.1:"));
+            assert!(ep.base_url.ends_with("/lab"));
+            assert!(!ep.base_url.contains("token="));
+            assert!(
+                ep.auth_url.expose().contains("?token="),
+                "auth_url must append separate OpenAPI token"
+            );
         }
         other => panic!("expected Running session, got {other:?}"),
     }
     assert!(state.jupyter_host.is_open());
-    assert_eq!(
-        state.sanitized_jupyter_url().as_deref(),
-        Some("http://127.0.0.1:18888/lab")
-    );
 
     // Open integrated desktop through EffectRunner -> fake-ndappx Option 5A glass/stream.
     state.dispatch(Event::OpenDesktopRequested);
@@ -623,8 +646,36 @@ fn t2_version_picker_legacy_import_and_telemetry_gating() {
 }
 
 #[test]
+fn t4_full_stack_gpu_fallback_maps_openapi_error() {
+    let (mut state, runner, rx, _guard) = setup_t4_state("gpu_fallback");
+    state.launch_entry("neuroimaging");
+
+    pump_until(&mut state, &rx, Duration::from_secs(10), |s, _| {
+        matches!(s.session, Session::Running { .. })
+    });
+
+    match &state.session {
+        Session::Running { running, .. } => {
+            assert_eq!(
+                running.gpu,
+                GpuOutcome::SoftwareFallback {
+                    reason: "Host DRM render node unavailable".into()
+                }
+            );
+        }
+        other => panic!("expected Running with SoftwareFallback, got {other:?}"),
+    }
+
+    state.dispatch(Event::StopRequested(StopReason::UserStop));
+    pump_until(&mut state, &rx, Duration::from_secs(5), |s, _| {
+        matches!(s.session, Session::Idle)
+    });
+    assert!(!runner.has_active_supervisor());
+}
+
+#[test]
 fn t4_full_stack_pull_failed() {
-    let (mut state, runner, rx) = setup_t4_state("pull_failed");
+    let (mut state, runner, rx, _guard) = setup_t4_state("pull_failed");
     state.launch_entry("neuroimaging");
 
     pump_until(&mut state, &rx, Duration::from_secs(10), |s, _| {
@@ -644,7 +695,7 @@ fn t4_full_stack_pull_failed() {
 
 #[test]
 fn t4_full_stack_virtualization_denied() {
-    let (mut state, runner, rx) = setup_t4_state("virtualization_denied");
+    let (mut state, runner, rx, _guard) = setup_t4_state("virtualization_denied");
     state.launch_entry("neuroimaging");
 
     pump_until(&mut state, &rx, Duration::from_secs(10), |s, _| {
@@ -654,7 +705,7 @@ fn t4_full_stack_virtualization_denied() {
     match &state.session {
         Session::Failed { stage, error, .. } => {
             assert_eq!(*stage, SessionStage::Preflight);
-            assert_eq!(error.code, "kvm_permission_denied");
+            assert_eq!(error.code, "permission_denied");
         }
         other => panic!("expected Failed at Preflight, got {other:?}"),
     }
@@ -663,7 +714,7 @@ fn t4_full_stack_virtualization_denied() {
 
 #[test]
 fn t4_full_stack_shutdown_504_once_retries_and_stops() {
-    let (mut state, runner, rx) = setup_t4_state("shutdown_504_once");
+    let (mut state, runner, rx, _guard) = setup_t4_state("shutdown_504_once");
     state.launch_entry("neuroimaging");
 
     pump_until(&mut state, &rx, Duration::from_secs(10), |s, _| {
@@ -688,8 +739,65 @@ fn t4_full_stack_shutdown_504_once_retries_and_stops() {
 }
 
 #[test]
+fn t4_full_stack_cancel_during_pull_returns_idle_not_failed() {
+    let (mut state, runner, rx, _guard) = setup_t4_state("slow_pull");
+    state.launch_entry("neuroimaging");
+
+    pump_until(&mut state, &rx, Duration::from_secs(10), |s, _| {
+        matches!(s.session, Session::Pulling { .. })
+    });
+
+    state.dispatch(Event::CancelRequested);
+    assert!(matches!(state.session, Session::Stopping { .. }));
+
+    pump_until(&mut state, &rx, Duration::from_secs(10), |s, _| {
+        matches!(s.session, Session::Idle)
+    });
+    assert!(!runner.has_active_supervisor());
+}
+
+#[test]
+fn t4_full_stack_cancel_during_boot_returns_idle_not_failed() {
+    let (mut state, runner, rx, _guard) = setup_t4_state("slow_boot");
+    state.launch_entry("neuroimaging");
+
+    pump_until(&mut state, &rx, Duration::from_secs(10), |s, _| {
+        matches!(s.session, Session::Booting { .. })
+    });
+
+    state.dispatch(Event::CancelRequested);
+    assert!(matches!(state.session, Session::Stopping { .. }));
+
+    pump_until(&mut state, &rx, Duration::from_secs(10), |s, _| {
+        matches!(s.session, Session::Idle)
+    });
+    assert!(!runner.has_active_supervisor());
+}
+
+#[test]
+fn t4_full_stack_crash_while_running_is_detected_by_watcher() {
+    let (mut state, runner, rx, _guard) = setup_t4_state("crash_while_running");
+    state.launch_entry("neuroimaging");
+
+    pump_until(&mut state, &rx, Duration::from_secs(10), |s, _| {
+        matches!(s.session, Session::Running { .. })
+    });
+
+    let seen = pump_until(&mut state, &rx, Duration::from_secs(10), |s, _| {
+        matches!(s.session, Session::Failed { .. })
+    });
+    assert!(
+        seen.iter()
+            .any(|e| matches!(e, Event::BackendExitedUnexpectedly { .. })),
+        "expected exit watcher to emit BackendExitedUnexpectedly while Running"
+    );
+    assert!(!state.jupyter_host.is_open());
+    assert!(!runner.has_active_supervisor());
+}
+
+#[test]
 fn t4_full_stack_exit_early_reports_backend_exited() {
-    let (mut state, runner, rx) = setup_t4_state("exit_early");
+    let (mut state, runner, rx, _guard) = setup_t4_state("exit_early");
     state.launch_entry("neuroimaging");
 
     let seen = pump_until(&mut state, &rx, Duration::from_secs(10), |s, _| {

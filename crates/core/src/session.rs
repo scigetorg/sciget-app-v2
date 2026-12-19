@@ -335,6 +335,8 @@ pub enum Effect {
     FinishAppQuit,
 }
 
+pub const MAX_SHUTDOWN_RETRIES: u32 = 4;
+
 /// Pure, total session state reducer.
 /// Events carrying a stale `AttemptId` are ignored so background pollers from a
 /// cancelled or retried attempt can never corrupt the active session.
@@ -537,13 +539,34 @@ pub fn step(session: &mut Session, event: Event) -> Vec<Effect> {
 
         Event::ShutdownTimedOut { attempt } => {
             if let Session::Stopping {
+                spec,
                 attempt: cur,
                 reason,
                 retry_count,
-                ..
             } = session
                 && *cur == attempt
             {
+                if *retry_count >= MAX_SHUTDOWN_RETRIES {
+                    let quit = *reason == StopReason::AppQuit;
+                    if quit {
+                        *session = Session::Idle;
+                        return vec![Effect::CloseJupyterWindow, Effect::FinishAppQuit];
+                    }
+                    let spec = spec.clone();
+                    *session = Session::Failed {
+                        spec,
+                        stage: SessionStage::Stopping,
+                        error: SessionError {
+                            code: "shutdown_timeout".to_owned(),
+                            message: "Guest VM did not finish shutting down after repeated timeouts"
+                                .to_owned(),
+                            phase: Some("stopping".to_owned()),
+                            retryable: true,
+                            gpu_related: false,
+                        },
+                    };
+                    return vec![Effect::CloseJupyterWindow];
+                }
                 *retry_count += 1;
                 let timeout_seconds = (30 * (*retry_count + 1)).min(300);
                 return vec![Effect::ShutdownBackend {
@@ -575,6 +598,11 @@ pub fn step(session: &mut Session, event: Event) -> Vec<Effect> {
         }
 
         Event::Failed { attempt, error } => {
+            // Once stopping has begun (user cancel, stop, or app quit), ignore late
+            // errors from in-flight preflight/pull/boot workers so shutdown completes cleanly.
+            if matches!(session, Session::Stopping { .. }) {
+                return Vec::new();
+            }
             let Some(cur) = session.attempt() else {
                 return Vec::new();
             };
@@ -591,6 +619,9 @@ pub fn step(session: &mut Session, event: Event) -> Vec<Effect> {
             attempt,
             diagnostic,
         } => {
+            if matches!(session, Session::Stopping { .. }) {
+                return Vec::new();
+            }
             let Some(cur) = session.attempt() else {
                 return Vec::new();
             };
@@ -860,5 +891,77 @@ mod tests {
         let fx = step(&mut s, Event::Stopped { attempt: a1 });
         assert_eq!(s, Session::Idle);
         assert!(fx.iter().any(|e| matches!(e, Effect::FinishAppQuit)));
+    }
+
+    #[test]
+    fn stopping_ignores_late_failed_and_exited_events() {
+        let mut s = Session::Idle;
+        let a1 = AttemptId(1);
+        step(
+            &mut s,
+            Event::Launch {
+                spec: sample_spec(),
+                attempt: a1,
+            },
+        );
+        step(&mut s, Event::StopRequested(StopReason::AppQuit));
+        assert!(matches!(s, Session::Stopping { .. }));
+
+        let fx = step(
+            &mut s,
+            Event::Failed {
+                attempt: a1,
+                error: SessionError {
+                    code: "shutting_down".into(),
+                    message: "draining".into(),
+                    phase: None,
+                    retryable: false,
+                    gpu_related: false,
+                },
+            },
+        );
+        assert!(fx.is_empty());
+        assert!(matches!(s, Session::Stopping { .. }));
+
+        let fx = step(
+            &mut s,
+            Event::BackendExitedUnexpectedly {
+                attempt: a1,
+                diagnostic: "eof".into(),
+            },
+        );
+        assert!(fx.is_empty());
+        assert!(matches!(s, Session::Stopping { .. }));
+
+        let fx = step(&mut s, Event::Stopped { attempt: a1 });
+        assert_eq!(s, Session::Idle);
+        assert!(fx.iter().any(|e| matches!(e, Effect::FinishAppQuit)));
+    }
+
+    #[test]
+    fn shutdown_504_caps_retries_cleanly() {
+        let mut s = Session::Idle;
+        let a1 = AttemptId(1);
+        step(
+            &mut s,
+            Event::Launch {
+                spec: sample_spec(),
+                attempt: a1,
+            },
+        );
+        step(&mut s, Event::StopRequested(StopReason::UserStop));
+        for _ in 0..MAX_SHUTDOWN_RETRIES {
+            let fx = step(&mut s, Event::ShutdownTimedOut { attempt: a1 });
+            assert!(matches!(fx.as_slice(), [Effect::ShutdownBackend { .. }]));
+        }
+        // Next timeout exceeds MAX_SHUTDOWN_RETRIES -> Failed(shutdown_timeout).
+        step(&mut s, Event::ShutdownTimedOut { attempt: a1 });
+        assert!(matches!(
+            s,
+            Session::Failed {
+                stage: SessionStage::Stopping,
+                ..
+            }
+        ));
     }
 }

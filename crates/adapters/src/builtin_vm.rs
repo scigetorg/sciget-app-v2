@@ -1,19 +1,21 @@
-//! Built-in VM (`NeurodeskAppX --headless`) backend adapter.
+//! Built-in VM (`NeurodeskAppX --headless`) backend adapter aligned with OpenAPI v1.
 
-use std::path::PathBuf;
-use std::sync::Mutex;
+use std::collections::BTreeMap;
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use sciget_core::{
-    ArtifactProgress, BackendCapabilities, BootPhase, CvmfsMode, GpuChoice, GpuOutcome, HomeMode,
-    JupyterEndpoint, JupyterWindowState, LaunchSpec, PullProgress, RunningSession, SecretToken,
-    SessionError, DesktopSurfaceState,
+    ArtifactProgress, BackendCapabilities, BootPhase, CvmfsMode, DesktopSurfaceState, GpuChoice,
+    GpuOutcome, HomeMode, JupyterEndpoint, JupyterWindowState, LaunchSpec, PullProgress,
+    RunningSession, SecretToken, SessionError,
 };
 use sciget_ndappx::{
-    ClientError, CreateVmRequest, CvmfsConfig, DisplayConfig, GlassRequest, HomeConfig,
-    InfoResponse, JupyterRequestConfig, NdappxClient, NdappxSupervisor, NetworkConfig,
+    ClientError, CreateVmRequest, CvmfsConfig, DEFAULT_READY_TIMEOUT, DisplayConfig, GlassRequest,
+    HomeConfig, InfoResponse, JupyterRequestConfig, NdappxClient, NdappxSupervisor, NetworkConfig,
     OperationProgress, OperationState, PullRequest, ShareConfig, SpawnConfig, StorageConfig,
-    SupervisorError, TcpGlassClient,
+    SupervisorError, TcpGlassClient, VmJupyterResult, VmResult,
 };
 use url::Url;
 
@@ -21,16 +23,19 @@ pub const NDAPPX_BIN_ENV: &str = "SCIGET_NDAPPX_BIN";
 pub const NDAPPX_CACHE_DIR_ENV: &str = "SCIGET_NDAPPX_CACHE_DIR";
 pub const NDAPPX_POLL_MS_ENV: &str = "SCIGET_NDAPPX_POLL_MS";
 pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(500);
+pub const DEFAULT_BOOT_TIMEOUT_SECONDS: u32 = 600;
 
 #[derive(Debug, Clone)]
 pub struct BuiltinVmConfig {
     /// Explicit path override for the `NeurodeskAppX` (or `fake-ndappx`) binary.
     /// When `None`, falls back to `SCIGET_NDAPPX_BIN`, bundled helper paths, and `PATH`.
     pub executable: Option<PathBuf>,
-    /// Explicit absolute cache directory override.
+    /// Explicit absolute data/cache directory override.
     pub cache_dir: Option<PathBuf>,
-    /// Polling cadence for `/v1/operations/{id}` (defaults to 500 ms).
+    /// Polling cadence for `/v1/operations/{operation_id}` (defaults to 500 ms).
     pub poll_interval: Duration,
+    /// Deadline waiting for the stdout JSON readiness line (defaults to 30 s).
+    pub ready_timeout: Duration,
     /// Extra child-only environment variables (used safely by tests without mutating process env).
     pub child_env: Vec<(String, String)>,
 }
@@ -47,6 +52,7 @@ impl Default for BuiltinVmConfig {
             executable: None,
             cache_dir: None,
             poll_interval,
+            ready_timeout: DEFAULT_READY_TIMEOUT,
             child_env: Vec::new(),
         }
     }
@@ -64,8 +70,9 @@ pub struct BuiltinVmDiagnostics {
 pub enum PreflightOutcome {
     Passed {
         info: InfoResponse,
-        backend: Option<String>,
+        backend: String,
     },
+    Cancelled,
     Failed(SessionError),
     BackendExited(String),
 }
@@ -103,6 +110,7 @@ struct LiveSupervisor {
 pub struct BuiltinVmAdapter {
     config: BuiltinVmConfig,
     live: Mutex<LiveSupervisor>,
+    cached_binary: OnceLock<Result<PathBuf, String>>,
 }
 
 impl Default for BuiltinVmAdapter {
@@ -116,14 +124,19 @@ impl BuiltinVmAdapter {
         Self {
             config,
             live: Mutex::new(LiveSupervisor::default()),
+            cached_binary: OnceLock::new(),
         }
     }
 
     pub fn resolved_executable(&self) -> Result<PathBuf, String> {
-        if let Some(ref explicit) = self.config.executable {
-            return Ok(explicit.clone());
-        }
-        resolve_ndappx_executable()
+        self.cached_binary
+            .get_or_init(|| {
+                if let Some(ref explicit) = self.config.executable {
+                    return Ok(explicit.clone());
+                }
+                resolve_ndappx_executable()
+            })
+            .clone()
     }
 
     pub fn cache_dir(&self) -> PathBuf {
@@ -133,16 +146,19 @@ impl BuiltinVmAdapter {
         default_ndappx_cache_dir()
     }
 
+    /// Non-blocking check safe to call on the UI thread (uses `try_lock`).
     pub fn has_active_supervisor(&self) -> bool {
         self.live
-            .lock()
+            .try_lock()
             .map(|g| g.supervisor.is_some())
-            .unwrap_or(false)
+            .unwrap_or(true)
     }
 
+    /// Non-blocking diagnostics snapshot safe to call on the UI thread (uses `try_lock` and
+    /// cached binary resolution so UI redraws can never freeze on sidecar spawn).
     pub fn diagnostics(&self) -> BuiltinVmDiagnostics {
         let resolved_binary = self.resolved_executable().ok();
-        match self.live.lock() {
+        match self.live.try_lock() {
             Ok(guard) => {
                 if let Some(ref sup) = guard.supervisor {
                     BuiltinVmDiagnostics {
@@ -162,15 +178,24 @@ impl BuiltinVmAdapter {
             }
             Err(_) => BuiltinVmDiagnostics {
                 resolved_binary,
-                supervisor_running: false,
+                supervisor_running: true,
                 log_file_path: None,
                 stderr_tail: Vec::new(),
             },
         }
     }
 
-    /// Spawns `NeurodeskAppX --headless` (if not already running) and validates `/v1/info` + `/v1/virtualization`.
-    pub fn preflight(&self) -> PreflightOutcome {
+    /// Checks whether the live sidecar child has exited unexpectedly while running.
+    pub fn check_child_exited(&self) -> Option<String> {
+        self.check_exited_diagnostic("child process exited".into())
+    }
+
+    /// Spawns `NeurodeskAppX --headless` outside the mutex (so UI/diagnostics never stall),
+    /// then validates `/v1/info` + `/v1/virtualization`.
+    pub fn preflight(&self, is_cancelled: impl Fn() -> bool) -> PreflightOutcome {
+        if is_cancelled() {
+            return PreflightOutcome::Cancelled;
+        }
         let executable = match self.resolved_executable() {
             Ok(p) => p,
             Err(msg) => {
@@ -188,46 +213,84 @@ impl BuiltinVmAdapter {
         if let Err(e) = std::fs::create_dir_all(&cache_dir) {
             return PreflightOutcome::Failed(SessionError {
                 code: "cache_dir_unavailable".into(),
-                message: format!("Could not create cache directory {}: {e}", cache_dir.display()),
+                message: format!(
+                    "Could not create data directory {}: {e}",
+                    cache_dir.display()
+                ),
                 phase: Some("preflight".into()),
                 retryable: true,
                 gpu_related: false,
             });
         }
 
-        let client = {
+        // Check quickly under the lock if a live supervisor already exists.
+        let existing_client = {
             let mut guard = self.live.lock().unwrap_or_else(|p| p.into_inner());
-            let needs_spawn = match guard.supervisor.as_mut() {
-                None => true,
-                Some(sup) => sup.try_exit_status().is_some(),
-            };
-            if needs_spawn {
-                guard.supervisor = None;
-                guard.info = None;
-                let cfg = SpawnConfig {
-                    executable,
-                    cache_dir,
-                    extra_args: Vec::new(),
-                    env: self.config.child_env.clone(),
-                };
-                match NdappxSupervisor::spawn(&cfg) {
-                    Ok(sup) => {
-                        let client = sup.client_with_poll_interval(self.config.poll_interval);
-                        guard.supervisor = Some(sup);
-                        client
-                    }
-                    Err(err) => {
-                        return map_spawn_error(err);
+            let alive = match guard.supervisor.as_mut() {
+                Some(sup) => {
+                    if sup.try_exit_status().is_none() {
+                        true
+                    } else {
+                        guard.supervisor = None;
+                        guard.info = None;
+                        false
                     }
                 }
-            } else {
+                None => false,
+            };
+            if alive {
                 guard
                     .supervisor
                     .as_ref()
-                    .expect("supervisor present")
-                    .client_with_poll_interval(self.config.poll_interval)
+                    .map(|s| s.client_with_poll_interval(self.config.poll_interval))
+            } else {
+                None
             }
         };
+
+        let client = if let Some(c) = existing_client {
+            c
+        } else {
+            // Spawn OUTSIDE the mutex so UI reads and cancellation never block on readiness.
+            let cfg = SpawnConfig {
+                executable,
+                cache_dir,
+                extra_args: Vec::new(),
+                env: self.config.child_env.clone(),
+                ready_timeout: Some(self.config.ready_timeout),
+            };
+            let sup = match NdappxSupervisor::spawn(&cfg) {
+                Ok(sup) => sup,
+                Err(err) => {
+                    if is_cancelled() {
+                        return PreflightOutcome::Cancelled;
+                    }
+                    return map_spawn_error(err);
+                }
+            };
+
+            // If cancelled while spawning, tear down the newly spawned child immediately
+            // so we never leak an orphan process.
+            if is_cancelled() {
+                let _ = sup.shutdown_gracefully(5);
+                return PreflightOutcome::Cancelled;
+            }
+
+            let client = sup.client_with_poll_interval(self.config.poll_interval);
+            let displaced = {
+                let mut guard = self.live.lock().unwrap_or_else(|p| p.into_inner());
+                guard.info = None;
+                guard.supervisor.replace(sup)
+            };
+            if let Some(old) = displaced {
+                old.finish_after_shutdown();
+            }
+            client
+        };
+
+        if is_cancelled() {
+            return PreflightOutcome::Cancelled;
+        }
 
         let info = match client.info() {
             Ok(info) => {
@@ -236,55 +299,91 @@ impl BuiltinVmAdapter {
                 }
                 info
             }
-            Err(err) => return self.map_preflight_client_error(err),
+            Err(err) => {
+                if is_cancelled() {
+                    return PreflightOutcome::Cancelled;
+                }
+                return self.map_preflight_client_error(err);
+            }
         };
+
+        if is_cancelled() {
+            return PreflightOutcome::Cancelled;
+        }
 
         match client.virtualization() {
             Ok(virt) if virt.accessible => PreflightOutcome::Passed {
                 info,
                 backend: virt.backend,
             },
-            Ok(virt) => PreflightOutcome::Failed(SessionError {
-                code: virt
-                    .reason
-                    .unwrap_or_else(|| "virtualization_unavailable".into()),
-                message: virt
-                    .message
-                    .unwrap_or_else(|| "Hardware virtualization is not accessible on this host".into()),
-                phase: Some("preflight".into()),
-                retryable: true,
-                gpu_related: false,
-            }),
-            Err(err) => self.map_preflight_client_error(err),
+            Ok(virt) => {
+                let (code, message) = match virt.reason {
+                    Some(r) => (r.code, r.message),
+                    None => (
+                        "virtualization_unavailable".into(),
+                        "Hardware virtualization is not accessible on this host".into(),
+                    ),
+                };
+                PreflightOutcome::Failed(SessionError {
+                    code,
+                    message,
+                    phase: Some("preflight".into()),
+                    retryable: true,
+                    gpu_related: false,
+                })
+            }
+            Err(err) => {
+                if is_cancelled() {
+                    return PreflightOutcome::Cancelled;
+                }
+                self.map_preflight_client_error(err)
+            }
         }
     }
 
     pub fn pull_image(
         &self,
         spec: &LaunchSpec,
-        mut on_progress: impl FnMut(PullProgress) -> bool,
+        is_cancelled: impl Fn() -> bool,
+        mut on_progress: impl FnMut(PullProgress),
     ) -> PullOutcome {
+        if is_cancelled() {
+            return PullOutcome::Cancelled;
+        }
         let Some(client) = self.active_client() else {
             return PullOutcome::BackendExited(
                 "NeurodeskAppX process is not running during image pull".into(),
             );
         };
 
-        let op = match client.pull_image(&PullRequest {
+        let acc = match client.pull_image(&PullRequest {
             reference: spec.image.clone(),
-            refresh: None,
+            policy: None,
+            platform: None,
+            timeout_seconds: None,
         }) {
-            Ok(op) => op,
-            Err(err) => return self.map_pull_client_error(err),
+            Ok(acc) => acc,
+            Err(err) => {
+                if is_cancelled() {
+                    return PullOutcome::Cancelled;
+                }
+                return self.map_pull_client_error(err);
+            }
         };
 
-        let polled = client.poll_operation_until(&op.id, |update| {
-            if let Some(ref prog) = update.progress {
-                on_progress(map_pull_progress(prog))
-            } else {
-                true
+        let polled = client.poll_operation_until(&acc.operation_id, |update| {
+            if is_cancelled() {
+                return false;
             }
+            if let Some(ref prog) = update.progress {
+                on_progress(map_pull_progress(&update.phase, prog));
+            }
+            !is_cancelled()
         });
+
+        if is_cancelled() {
+            return PullOutcome::Cancelled;
+        }
 
         match polled {
             Ok(None) => PullOutcome::Cancelled,
@@ -306,22 +405,27 @@ impl BuiltinVmAdapter {
                         || SessionError {
                             code: "pull_failed".into(),
                             message: "Image pull failed".into(),
-                            phase: Some("pulling".into()),
+                            phase: Some(final_op.phase.clone()),
                             retryable: true,
                             gpu_related: false,
                         },
                         |body| SessionError {
                             code: body.code,
                             message: body.message,
-                            phase: Some("pulling".into()),
-                            retryable: true,
+                            phase: Some(final_op.phase.clone()),
+                            retryable: body.retryable,
                             gpu_related: false,
                         },
                     );
                     PullOutcome::Failed(err)
                 }
             },
-            Err(err) => self.map_pull_client_error(err),
+            Err(err) => {
+                if is_cancelled() {
+                    return PullOutcome::Cancelled;
+                }
+                self.map_pull_client_error(err)
+            }
         }
     }
 
@@ -329,33 +433,47 @@ impl BuiltinVmAdapter {
         &self,
         spec: &LaunchSpec,
         image_id: &str,
-        mut on_phase: impl FnMut(BootPhase) -> bool,
+        is_cancelled: impl Fn() -> bool,
+        mut on_phase: impl FnMut(BootPhase),
     ) -> StartOutcome {
+        if is_cancelled() {
+            return StartOutcome::Cancelled;
+        }
         let Some(client) = self.active_client() else {
             return StartOutcome::BackendExited(
                 "NeurodeskAppX process is not running during VM boot".into(),
             );
         };
 
-        let req = build_create_vm_request(spec, image_id);
-        let op = match client.create_vm(&req) {
-            Ok(op) => op,
-            Err(err) => return self.map_start_client_error(err),
+        let req = match build_create_vm_request(spec, image_id) {
+            Ok(req) => req,
+            Err(err) => return StartOutcome::Failed(err),
+        };
+        let acc = match client.create_vm(&req) {
+            Ok(acc) => acc,
+            Err(err) => {
+                if is_cancelled() {
+                    return StartOutcome::Cancelled;
+                }
+                return self.map_start_client_error(err);
+            }
         };
 
         let mut last_phase: Option<String> = None;
-        let polled = client.poll_operation_until(&op.id, |update| {
-            if let Some(ref prog) = update.progress
-                && !prog.phase.is_empty()
-            {
-                let phase_str = prog.phase.clone();
-                if last_phase.as_deref() != Some(phase_str.as_str()) {
-                    last_phase = Some(phase_str.clone());
-                    return on_phase(parse_boot_phase(&phase_str));
-                }
+        let polled = client.poll_operation_until(&acc.operation_id, |update| {
+            if is_cancelled() {
+                return false;
             }
-            true
+            if !update.phase.is_empty() && last_phase.as_deref() != Some(update.phase.as_str()) {
+                last_phase = Some(update.phase.clone());
+                on_phase(parse_boot_phase(&update.phase));
+            }
+            !is_cancelled()
         });
+
+        if is_cancelled() {
+            return StartOutcome::Cancelled;
+        }
 
         match polled {
             Ok(None) => StartOutcome::Cancelled,
@@ -382,7 +500,7 @@ impl BuiltinVmAdapter {
                                 code: body.code,
                                 message: body.message,
                                 phase: last_phase.clone(),
-                                retryable: true,
+                                retryable: body.retryable,
                                 gpu_related,
                             }
                         },
@@ -390,17 +508,22 @@ impl BuiltinVmAdapter {
                     StartOutcome::Failed(err)
                 }
             },
-            Err(err) => self.map_start_client_error(err),
+            Err(err) => {
+                if is_cancelled() {
+                    return StartOutcome::Cancelled;
+                }
+                self.map_start_client_error(err)
+            }
         }
     }
 
     /// Returns `true` when the active `NeurodeskAppX --headless` server advertises
-    /// Option 5A in-app Glass framebuffer streaming (`capabilities: ["glass_stream"]`).
+    /// Option 5A in-app Glass framebuffer streaming (`capabilities.glass_stream == true`).
     pub fn supports_glass_stream(&self) -> bool {
         self.live
-            .lock()
+            .try_lock()
             .ok()
-            .and_then(|g| g.info.as_ref().map(|i| i.has_capability("glass_stream")))
+            .and_then(|g| g.info.as_ref().map(|i| i.capabilities.glass_stream))
             .unwrap_or(false)
     }
 
@@ -424,16 +547,17 @@ impl BuiltinVmAdapter {
         let Some(client) = self.active_client() else {
             return Err("NeurodeskAppX process is not running".into());
         };
-        let op = client
+        let acc = client
             .open_glass(
                 vm_id,
                 &GlassRequest {
                     focus_if_open: Some(focus_if_open),
+                    ..Default::default()
                 },
             )
             .map_err(|e| e.to_string())?;
         let final_op = client
-            .poll_operation(&op.id, |_| {})
+            .poll_operation(&acc.operation_id, |_| {})
             .map_err(|e| e.to_string())?;
         match final_op.state {
             OperationState::Succeeded => Ok(()),
@@ -452,14 +576,10 @@ impl BuiltinVmAdapter {
         };
         match client.shutdown(timeout_seconds) {
             Ok(_) => {
-                let sup = self
-                    .live
-                    .lock()
-                    .ok()
-                    .and_then(|mut g| {
-                        g.info = None;
-                        g.supervisor.take()
-                    });
+                let sup = self.live.lock().ok().and_then(|mut g| {
+                    g.info = None;
+                    g.supervisor.take()
+                });
                 if let Some(s) = sup {
                     s.finish_after_shutdown();
                 }
@@ -467,14 +587,10 @@ impl BuiltinVmAdapter {
             }
             Err(ClientError::ShutdownTimeout) => ShutdownOutcome::TimedOut504,
             Err(_) => {
-                let sup = self
-                    .live
-                    .lock()
-                    .ok()
-                    .and_then(|mut g| {
-                        g.info = None;
-                        g.supervisor.take()
-                    });
+                let sup = self.live.lock().ok().and_then(|mut g| {
+                    g.info = None;
+                    g.supervisor.take()
+                });
                 if let Some(s) = sup {
                     s.finish_after_shutdown();
                 }
@@ -489,7 +605,9 @@ impl BuiltinVmAdapter {
             g.info = None;
             g.supervisor.take()
         });
-        drop(sup);
+        if let Some(s) = sup {
+            s.finish_after_shutdown_bounded(Duration::from_secs(2));
+        }
     }
 
     fn active_client(&self) -> Option<NdappxClient> {
@@ -501,11 +619,8 @@ impl BuiltinVmAdapter {
     }
 
     fn check_exited_diagnostic(&self, fallback: String) -> Option<String> {
-        let mut guard = self.live.lock().ok()?;
-        let exited = guard
-            .supervisor
-            .as_mut()
-            .and_then(|s| s.try_exit_status());
+        let mut guard = self.live.try_lock().ok()?;
+        let exited = guard.supervisor.as_mut().and_then(|s| s.try_exit_status());
         if let Some(status) = exited {
             let tail = guard
                 .supervisor
@@ -547,7 +662,7 @@ impl BuiltinVmAdapter {
 }
 
 /// Resolves the `NeurodeskAppX` executable path:
-/// 1. `SCIGET_NDAPPX_BIN` environment override (used by T4 tests and local dev)
+/// 1. `SCIGET_NDAPPX_BIN` environment override (T4 tests & local dev)
 /// 2. Bundled helper locations adjacent to `current_exe()`
 /// 3. `PATH` lookup for `NeurodeskAppX` / `NeurodeskAppX.exe`
 pub fn resolve_ndappx_executable() -> Result<PathBuf, String> {
@@ -594,7 +709,8 @@ pub fn resolve_ndappx_executable() -> Result<PathBuf, String> {
     ))
 }
 
-/// Returns an absolute cache directory for `NeurodeskAppX --headless`.
+/// Returns a durable, OS-appropriate absolute data directory for `NeurodeskAppX --cache-dir`
+/// (avoiding volatile `~/Library/Caches` / `~/.cache` so persistent VM homes are not purged).
 pub fn default_ndappx_cache_dir() -> PathBuf {
     if let Ok(raw) = std::env::var(NDAPPX_CACHE_DIR_ENV) {
         let p = PathBuf::from(raw.trim());
@@ -604,31 +720,35 @@ pub fn default_ndappx_cache_dir() -> PathBuf {
     }
     #[cfg(target_os = "macos")]
     if let Some(home) = std::env::var_os("HOME") {
-        return PathBuf::from(home).join("Library/Caches/org.sciget.desktop/ndappx");
+        return PathBuf::from(home).join("Library/Application Support/org.sciget.desktop/ndappx");
     }
     #[cfg(target_os = "windows")]
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        return PathBuf::from(local).join("sciget-app-v2").join("ndappx");
+        return PathBuf::from(local)
+            .join("org.sciget.desktop")
+            .join("ndappx");
     }
     #[cfg(target_os = "linux")]
     {
-        if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME") {
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
             let p = PathBuf::from(xdg);
             if p.is_absolute() {
                 return p.join("sciget-app-v2/ndappx");
             }
         }
         if let Some(home) = std::env::var_os("HOME") {
-            return PathBuf::from(home).join(".cache/sciget-app-v2/ndappx");
+            return PathBuf::from(home).join(".local/share/sciget-app-v2/ndappx");
         }
     }
-    std::env::temp_dir().join("sciget-app-v2-ndappx-cache")
+    std::env::temp_dir().join("sciget-app-v2-ndappx-data")
 }
 
-/// Expands a leading `~/` to the user's home directory.
+/// Expands a leading `~/` or `~\` to the user's home directory.
 pub fn expand_storage_dir(raw: &str) -> String {
     let trimmed = raw.trim();
-    if let Some(rest) = trimmed.strip_prefix("~/")
+    if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
         && let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
     {
         return PathBuf::from(home).join(rest).to_string_lossy().into_owned();
@@ -639,6 +759,63 @@ pub fn expand_storage_dir(raw: &str) -> String {
         return PathBuf::from(home).to_string_lossy().into_owned();
     }
     trimmed.to_owned()
+}
+
+/// Picks an available loopback TCP port in `1024..=65535` as required by `VMRequest.jupyter.host_port`.
+pub fn allocate_loopback_jupyter_port() -> Result<u16, SessionError> {
+    for _ in 0..8 {
+        if let Ok(listener) = TcpListener::bind("127.0.0.1:0")
+            && let Ok(addr) = listener.local_addr()
+            && addr.port() >= 1024
+        {
+            return Ok(addr.port());
+        }
+    }
+    Err(SessionError {
+        code: "jupyter_port_allocation_failed".into(),
+        message: "Could not allocate a free local TCP port (>= 1024) for JupyterLab".into(),
+        phase: Some("booting".into()),
+        retryable: true,
+        gpu_related: false,
+    })
+}
+
+/// Validates guest environment variable names against `headless.openapi.json` (`Environment` schema):
+/// must match `^[A-Za-z_][A-Za-z0-9_]*$`, must not start with `CCX3_` or `VMSH_`, and values
+/// must not contain NUL bytes.
+pub fn validate_guest_env(
+    env: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>, SessionError> {
+    let mut validated = BTreeMap::new();
+    for (k, v) in env {
+        let mut chars = k.chars();
+        let valid_start = chars
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_');
+        let valid_rest = chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !valid_start || !valid_rest || k.starts_with("CCX3_") || k.starts_with("VMSH_") {
+            return Err(SessionError {
+                code: "invalid_env_name".into(),
+                message: format!(
+                    "Invalid guest environment variable name '{k}' (reserved CCX3_/VMSH_ prefix or illegal characters)"
+                ),
+                phase: Some("booting".into()),
+                retryable: false,
+                gpu_related: false,
+            });
+        }
+        if v.contains('\0') {
+            return Err(SessionError {
+                code: "invalid_env_value".into(),
+                message: format!("Guest environment variable '{k}' contains a NUL byte"),
+                phase: Some("booting".into()),
+                retryable: false,
+                gpu_related: false,
+            });
+        }
+        validated.insert(k.clone(), v.clone());
+    }
+    Ok(validated)
 }
 
 fn map_spawn_error(err: SupervisorError) -> PreflightOutcome {
@@ -658,12 +835,17 @@ fn map_spawn_error(err: SupervisorError) -> PreflightOutcome {
 
 fn client_error_to_session_error(err: ClientError, phase: &str) -> SessionError {
     match err {
-        ClientError::Api { code, message, .. } => SessionError {
+        ClientError::Api {
+            code,
+            message,
+            retryable,
+            ..
+        } => SessionError {
             gpu_related: code.starts_with("gpu_"),
             code,
             message,
             phase: Some(phase.into()),
-            retryable: true,
+            retryable,
         },
         other => SessionError {
             code: "ndappx_client_error".into(),
@@ -675,23 +857,29 @@ fn client_error_to_session_error(err: ClientError, phase: &str) -> SessionError 
     }
 }
 
-fn map_pull_progress(p: &OperationProgress) -> PullProgress {
+fn map_pull_progress(phase: &str, p: &OperationProgress) -> PullProgress {
     PullProgress {
-        phase: if p.phase.is_empty() {
+        phase: if phase.is_empty() {
             "downloading".into()
         } else {
-            p.phase.clone()
+            phase.to_owned()
         },
         completed_bytes: p.completed_bytes,
         total_bytes: p.total_bytes,
-        rate_bytes_per_sec: p.rate_bytes_per_sec,
-        eta_seconds: p.eta_seconds,
+        rate_bytes_per_sec: p
+            .rate_bytes_per_second
+            .filter(|r| r.is_finite() && *r >= 0.0)
+            .map(|r| r.round() as u64),
+        eta_seconds: p
+            .eta_seconds
+            .filter(|e| e.is_finite() && *e >= 0.0)
+            .map(|e| e.ceil() as u64),
         stalled: false,
         artifacts: p
             .artifacts
             .iter()
             .map(|a| ArtifactProgress {
-                label: a.label.clone(),
+                label: a.name.clone(),
                 state: a.state.clone(),
                 completed_bytes: a.completed_bytes,
                 total_bytes: a.total_bytes,
@@ -702,16 +890,36 @@ fn map_pull_progress(p: &OperationProgress) -> PullProgress {
 
 fn parse_boot_phase(phase: &str) -> BootPhase {
     match phase {
-        "starting_vm" => BootPhase::StartingVm,
+        "queued" | "checking" | "booting" | "starting_vm" => BootPhase::StartingVm,
         "connecting_cvmfs" => BootPhase::ConnectingCvmfs,
         "configuring_graphics" => BootPhase::ConfiguringGraphics,
-        "starting_jupyter" => BootPhase::StartingJupyter,
-        "waiting_for_readiness" => BootPhase::WaitingForReadiness,
+        "desktop_starting" | "starting_jupyter" => BootPhase::StartingJupyter,
+        "window_opening" | "waiting_for_readiness" | "complete" => BootPhase::WaitingForReadiness,
         other => BootPhase::Other(other.to_owned()),
     }
 }
 
-fn build_create_vm_request(spec: &LaunchSpec, image_id: &str) -> CreateVmRequest {
+fn build_create_vm_request(
+    spec: &LaunchSpec,
+    image_id: &str,
+) -> Result<CreateVmRequest, SessionError> {
+    let storage_path = expand_storage_dir(&spec.storage_dir);
+    if !Path::new(&storage_path).is_absolute() {
+        return Err(SessionError {
+            code: "invalid_storage_path".into(),
+            message: format!(
+                "Storage directory must be an absolute path, got '{}'",
+                spec.storage_dir
+            ),
+            phase: Some("booting".into()),
+            retryable: false,
+            gpu_related: false,
+        });
+    }
+
+    let env = validate_guest_env(&spec.env)?;
+    let host_port = allocate_loopback_jupyter_port()?;
+
     let gpu_acceleration = match spec.resources.gpu {
         GpuChoice::Auto => None,
         GpuChoice::On => Some(true),
@@ -731,7 +939,7 @@ fn build_create_vm_request(spec: &LaunchSpec, image_id: &str) -> CreateVmRequest
         CvmfsMode::Stream => CvmfsConfig {
             enabled: true,
             mirror: None,
-            cache_limit_bytes: Some(spec.cvmfs_cache_limit_bytes),
+            cache_limit_bytes: Some(spec.cvmfs_cache_limit_bytes.max(1)),
         },
         CvmfsMode::Download => CvmfsConfig {
             enabled: true,
@@ -739,7 +947,7 @@ fn build_create_vm_request(spec: &LaunchSpec, image_id: &str) -> CreateVmRequest
             cache_limit_bytes: None,
         },
     };
-    CreateVmRequest {
+    Ok(CreateVmRequest {
         image_id: image_id.to_owned(),
         name: format!("sciget-{}", spec.app_id),
         memory_mib: spec.resources.memory_mib,
@@ -747,7 +955,7 @@ fn build_create_vm_request(spec: &LaunchSpec, image_id: &str) -> CreateVmRequest
         user: "jovyan".into(),
         home,
         storage: StorageConfig {
-            host_path: expand_storage_dir(&spec.storage_dir),
+            host_path: storage_path,
             create: true,
         },
         shares: spec
@@ -764,15 +972,15 @@ fn build_create_vm_request(spec: &LaunchSpec, image_id: &str) -> CreateVmRequest
             allow_internet: true,
         },
         display: DisplayConfig {
-            width: spec.resources.display_width,
-            height: spec.resources.display_height,
+            width: spec.resources.display_width.clamp(320, 8192),
+            height: spec.resources.display_height.clamp(320, 8192),
             gpu_acceleration,
         },
         cvmfs,
-        jupyter: Some(JupyterRequestConfig { host_port: 0 }),
-        boot_timeout_seconds: 180,
-        env: spec.env.clone(),
-    }
+        jupyter: Some(JupyterRequestConfig { host_port }),
+        boot_timeout_seconds: DEFAULT_BOOT_TIMEOUT_SECONDS,
+        env,
+    })
 }
 
 fn parse_running_session(
@@ -780,31 +988,33 @@ fn parse_running_session(
     final_op: &sciget_ndappx::OperationResponse,
     info: Option<&InfoResponse>,
 ) -> RunningSession {
-    let result = final_op.result.as_ref();
-    let vm_id = result
-        .and_then(|v| v.get("vm_id"))
-        .and_then(|v| v.as_str())
-        .map(ToOwned::to_owned)
+    let parsed_result: Option<VmResult> = final_op
+        .result
+        .as_ref()
+        .and_then(|v| serde_json::from_value(v.clone()).ok());
+
+    let vm_id = parsed_result
+        .as_ref()
+        .map(|r| r.vm_id.clone())
         .or_else(|| final_op.resource_id.clone())
         .unwrap_or_else(|| "vm_1".into());
 
-    let jupyter = result
-        .and_then(|v| v.get("jupyter"))
+    let jupyter = parsed_result
+        .as_ref()
+        .and_then(|r| r.jupyter.as_ref())
         .and_then(parse_jupyter_endpoint);
 
     let capabilities = BackendCapabilities {
-        native_desktop: info.is_none_or(|i| i.has_capability("glass")),
-        jupyter: info.is_none_or(|i| i.has_capability("jupyter")),
-        focus_desktop: info.is_none_or(|i| {
-            i.has_capability("glass_focus") || i.has_capability("glass_stream")
-        }),
-        gpu: info.is_none_or(|i| i.has_capability("gpu_auto")),
+        native_desktop: info.is_none_or(|i| i.capabilities.native_glass),
+        jupyter: info.is_none_or(|i| i.capabilities.jupyter_first) || jupyter.is_some(),
+        focus_desktop: info.is_some_and(|i| i.capabilities.glass_focus),
+        gpu: info.is_none_or(|i| i.capabilities.gpu_acceleration),
         byte_progress: true,
         diagnostics: true,
         screenshot: true,
     };
 
-    let gpu = parse_gpu_outcome(spec, result);
+    let gpu = parse_gpu_outcome(spec, parsed_result.as_ref(), info);
 
     RunningSession {
         vm_or_container_id: vm_id,
@@ -820,12 +1030,27 @@ fn parse_running_session(
     }
 }
 
-fn parse_jupyter_endpoint(jup: &serde_json::Value) -> Option<JupyterEndpoint> {
-    let raw_url = jup.get("url")?.as_str()?;
-    let raw_token = jup.get("token").and_then(|v| v.as_str()).unwrap_or("");
-    let auth_url = SecretToken::new(raw_url).ok()?;
-    let token = SecretToken::new(if raw_token.is_empty() { "session" } else { raw_token }).ok()?;
-    let base_url = strip_query_and_fragment(raw_url).unwrap_or_else(|| raw_url.to_owned());
+/// Builds a `JupyterEndpoint` from OpenAPI `VMResult.jupyter { url, token }`, ensuring `auth_url`
+/// carries `?token=<token>` when `url` does not already include it, while `base_url` is stripped.
+fn parse_jupyter_endpoint(jup: &VmJupyterResult) -> Option<JupyterEndpoint> {
+    let mut parsed = Url::parse(&jup.url).ok()?;
+    let base_url = strip_query_and_fragment(&jup.url)?;
+
+    let has_token = parsed
+        .query_pairs()
+        .any(|(k, v)| k.eq_ignore_ascii_case("token") && !v.is_empty());
+    if !has_token && !jup.token.is_empty() {
+        parsed.query_pairs_mut().append_pair("token", &jup.token);
+    }
+
+    let auth_url = SecretToken::new(parsed.as_str()).ok()?;
+    let token = SecretToken::new(if jup.token.is_empty() {
+        "session"
+    } else {
+        &jup.token
+    })
+    .ok()?;
+
     Some(JupyterEndpoint {
         base_url,
         auth_url,
@@ -842,31 +1067,21 @@ fn strip_query_and_fragment(raw: &str) -> Option<String> {
     Some(parsed.into())
 }
 
-fn parse_gpu_outcome(spec: &LaunchSpec, result: Option<&serde_json::Value>) -> GpuOutcome {
+fn parse_gpu_outcome(
+    spec: &LaunchSpec,
+    result: Option<&VmResult>,
+    info: Option<&InfoResponse>,
+) -> GpuOutcome {
     if spec.resources.gpu == GpuChoice::Off {
         return GpuOutcome::SoftwareRequested;
     }
-    if let Some(gpu_obj) = result.and_then(|r| r.get("gpu")) {
-        let mode = gpu_obj.get("mode").and_then(|v| v.as_str()).unwrap_or("");
-        match mode {
-            "hardware" => {
-                let renderer = gpu_obj
-                    .get("renderer")
-                    .and_then(|v| v.as_str())
-                    .map(ToOwned::to_owned);
-                return GpuOutcome::HardwareAccelerated { renderer };
-            }
-            "software_fallback" => {
-                let reason = gpu_obj
-                    .get("reason")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("Host GPU unavailable")
-                    .to_owned();
-                return GpuOutcome::SoftwareFallback { reason };
-            }
-            "software" => return GpuOutcome::SoftwareRequested,
-            _ => {}
-        }
+    if let Some(fallback) = result.and_then(|r| r.gpu_fallback.as_ref()) {
+        return GpuOutcome::SoftwareFallback {
+            reason: fallback.message.clone(),
+        };
+    }
+    if info.is_some_and(|i| !i.capabilities.gpu_acceleration) {
+        return GpuOutcome::SoftwareRequested;
     }
     GpuOutcome::HardwareAccelerated { renderer: None }
 }
@@ -884,8 +1099,40 @@ mod tests {
     }
 
     #[test]
+    fn parse_jupyter_endpoint_appends_missing_token_to_auth_url_only() {
+        let jup = VmJupyterResult {
+            url: "http://127.0.0.1:18888/lab".into(),
+            token: "abc123".into(),
+        };
+        let ep = parse_jupyter_endpoint(&jup).unwrap();
+        assert_eq!(ep.base_url, "http://127.0.0.1:18888/lab");
+        assert_eq!(ep.auth_url.expose(), "http://127.0.0.1:18888/lab?token=abc123");
+    }
+
+    #[test]
     fn default_cache_dir_is_always_absolute() {
         let dir = default_ndappx_cache_dir();
-        assert!(dir.is_absolute(), "cache dir must be absolute: {dir:?}");
+        assert!(dir.is_absolute(), "data dir must be absolute: {dir:?}");
+    }
+
+    #[test]
+    fn validate_guest_env_rejects_reserved_prefixes_and_bad_names() {
+        let mut bad = BTreeMap::new();
+        bad.insert("CCX3_INTERNAL".into(), "1".into());
+        assert!(validate_guest_env(&bad).is_err());
+
+        let mut bad2 = BTreeMap::new();
+        bad2.insert("1BAD".into(), "x".into());
+        assert!(validate_guest_env(&bad2).is_err());
+
+        let mut ok = BTreeMap::new();
+        ok.insert("MY_VAR_1".into(), "hello".into());
+        assert!(validate_guest_env(&ok).is_ok());
+    }
+
+    #[test]
+    fn allocate_loopback_port_is_at_least_1024() {
+        let port = allocate_loopback_jupyter_port().unwrap();
+        assert!(port >= 1024);
     }
 }

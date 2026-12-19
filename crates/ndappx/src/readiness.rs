@@ -1,4 +1,7 @@
 use std::io::Read;
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
 
 use sciget_core::SecretToken;
 use serde::Deserialize;
@@ -6,9 +9,12 @@ use thiserror::Error;
 use url::Url;
 
 pub const MAX_READY_LINE_BYTES: usize = 16 * 1024;
+pub const DEFAULT_READY_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum ReadyError {
+    #[error("timed out after {0:?} waiting for NeurodeskAppX ready record")]
+    Timeout(Duration),
     #[error("ready record exceeded {MAX_READY_LINE_BYTES} bytes")]
     TooLarge,
     #[error("child closed stdout before emitting a ready record")]
@@ -75,6 +81,29 @@ pub fn read_ready_from_stream<R: Read>(
     }
     let line = std::str::from_utf8(&buf).map_err(|e| ReadyError::InvalidJson(e.to_string()))?;
     parse_ready_line(line.trim_end_matches('\r'), expected_pid)
+}
+
+/// Reads a readiness record from `reader` on a helper thread with a strict deadline so a
+/// stalled sidecar cannot hang the caller indefinitely.
+pub fn read_ready_from_stream_timeout<R: Read + Send + 'static>(
+    reader: R,
+    expected_pid: Option<u32>,
+    timeout: Duration,
+) -> Result<ReadyConnection, ReadyError> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    thread::Builder::new()
+        .name("ndappx-ready".into())
+        .spawn(move || {
+            let res = read_ready_from_stream(reader, expected_pid);
+            let _ = tx.send(res);
+        })
+        .map_err(|e| ReadyError::Io(e.to_string()))?;
+
+    match rx.recv_timeout(timeout) {
+        Ok(res) => res,
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(ReadyError::Timeout(timeout)),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(ReadyError::UnexpectedEof),
+    }
 }
 
 /// Validates a parsed readiness line strictly against `docs/headless.md`.
