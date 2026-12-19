@@ -4,11 +4,14 @@
 //! directly into a Rune RGBA8 pixel buffer inside `sciget-app-v2`, eliminating
 //! the second OS process window and macOS Dock icon.
 
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 
 use thiserror::Error;
 
+use crate::readiness::ReadyConnection;
+
+pub const GLASS_STREAM_PROTOCOL: &str = "ndappx-glass-v1";
 pub const GLASS_STREAM_MAGIC: [u8; 4] = *b"NDGL";
 pub const GLASS_STREAM_VERSION: u8 = 1;
 pub const MAX_GLASS_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
@@ -406,24 +409,61 @@ pub fn decode_input_event(msg_type: u8, p: &[u8]) -> Result<GlassInputEvent, Gla
 /// Loopback TCP client implementing `GlassBridge` over an upgraded `ndappx-glass-v1` stream.
 #[derive(Debug)]
 pub struct TcpGlassClient {
-    stream: TcpStream,
+    reader: BufReader<TcpStream>,
+    writer: TcpStream,
 }
 
 impl TcpGlassClient {
-    pub fn from_upgraded_stream(stream: TcpStream) -> Self {
-        Self { stream }
+    /// Performs the authenticated `POST /v1/vms/{vm_id}/glass/stream` HTTP/1.1 Upgrade
+    /// handshake against `NeurodeskAppX --headless` (`neurodesk/crumblecracker#293`).
+    pub fn connect(conn: &ReadyConnection, vm_id: &str) -> Result<Self, GlassBridgeError> {
+        let mut stream = TcpStream::connect(("127.0.0.1", conn.port))?;
+        let req = format!(
+            "POST /v1/vms/{vm_id}/glass/stream HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nConnection: Upgrade\r\nUpgrade: {GLASS_STREAM_PROTOCOL}\r\n\r\n",
+            conn.host_header,
+            conn.token.expose()
+        );
+        stream.write_all(req.as_bytes())?;
+        stream.flush()?;
+
+        let writer = stream.try_clone()?;
+        let mut reader = BufReader::new(stream);
+        let mut status_line = String::new();
+        reader.read_line(&mut status_line)?;
+        if !status_line.contains("101") {
+            return Err(GlassBridgeError::InvalidHeader(format!(
+                "expected HTTP 101 Switching Protocols, got '{}'",
+                status_line.trim()
+            )));
+        }
+        loop {
+            let mut hdr = String::new();
+            let n = reader.read_line(&mut hdr)?;
+            if n == 0 || hdr == "\r\n" || hdr == "\n" {
+                break;
+            }
+        }
+        Ok(Self { reader, writer })
+    }
+
+    pub fn from_upgraded_stream(stream: TcpStream) -> Result<Self, GlassBridgeError> {
+        let writer = stream.try_clone()?;
+        Ok(Self {
+            reader: BufReader::new(stream),
+            writer,
+        })
     }
 }
 
 impl GlassBridge for TcpGlassClient {
     fn recv_message(&mut self) -> Result<GlassServerMessage, GlassBridgeError> {
-        let (msg_type, payload) = read_wire_packet(&mut self.stream)?;
+        let (msg_type, payload) = read_wire_packet(&mut self.reader)?;
         decode_server_message(msg_type, &payload)
     }
 
     fn send_input(&mut self, event: &GlassInputEvent) -> Result<(), GlassBridgeError> {
         let (msg_type, payload) = encode_input_event(event);
-        write_wire_packet(&mut self.stream, msg_type, &payload)
+        write_wire_packet(&mut self.writer, msg_type, &payload)
     }
 }
 
@@ -491,7 +531,7 @@ mod tests {
         });
 
         let stream = TcpStream::connect(addr).unwrap();
-        let mut client = TcpGlassClient::from_upgraded_stream(stream);
+        let mut client = TcpGlassClient::from_upgraded_stream(stream).unwrap();
         let received = client.recv_message().unwrap();
         match received {
             GlassServerMessage::Framebuffer(f) => {
@@ -510,5 +550,62 @@ mod tests {
         client.send_input(&input).unwrap();
         let echoed = server_thread.join().unwrap();
         assert_eq!(echoed, input);
+    }
+
+    #[test]
+    fn http_upgrade_connect_negotiates_ndappx_glass_v1() {
+        use base64::Engine;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use sciget_core::SecretToken;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let token_str = URL_SAFE_NO_PAD.encode([5u8; 32]);
+        let expected_auth = format!("Authorization: Bearer {token_str}");
+        let conn = ReadyConnection {
+            base_url: format!("http://127.0.0.1:{port}"),
+            host_header: format!("127.0.0.1:{port}"),
+            port,
+            pid: std::process::id(),
+            token: SecretToken::parse_ndappx_bearer(&token_str).unwrap(),
+        };
+
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(sock.try_clone().unwrap());
+            let mut lines = Vec::new();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+                lines.push(line.trim().to_owned());
+            }
+            assert_eq!(lines[0], "POST /v1/vms/vm_42/glass/stream HTTP/1.1");
+            assert!(lines.contains(&expected_auth));
+            assert!(lines.contains(&"Upgrade: ndappx-glass-v1".to_owned()));
+
+            sock.write_all(
+                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: ndappx-glass-v1\r\nConnection: Upgrade\r\n\r\n",
+            )
+            .unwrap();
+            let msg = GlassServerMessage::GuestClipboard {
+                generation: 3,
+                text: "upgraded ok".into(),
+            };
+            let (t, p) = encode_server_message(&msg);
+            write_wire_packet(&mut sock, t, &p).unwrap();
+        });
+
+        let mut client = TcpGlassClient::connect(&conn, "vm_42").unwrap();
+        assert_eq!(
+            client.recv_message().unwrap(),
+            GlassServerMessage::GuestClipboard {
+                generation: 3,
+                text: "upgraded ok".into(),
+            }
+        );
+        server.join().unwrap();
     }
 }
