@@ -253,6 +253,24 @@ fn dispatch_get(path: &str, state: &ServerState) -> (u16, String) {
                     r#"{"id":"op_pull_1","state":"succeeded","resource_id":"img_1","result":{"image_id":"img_1"}}"#.to_owned(),
                 );
             }
+            if op_id == "op_vm_1" {
+                if *count == 1 {
+                    return (
+                        200,
+                        r#"{"id":"op_vm_1","state":"running","resource_id":"vm_1","progress":{"phase":"starting_jupyter"}}"#.to_owned(),
+                    );
+                }
+                return (
+                    200,
+                    r#"{"id":"op_vm_1","state":"succeeded","resource_id":"vm_1","result":{"vm_id":"vm_1","gpu":{"mode":"hardware","renderer":"Fake VirGL"},"jupyter":{"url":"http://127.0.0.1:18888/lab?token=fakejup","token":"fakejup"}}}"#.to_owned(),
+                );
+            }
+            if op_id == "op_glass_1" {
+                return (
+                    200,
+                    r#"{"id":"op_glass_1","state":"succeeded","resource_id":"vm_1","result":{"glass_open":true}}"#.to_owned(),
+                );
+            }
             (
                 200,
                 format!(
@@ -275,6 +293,11 @@ fn dispatch_post(path: &str, state: &ServerState) -> (u16, Option<String>, Strin
             202,
             Some("/v1/operations/op_vm_1".to_owned()),
             r#"{"id":"op_vm_1","state":"queued","resource_id":"vm_1"}"#.to_owned(),
+        ),
+        p if p.starts_with("/v1/vms/") && p.ends_with("/glass") => (
+            202,
+            Some("/v1/operations/op_glass_1".to_owned()),
+            r#"{"id":"op_glass_1","state":"queued","resource_id":"vm_1"}"#.to_owned(),
         ),
         "/v1/shutdown" => {
             let n = state.shutdown_attempts.fetch_add(1, Ordering::Relaxed);

@@ -1,41 +1,204 @@
 use rune::tok::{radius, space, type_};
-use rune::{Cx, El, ScrollSpec, col, row, spacer, text};
+use rune::{Cx, El, FileDialogOptions, ScrollSpec, Tx, col, el, row, spacer, text};
 use rune_kit::{Badge, Button, ButtonVariant, Callout, Card, Dialog, Kit, Progress, TextInput};
 use sciget_core::{
-    Availability, BackendKind, DesktopSurfaceState, Event, GpuOutcome, JupyterWindowState,
-    Session, SettingsTab, StopReason, TelemetryConsent, ThemeMode,
+    Availability, BackendKind, CvmfsMode, DesktopSurfaceState, Event, GpuChoice, GpuOutcome,
+    HomeMode, JupyterWindowState, Session, SettingsTab, StopReason, TelemetryConsent, ThemeMode,
 };
 
 use crate::state::{APP_NAME, AppState, Overlay};
 use crate::theme::sciget_kit;
 
-pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
+fn kit_for_state(s: &AppState, cx: &Cx<AppState>) -> Kit {
     let dark = match s.settings.theme {
         ThemeMode::System => cx.system_dark(),
         ThemeMode::Light => false,
         ThemeMode::Dark => true,
     };
-    let k = sciget_kit(dark);
+    sciget_kit(dark)
+}
+
+pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
+    let k = kit_for_state(s, cx);
     let mut layer: Vec<El> = Vec::new();
+
+    let mut content_col = col()
+        .grow(1.0)
+        .min_h(0.0)
+        .w_full()
+        .padding(20.0)
+        .gap(12.0)
+        .scroll(ScrollSpec::default());
+
+    if let Some(ref notice) = s.status_notice {
+        content_col = content_col.child(
+            row()
+                .key("status-notice-bar")
+                .w_full()
+                .center_y()
+                .px(12.0)
+                .py(8.0)
+                .radius(radius::SM)
+                .fill(k.c.layer_01)
+                .border(1.0, k.c.border_base)
+                .child(text(notice).font(k.ty.text_small).color(k.c.text_base))
+                .child(spacer())
+                .child(
+                    Button::new("Dismiss")
+                        .variant(ButtonVariant::Ghost)
+                        .on_press(|st: &mut AppState| st.status_notice = None)
+                        .build(&k)
+                        .key("btn-dismiss-notice"),
+                ),
+        );
+    }
+
+    content_col = content_col.child(main_content(s, &k));
 
     let body = col()
         .w_full()
         .h_full()
         .fill(k.c.page)
         .child(top_bar(s, &k))
-        .child(
-            col()
-                .grow(1.0)
-                .min_h(0.0)
-                .w_full()
-                .padding(20.0)
-                .scroll(ScrollSpec::default())
-                .child(main_content(s, &k)),
-        );
+        .child(content_col);
 
     render_overlay(s, &k, &mut layer);
 
     rune_kit::root(body, layer)
+}
+
+/// Secondary Rune window hosting the live in-app JupyterLab webview (`El::native_view` + `wry`)
+/// underneath a thin native Sciget toolbar.
+pub fn jupyter_window_view(s: &AppState, cx: &mut Cx<AppState>) -> El {
+    let k = kit_for_state(s, cx);
+
+    let supports_desktop = match &s.session {
+        Session::Running { running, .. } => running.capabilities.native_desktop,
+        _ => false,
+    };
+    let app_title = s
+        .jupyter_host
+        .app_title()
+        .or_else(|| s.session.spec().map(|sp| sp.app_title.clone()))
+        .unwrap_or_else(|| "JupyterLab".into());
+    let display_url = s
+        .sanitized_jupyter_url()
+        .unwrap_or_else(|| "No active JupyterLab endpoint".into());
+
+    let mut toolbar = row()
+        .key("jupyter-top-bar")
+        .w_full()
+        .h(46.0)
+        .px(12.0)
+        .gap(space::S2)
+        .center_y()
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_base)
+        .child(
+            text(format!("{app_title} — JupyterLab"))
+                .key("jupyter-title")
+                .font(type_::BODY)
+                .color(k.c.text_base),
+        )
+        .child(
+            Badge::new(&display_url)
+                .build(&k)
+                .key("jupyter-display-url"),
+        )
+        .child(spacer());
+
+    if supports_desktop {
+        toolbar = toolbar.child(
+            Button::new("Open Desktop")
+                .variant(ButtonVariant::Contrast)
+                .on_press(|st: &mut AppState, tx: &mut Tx| {
+                    st.dispatch_with_tx(Event::OpenDesktopRequested, tx);
+                })
+                .build(&k)
+                .key("btn-jupyter-open-desktop"),
+        );
+    }
+
+    let copy_url_value = s.sanitized_jupyter_url();
+    toolbar = toolbar
+        .child(
+            Button::new("Reload")
+                .variant(ButtonVariant::Neutral)
+                .on_press(|st: &mut AppState| {
+                    st.jupyter_host.reload();
+                    st.push_log("Reloaded in-app JupyterLab view");
+                })
+                .build(&k)
+                .key("btn-jupyter-reload"),
+        )
+        .child(
+            Button::new("Copy URL")
+                .variant(ButtonVariant::Ghost)
+                .on_press(move |st: &mut AppState, tx: &mut Tx| {
+                    if let Some(ref url) = copy_url_value {
+                        tx.copy(url.clone());
+                        st.status_notice = Some("Copied JupyterLab URL (token stripped)".into());
+                    }
+                })
+                .build(&k)
+                .key("btn-jupyter-copy-url"),
+        )
+        .child(
+            Button::new("Diagnostics")
+                .variant(ButtonVariant::Ghost)
+                .on_press(|st: &mut AppState, tx: &mut Tx| {
+                    st.diagnostics_open = !st.diagnostics_open;
+                    tx.focus_window("main");
+                })
+                .build(&k)
+                .key("btn-jupyter-diagnostics"),
+        )
+        .child(
+            Button::new("Stop")
+                .variant(ButtonVariant::Danger)
+                .on_press(|st: &mut AppState, tx: &mut Tx| {
+                    st.overlay = Overlay::ConfirmStop;
+                    tx.focus_window("main");
+                })
+                .build(&k)
+                .key("btn-jupyter-stop"),
+        );
+
+    let host_area = if let Some(err) = s.jupyter_host.last_error() {
+        col()
+            .grow(1.0)
+            .w_full()
+            .padding(20.0)
+            .child(
+                Callout::danger()
+                    .description(format!("In-app webview unavailable: {err}"))
+                    .build(&k)
+                    .key("jupyter-webview-error"),
+            )
+    } else if let Some(nv) = s.jupyter_host.native_view() {
+        el().key("jupyter-native-view")
+            .grow(1.0)
+            .w_full()
+            .min_h(0.0)
+            .native_view(&nv)
+    } else {
+        col()
+            .grow(1.0)
+            .w_full()
+            .padding(24.0)
+            .child(
+                text("Waiting for JupyterLab session…")
+                    .font(type_::BODY)
+                    .color(k.c.text_muted),
+            )
+    };
+
+    col()
+        .w_full()
+        .h_full()
+        .fill(k.c.page)
+        .child(toolbar)
+        .child(host_area)
 }
 
 fn top_bar(s: &AppState, k: &Kit) -> El {
@@ -43,7 +206,10 @@ fn top_bar(s: &AppState, k: &Kit) -> El {
     let engine_label = match engine_avail {
         Availability::Ready => format!("Run on: {}", s.settings.default_backend.label()),
         Availability::Blocked { .. } => {
-            format!("Run on: {} (setup needed)", s.settings.default_backend.label())
+            format!(
+                "Run on: {} (setup needed)",
+                s.settings.default_backend.label()
+            )
         }
     };
 
@@ -234,7 +400,9 @@ fn catalog_view(s: &AppState, k: &Kit) -> El {
                 actions = actions.child(
                     Button::new("Launch")
                         .variant(ButtonVariant::Contrast)
-                        .on_press(move |st: &mut AppState| st.launch_entry(&id_launch))
+                        .on_press(move |st: &mut AppState, tx: &mut Tx| {
+                            st.launch_entry_with_tx(&id_launch, tx);
+                        })
                         .build(k)
                         .key(format!("launch-{}", entry.id)),
                 );
@@ -344,7 +512,9 @@ fn progress_view(
             .child(
                 Button::new("Cancel")
                     .variant(ButtonVariant::Neutral)
-                    .on_press(|st: &mut AppState| st.dispatch(Event::CancelRequested))
+                    .on_press(|st: &mut AppState, tx: &mut Tx| {
+                        st.dispatch_with_tx(Event::CancelRequested, tx);
+                    })
                     .build(k)
                     .key("btn-cancel-session"),
             )
@@ -394,7 +564,9 @@ fn running_view(
         actions = actions.child(
             Button::new(label)
                 .variant(ButtonVariant::Contrast)
-                .on_press(|st: &mut AppState| st.dispatch(Event::OpenDesktopRequested))
+                .on_press(|st: &mut AppState, tx: &mut Tx| {
+                    st.dispatch_with_tx(Event::OpenDesktopRequested, tx);
+                })
                 .build(k)
                 .key("btn-open-desktop"),
         );
@@ -412,7 +584,9 @@ fn running_view(
                 } else {
                     ButtonVariant::Contrast
                 })
-                .on_press(|st: &mut AppState| st.dispatch(Event::OpenJupyterWindowRequested))
+                .on_press(|st: &mut AppState, tx: &mut Tx| {
+                    st.dispatch_with_tx(Event::OpenJupyterWindowRequested, tx);
+                })
                 .build(k)
                 .key("btn-open-jupyter"),
         );
@@ -477,23 +651,122 @@ fn running_view(
         );
 
     if s.diagnostics_open {
-        content = content.child(
-            Callout::info()
-                .description(format!(
-                    "Session ID: {} • Native desktop: {} • In-app Jupyter: {}",
-                    running.vm_or_container_id,
-                    running.capabilities.native_desktop,
-                    running.capabilities.jupyter
-                ))
-                .build(k)
-                .key("diagnostics-drawer"),
-        );
+        content = content.child(diagnostics_drawer(s, k, running));
     }
 
     Card::new()
         .child(content)
         .build(k)
         .key("running-session-card")
+}
+
+fn diagnostics_drawer(
+    s: &AppState,
+    k: &Kit,
+    running: &sciget_core::RunningSession,
+) -> El {
+    let diag = s.backend_diagnostics();
+    let jup_url = s
+        .sanitized_jupyter_url()
+        .unwrap_or_else(|| "Unavailable".into());
+    let log_path = diag
+        .log_file_path
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "In-memory session log".into());
+
+    let mut drawer = col()
+        .key("diagnostics-drawer")
+        .w_full()
+        .padding(space::S3)
+        .radius(radius::SM)
+        .fill(k.c.bg_base)
+        .border(1.0, k.c.border_base)
+        .gap(space::S2)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(space::S2)
+                .child(
+                    text("Session Diagnostics")
+                        .font(type_::BODY)
+                        .color(k.c.text_base),
+                )
+                .child(spacer())
+                .child(
+                    Button::new("Copy Report")
+                        .variant(ButtonVariant::Neutral)
+                        .on_press(|st: &mut AppState, tx: &mut Tx| {
+                            let report = st.redacted_diagnostics_report();
+                            tx.copy(report);
+                            st.status_notice = Some("Copied redacted diagnostics report".into());
+                        })
+                        .build(k)
+                        .key("btn-diagnostics-copy-report"),
+                )
+                .child(
+                    Button::new(if s.diagnostics_show_logs {
+                        "Hide Log Tail"
+                    } else {
+                        "Show Log Tail"
+                    })
+                    .variant(ButtonVariant::Ghost)
+                    .on_press(|st: &mut AppState| {
+                        st.diagnostics_show_logs = !st.diagnostics_show_logs;
+                    })
+                    .build(k)
+                    .key("btn-diagnostics-toggle-logs"),
+                )
+                .child(
+                    Button::new("Close")
+                        .variant(ButtonVariant::Ghost)
+                        .on_press(|st: &mut AppState| st.diagnostics_open = false)
+                        .build(k)
+                        .key("btn-diagnostics-close"),
+                ),
+        )
+        .child(
+            text(format!(
+                "Session ID: {} • Native desktop: {} • In-app Jupyter: {} ({:?})",
+                running.vm_or_container_id,
+                running.capabilities.native_desktop,
+                running.capabilities.jupyter,
+                s.jupyter_host.strategy()
+            ))
+            .font(k.ty.text_small)
+            .color(k.c.text_muted),
+        )
+        .child(
+            text(format!(
+                "Jupyter URL (redacted): {jup_url} • Log file: {log_path}"
+            ))
+            .font(k.ty.text_small)
+            .color(k.c.text_muted),
+        );
+
+    if s.diagnostics_show_logs {
+        let mut logs = col()
+            .key("diagnostics-log-tail")
+            .w_full()
+            .padding(space::S2)
+            .radius(radius::SM)
+            .fill(k.c.layer_01)
+            .gap(space::S1);
+        for line in s.log_lines.iter().rev().take(8).rev() {
+            logs = logs.child(text(line).font(k.ty.text_small).color(k.c.text_muted));
+        }
+        for line in diag.stderr_tail.iter().rev().take(6).rev() {
+            logs = logs.child(
+                text(format!("[ndappx] {line}"))
+                    .font(k.ty.text_small)
+                    .color(k.c.text_muted),
+            );
+        }
+        drawer = drawer.child(logs);
+    }
+
+    drawer
 }
 
 fn failed_view(
@@ -507,13 +780,16 @@ fn failed_view(
         buttons = buttons.child(
             Button::new("Retry")
                 .variant(ButtonVariant::Contrast)
-                .on_press(|st: &mut AppState| {
+                .on_press(|st: &mut AppState, tx: &mut Tx| {
                     let next = st.next_attempt;
                     st.next_attempt = next.next();
-                    st.dispatch(Event::RetryRequested {
-                        attempt: next,
-                        force_software_gpu: false,
-                    });
+                    st.dispatch_with_tx(
+                        Event::RetryRequested {
+                            attempt: next,
+                            force_software_gpu: false,
+                        },
+                        tx,
+                    );
                 })
                 .build(k)
                 .key("btn-retry-session"),
@@ -523,13 +799,16 @@ fn failed_view(
         buttons = buttons.child(
             Button::new("Try Software Rendering")
                 .variant(ButtonVariant::Neutral)
-                .on_press(|st: &mut AppState| {
+                .on_press(|st: &mut AppState, tx: &mut Tx| {
                     let next = st.next_attempt;
                     st.next_attempt = next.next();
-                    st.dispatch(Event::RetryRequested {
-                        attempt: next,
-                        force_software_gpu: true,
-                    });
+                    st.dispatch_with_tx(
+                        Event::RetryRequested {
+                            attempt: next,
+                            force_software_gpu: true,
+                        },
+                        tx,
+                    );
                 })
                 .build(k)
                 .key("btn-retry-software"),
@@ -538,7 +817,9 @@ fn failed_view(
     buttons = buttons.child(
         Button::new("Back to Catalog")
             .variant(ButtonVariant::Ghost)
-            .on_press(|st: &mut AppState| st.dispatch(Event::DismissFailure))
+            .on_press(|st: &mut AppState, tx: &mut Tx| {
+                st.dispatch_with_tx(Event::DismissFailure, tx);
+            })
             .build(k)
             .key("btn-dismiss-failure"),
     );
@@ -612,6 +893,7 @@ fn render_overlay(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 "overlay-engine-picker",
                 "Select Execution Backend",
                 rows,
+                540.0,
                 true,
             );
         }
@@ -630,45 +912,37 @@ fn render_overlay(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                         .key(format!("settings-tab-{tab:?}")),
                 );
             }
-            let body = col()
-                .gap(space::S3)
-                .child(tabs)
-                .child(
-                    text(format!(
-                        "Active tab: {} • Backend: {} • Storage: {}",
-                        active_tab.label(),
-                        s.settings.default_backend.label(),
-                        s.settings.storage_directory
-                    ))
-                    .font(type_::BODY)
-                    .color(k.c.text_muted),
-                );
-            overlay_shell(k, layer, "overlay-settings", "Settings", body, true);
+
+            let tab_body = settings_tab_content(s, k, active_tab);
+            let body = col().gap(space::S3).child(tabs).child(tab_body);
+            overlay_shell(k, layer, "overlay-settings", "Settings", body, 620.0, true);
         }
         Overlay::RemoteConnect => {
-            let body = col()
-                .gap(space::S3)
-                .child(
-                    TextInput::new(&s.remote_url_edit)
-                        .label("Remote server URL")
-                        .placeholder("https://play.neurodesk.org/")
-                        .on_edit(|st: &mut AppState| &mut st.remote_url_edit)
-                        .build(k)
-                        .key("remote-url-input"),
-                )
-                .child(
-                    Button::new("Open in App Window")
-                        .variant(ButtonVariant::Contrast)
-                        .on_press(|st: &mut AppState| st.overlay = Overlay::None)
-                        .build(k)
-                        .key("btn-connect-remote"),
-                );
+            let mut body = col().gap(space::S3).child(
+                TextInput::new(&s.remote_url_edit)
+                    .label("Remote server URL")
+                    .placeholder("https://play.neurodesk.org/")
+                    .on_edit(|st: &mut AppState| &mut st.remote_url_edit)
+                    .build(k)
+                    .key("remote-url-input"),
+            );
+            if let Some(ref err) = s.remote_error {
+                body = body.child(Callout::danger().description(err).build(k));
+            }
+            body = body.child(
+                Button::new("Open in App Window")
+                    .variant(ButtonVariant::Contrast)
+                    .on_press(|st: &mut AppState, tx: &mut Tx| st.connect_remote_with_tx(tx))
+                    .build(k)
+                    .key("btn-connect-remote"),
+            );
             overlay_shell(
                 k,
                 layer,
                 "overlay-remote",
                 "Connect to Remote Server",
                 body,
+                540.0,
                 true,
             );
         }
@@ -708,6 +982,7 @@ fn render_overlay(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 "overlay-consent",
                 "Privacy & Telemetry",
                 body,
+                540.0,
                 false,
             );
         }
@@ -724,7 +999,7 @@ fn render_overlay(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                         .font(k.ty.text_small)
                         .color(k.c.text_muted),
                 );
-            overlay_shell(k, layer, "overlay-about", "About Sciget", body, true);
+            overlay_shell(k, layer, "overlay-about", "About Sciget", body, 540.0, true);
         }
         Overlay::ConfirmStop => {
             let body = row()
@@ -739,9 +1014,9 @@ fn render_overlay(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 .child(
                     Button::new("Stop Session")
                         .variant(ButtonVariant::Danger)
-                        .on_press(|st: &mut AppState| {
+                        .on_press(|st: &mut AppState, tx: &mut Tx| {
                             st.overlay = Overlay::None;
-                            st.dispatch(Event::StopRequested(StopReason::UserStop));
+                            st.dispatch_with_tx(Event::StopRequested(StopReason::UserStop), tx);
                         })
                         .build(k)
                         .key("btn-confirm-stop-ok"),
@@ -752,6 +1027,7 @@ fn render_overlay(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 "overlay-confirm-stop",
                 "Stop Running Session?",
                 body,
+                540.0,
                 true,
             );
         }
@@ -761,16 +1037,19 @@ fn render_overlay(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 .child(
                     Button::new("Keep Running")
                         .variant(ButtonVariant::Neutral)
-                        .on_press(|st: &mut AppState| st.overlay = Overlay::None)
+                        .on_press(|st: &mut AppState, tx: &mut Tx| {
+                            st.overlay = Overlay::None;
+                            tx.cancel_quit();
+                        })
                         .build(k)
                         .key("btn-confirm-quit-cancel"),
                 )
                 .child(
                     Button::new("Stop Session & Quit")
                         .variant(ButtonVariant::Danger)
-                        .on_press(|st: &mut AppState| {
+                        .on_press(|st: &mut AppState, tx: &mut Tx| {
                             st.overlay = Overlay::None;
-                            st.dispatch(Event::StopRequested(StopReason::AppQuit));
+                            st.dispatch_with_tx(Event::StopRequested(StopReason::AppQuit), tx);
                         })
                         .build(k)
                         .key("btn-confirm-quit-ok"),
@@ -781,10 +1060,426 @@ fn render_overlay(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 "overlay-confirm-quit",
                 "Quit While Session Is Active?",
                 body,
+                540.0,
                 false,
             );
         }
     }
+}
+
+fn settings_tab_content(s: &AppState, k: &Kit, tab: SettingsTab) -> El {
+    match tab {
+        SettingsTab::General => {
+            let theme_row = row()
+                .w_full()
+                .center_y()
+                .gap(space::S2)
+                .child(text("Appearance").font(type_::BODY).color(k.c.text_base))
+                .child(spacer())
+                .child(theme_button(s, k, ThemeMode::System, "System", "btn-theme-system"))
+                .child(theme_button(s, k, ThemeMode::Light, "Light", "btn-theme-light"))
+                .child(theme_button(s, k, ThemeMode::Dark, "Dark", "btn-theme-dark"));
+
+            let tray_row = row()
+                .w_full()
+                .center_y()
+                .gap(space::S2)
+                .child(
+                    text("Keep running in tray when window closes")
+                        .font(type_::BODY)
+                        .color(k.c.text_base),
+                )
+                .child(spacer())
+                .child(
+                    Button::new(if s.settings.keep_running_in_tray {
+                        "Enabled"
+                    } else {
+                        "Disabled"
+                    })
+                    .variant(if s.settings.keep_running_in_tray {
+                        ButtonVariant::Contrast
+                    } else {
+                        ButtonVariant::Neutral
+                    })
+                    .on_press(|st: &mut AppState| {
+                        st.settings.keep_running_in_tray = !st.settings.keep_running_in_tray;
+                    })
+                    .build(k)
+                    .key("btn-settings-toggle-tray"),
+                );
+
+            let backend_row = row()
+                .w_full()
+                .center_y()
+                .gap(space::S2)
+                .child(
+                    text("Default execution backend")
+                        .font(type_::BODY)
+                        .color(k.c.text_base),
+                )
+                .child(spacer())
+                .child(backend_button(s, k, BackendKind::BuiltinVm))
+                .child(backend_button(s, k, BackendKind::Docker))
+                .child(backend_button(s, k, BackendKind::Podman));
+
+            col()
+                .w_full()
+                .gap(space::S3)
+                .child(theme_row)
+                .child(backend_row)
+                .child(tray_row)
+        }
+
+        SettingsTab::Resources => {
+            let cpu_row = row()
+                .w_full()
+                .center_y()
+                .gap(space::S2)
+                .child(
+                    text(format!("CPU Cores: {}", s.settings.resources.cpus))
+                        .key("settings-cpu-value")
+                        .font(type_::BODY)
+                        .color(k.c.text_base),
+                )
+                .child(spacer())
+                .child(
+                    Button::new("−")
+                        .variant(ButtonVariant::Neutral)
+                        .on_press(|st: &mut AppState| st.adjust_cpus(-1))
+                        .build(k)
+                        .key("btn-settings-cpu-dec"),
+                )
+                .child(
+                    Button::new("+")
+                        .variant(ButtonVariant::Neutral)
+                        .on_press(|st: &mut AppState| st.adjust_cpus(1))
+                        .build(k)
+                        .key("btn-settings-cpu-inc"),
+                );
+
+            let ram_gib = s.settings.resources.memory_mib as f32 / 1024.0;
+            let ram_row = row()
+                .w_full()
+                .center_y()
+                .gap(space::S2)
+                .child(
+                    text(format!(
+                        "Memory: {:.0} GiB ({} MiB)",
+                        ram_gib, s.settings.resources.memory_mib
+                    ))
+                    .key("settings-ram-value")
+                    .font(type_::BODY)
+                    .color(k.c.text_base),
+                )
+                .child(spacer())
+                .child(
+                    Button::new("−1 GiB")
+                        .variant(ButtonVariant::Neutral)
+                        .on_press(|st: &mut AppState| st.adjust_memory_mib(-1024))
+                        .build(k)
+                        .key("btn-settings-ram-dec"),
+                )
+                .child(
+                    Button::new("+1 GiB")
+                        .variant(ButtonVariant::Neutral)
+                        .on_press(|st: &mut AppState| st.adjust_memory_mib(1024))
+                        .build(k)
+                        .key("btn-settings-ram-inc"),
+                );
+
+            let gpu_row = row()
+                .w_full()
+                .center_y()
+                .gap(space::S2)
+                .child(
+                    text("GPU Acceleration")
+                        .font(type_::BODY)
+                        .color(k.c.text_base),
+                )
+                .child(spacer())
+                .child(gpu_button(s, k, GpuChoice::Auto, "Auto", "btn-settings-gpu-auto"))
+                .child(gpu_button(s, k, GpuChoice::On, "On", "btn-settings-gpu-on"))
+                .child(gpu_button(s, k, GpuChoice::Off, "Off", "btn-settings-gpu-off"));
+
+            col()
+                .w_full()
+                .gap(space::S3)
+                .child(cpu_row)
+                .child(ram_row)
+                .child(gpu_row)
+                .child(
+                    text("Resource changes apply to the next launched VM session.")
+                        .font(k.ty.text_small)
+                        .color(k.c.text_muted),
+                )
+        }
+
+        SettingsTab::Storage => {
+            let folder_row = row()
+                .w_full()
+                .center_y()
+                .gap(space::S2)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .gap(space::S1)
+                        .child(
+                            text("Neurodesktop Storage Directory")
+                                .font(type_::BODY)
+                                .color(k.c.text_base),
+                        )
+                        .child(
+                            text(&s.settings.storage_directory)
+                                .key("settings-storage-path")
+                                .font(k.ty.text_small)
+                                .color(k.c.text_muted),
+                        ),
+                )
+                .child(
+                    Button::new("Choose Folder…")
+                        .variant(ButtonVariant::Contrast)
+                        .on_press(|_st: &mut AppState, tx: &mut Tx| {
+                            let options = FileDialogOptions {
+                                title: "Select Neurodesktop Storage Directory".into(),
+                                ..Default::default()
+                            };
+                            tx.open_folder(options, |state: &mut AppState, result, _| {
+                                if let Ok(Some(path)) = result {
+                                    state.set_storage_directory(
+                                        path.to_string_lossy().into_owned(),
+                                    );
+                                }
+                            });
+                        })
+                        .build(k)
+                        .key("btn-settings-browse-storage"),
+                )
+                .child(
+                    Button::new("Reset")
+                        .variant(ButtonVariant::Ghost)
+                        .on_press(|st: &mut AppState| st.reset_storage_directory())
+                        .build(k)
+                        .key("btn-settings-reset-storage"),
+                );
+
+            let home_row = row()
+                .w_full()
+                .center_y()
+                .gap(space::S2)
+                .child(text("Home Directory").font(type_::BODY).color(k.c.text_base))
+                .child(spacer())
+                .child(
+                    Button::new("Persistent")
+                        .variant(if s.settings.home_mode == HomeMode::Persistent {
+                            ButtonVariant::Contrast
+                        } else {
+                            ButtonVariant::Neutral
+                        })
+                        .on_press(|st: &mut AppState| st.settings.home_mode = HomeMode::Persistent)
+                        .build(k)
+                        .key("btn-settings-home-persistent"),
+                )
+                .child(
+                    Button::new("Ephemeral")
+                        .variant(if s.settings.home_mode == HomeMode::Ephemeral {
+                            ButtonVariant::Contrast
+                        } else {
+                            ButtonVariant::Neutral
+                        })
+                        .on_press(|st: &mut AppState| st.settings.home_mode = HomeMode::Ephemeral)
+                        .build(k)
+                        .key("btn-settings-home-ephemeral"),
+                );
+
+            let cvmfs_row = row()
+                .w_full()
+                .center_y()
+                .gap(space::S2)
+                .child(text("CVMFS Mode").font(type_::BODY).color(k.c.text_base))
+                .child(spacer())
+                .child(
+                    Button::new("Stream")
+                        .variant(if s.settings.cvmfs_mode == CvmfsMode::Stream {
+                            ButtonVariant::Contrast
+                        } else {
+                            ButtonVariant::Neutral
+                        })
+                        .on_press(|st: &mut AppState| st.settings.cvmfs_mode = CvmfsMode::Stream)
+                        .build(k)
+                        .key("btn-settings-cvmfs-stream"),
+                )
+                .child(
+                    Button::new("Download")
+                        .variant(if s.settings.cvmfs_mode == CvmfsMode::Download {
+                            ButtonVariant::Contrast
+                        } else {
+                            ButtonVariant::Neutral
+                        })
+                        .on_press(|st: &mut AppState| st.settings.cvmfs_mode = CvmfsMode::Download)
+                        .build(k)
+                        .key("btn-settings-cvmfs-download"),
+                );
+
+            col()
+                .w_full()
+                .gap(space::S3)
+                .child(folder_row)
+                .child(home_row)
+                .child(cvmfs_row)
+        }
+
+        SettingsTab::Privacy => col()
+            .w_full()
+            .gap(space::S3)
+            .child(
+                text("Anonymous usage telemetry never includes URLs, file paths, or session tokens.")
+                    .font(k.ty.text_small)
+                    .color(k.c.text_muted),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(space::S2)
+                    .child(text("Anonymous Telemetry").font(type_::BODY).color(k.c.text_base))
+                    .child(spacer())
+                    .child(
+                        Button::new("Off")
+                            .variant(if s.settings.telemetry_consent == TelemetryConsent::Off {
+                                ButtonVariant::Contrast
+                            } else {
+                                ButtonVariant::Neutral
+                            })
+                            .on_press(|st: &mut AppState| {
+                                st.set_telemetry_consent(TelemetryConsent::Off)
+                            })
+                            .build(k)
+                            .key("btn-settings-telemetry-off"),
+                    )
+                    .child(
+                        Button::new("On")
+                            .variant(if s.settings.telemetry_consent == TelemetryConsent::On {
+                                ButtonVariant::Contrast
+                            } else {
+                                ButtonVariant::Neutral
+                            })
+                            .on_press(|st: &mut AppState| {
+                                st.set_telemetry_consent(TelemetryConsent::On)
+                            })
+                            .build(k)
+                            .key("btn-settings-telemetry-on"),
+                    ),
+            ),
+
+        SettingsTab::Updates => row()
+            .w_full()
+            .center_y()
+            .gap(space::S2)
+            .child(
+                text("Automatically check for signed Sciget updates")
+                    .font(type_::BODY)
+                    .color(k.c.text_base),
+            )
+            .child(spacer())
+            .child(
+                Button::new(if s.settings.auto_check_updates {
+                    "Enabled"
+                } else {
+                    "Disabled"
+                })
+                .variant(if s.settings.auto_check_updates {
+                    ButtonVariant::Contrast
+                } else {
+                    ButtonVariant::Neutral
+                })
+                .on_press(|st: &mut AppState| {
+                    st.settings.auto_check_updates = !st.settings.auto_check_updates;
+                })
+                .build(k)
+                .key("btn-settings-toggle-updates"),
+            ),
+
+        SettingsTab::Advanced => {
+            let diag = s.backend_diagnostics();
+            let bin_label = diag
+                .resolved_binary
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "Not found (set SCIGET_NDAPPX_BIN)".into());
+            col()
+                .w_full()
+                .gap(space::S3)
+                .child(
+                    text(format!("NeurodeskAppX binary: {bin_label}"))
+                        .font(k.ty.text_small)
+                        .color(k.c.text_muted),
+                )
+                .child(
+                    text(format!(
+                        "In-app Jupyter strategy: {:?}",
+                        s.jupyter_host.strategy()
+                    ))
+                    .font(k.ty.text_small)
+                    .color(k.c.text_muted),
+                )
+                .child(
+                    row().gap(space::S2).child(
+                        Button::new("Reset All Settings to Defaults")
+                            .variant(ButtonVariant::Neutral)
+                            .on_press(|st: &mut AppState| st.reset_settings())
+                            .build(k)
+                            .key("btn-settings-reset-all"),
+                    ),
+                )
+        }
+    }
+}
+
+fn theme_button(
+    s: &AppState,
+    k: &Kit,
+    mode: ThemeMode,
+    label: &'static str,
+    key: &'static str,
+) -> El {
+    Button::new(label)
+        .variant(if s.settings.theme == mode {
+            ButtonVariant::Contrast
+        } else {
+            ButtonVariant::Neutral
+        })
+        .on_press(move |st: &mut AppState, tx: &mut Tx| st.set_theme_with_tx(mode, tx))
+        .build(k)
+        .key(key)
+}
+
+fn gpu_button(
+    s: &AppState,
+    k: &Kit,
+    choice: GpuChoice,
+    label: &'static str,
+    key: &'static str,
+) -> El {
+    Button::new(label)
+        .variant(if s.settings.resources.gpu == choice {
+            ButtonVariant::Contrast
+        } else {
+            ButtonVariant::Neutral
+        })
+        .on_press(move |st: &mut AppState| st.set_gpu_choice(choice))
+        .build(k)
+        .key(key)
+}
+
+fn backend_button(s: &AppState, k: &Kit, kind: BackendKind) -> El {
+    Button::new(kind.label())
+        .variant(if s.settings.default_backend == kind {
+            ButtonVariant::Contrast
+        } else {
+            ButtonVariant::Neutral
+        })
+        .on_press(move |st: &mut AppState| st.settings.default_backend = kind)
+        .build(k)
+        .key(format!("btn-settings-backend-{kind:?}"))
 }
 
 fn overlay_shell(
@@ -793,12 +1488,13 @@ fn overlay_shell(
     key: &'static str,
     title: &'static str,
     body: El,
+    width: f32,
     closable: bool,
 ) {
     let mut dlg = if closable {
         Dialog::new(key, title)
             .open(true)
-            .width(540.0)
+            .width(width)
             .fit()
             .body_padded(true)
             .click_outside(true)
@@ -807,7 +1503,7 @@ fn overlay_shell(
     } else {
         Dialog::alert(key, title)
             .open(true)
-            .width(540.0)
+            .width(width)
             .fit()
             .body_padded(true)
             .close_button(false)

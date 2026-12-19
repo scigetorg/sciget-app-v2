@@ -12,6 +12,7 @@ fn t1_supervisor_spawns_fake_child_parses_fragmented_ready_and_shuts_down() {
         executable: bin,
         cache_dir,
         extra_args: Vec::new(),
+        env: Vec::new(),
     })
     .expect("spawn fake-ndappx");
 
@@ -42,6 +43,7 @@ fn t1_supervisor_rejects_relative_cache_dir() {
         executable: bin,
         cache_dir: PathBuf::from("relative/cache"),
         extra_args: Vec::new(),
+        env: Vec::new(),
     })
     .unwrap_err();
     assert!(err.to_string().contains("absolute path"));
