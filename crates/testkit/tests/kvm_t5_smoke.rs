@@ -169,9 +169,42 @@ fn t5_real_kvm_vm_boot_jupyter_screenshot_and_shutdown() {
             ),
             "unexpected glass stream message: {msg:?}"
         );
+        drop(glass);
     }
 
-    sup.shutdown_gracefully(120)
-        .expect("graceful NeurodeskAppX shutdown");
+    // Request graceful shutdown via client first so a 504 ShutdownTimeout can be retried
+    // per docs/headless.md and stderr/log diagnostics are preserved on failure.
+    let mut last_err = None;
+    for attempt in 1..=2 {
+        match client.shutdown(120) {
+            Ok(_) => {
+                last_err = None;
+                break;
+            }
+            Err(sciget_ndappx::ClientError::ShutdownTimeout) if attempt == 1 => {
+                last_err = Some(sciget_ndappx::ClientError::ShutdownTimeout);
+            }
+            Err(err) => {
+                last_err = Some(err);
+                break;
+            }
+        }
+    }
+    if let Some(err) = last_err {
+        let stderr = sup.stderr_tail().join("\n");
+        let log_tail = sup
+            .log_file_path()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .map(|s| {
+                let lines: Vec<&str> = s.lines().collect();
+                lines[lines.len().saturating_sub(40)..].join("\n")
+            })
+            .unwrap_or_default();
+        sup.finish_after_shutdown();
+        panic!(
+            "graceful NeurodeskAppX shutdown failed: {err:?}\n--- stderr ---\n{stderr}\n--- log tail ---\n{log_tail}"
+        );
+    }
+    sup.finish_after_shutdown();
     let _ = std::fs::remove_dir_all(&root);
 }
