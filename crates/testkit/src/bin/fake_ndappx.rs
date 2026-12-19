@@ -10,6 +10,12 @@ fn main() {
         eprintln!("fake-ndappx: simulated early startup failure");
         std::process::exit(2);
     }
+    if scenario_name == "stall_ready" {
+        eprintln!("fake-ndappx: simulating stalled startup before readiness line");
+        let mut sink = Vec::new();
+        let _ = io::stdin().read_to_end(&mut sink);
+        std::process::exit(3);
+    }
 
     let scenario = FakeScenario::from_name(&scenario_name);
     let mut server = FakeNdappxServer::start(scenario);
@@ -30,6 +36,18 @@ fn main() {
     }
     let _ = out.write_all(b"\n");
     let _ = out.flush();
+
+    if scenario == FakeScenario::CrashWhileRunning {
+        // Poll until VM start succeeds, then exit abruptly to test runtime crash detection.
+        for _ in 0..200 {
+            if server.vm_started() {
+                thread::sleep(Duration::from_millis(30));
+                eprintln!("fake-ndappx: simulated crash while VM running");
+                std::process::exit(9);
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
 
     // Block until stdin closes (EOF cleanup) or shutdown stops the server.
     let mut sink = Vec::new();

@@ -1,17 +1,19 @@
-//! Backend adapters, catalog caching, release history, legacy settings import, and telemetry.
+//! Backend adapters, catalog caching, release history, legacy settings import, prefs, and telemetry.
 
 pub mod builtin_vm;
 pub mod catalog_store;
 pub mod container;
 pub mod legacy_import;
 pub mod nfs;
+pub mod prefs;
 pub mod releases;
 pub mod telemetry;
 
 pub use builtin_vm::{
     BuiltinVmAdapter, BuiltinVmConfig, BuiltinVmDiagnostics, NDAPPX_BIN_ENV, NDAPPX_CACHE_DIR_ENV,
     NDAPPX_POLL_MS_ENV, PreflightOutcome, PullOutcome, ShutdownOutcome, StartOutcome,
-    default_ndappx_cache_dir, expand_storage_dir, resolve_ndappx_executable,
+    allocate_loopback_jupyter_port, default_ndappx_cache_dir, expand_storage_dir,
+    resolve_ndappx_executable, validate_guest_env,
 };
 pub use catalog_store::{CatalogSource, CatalogStore, CatalogStoreError, LoadedCatalog};
 pub use container::{
@@ -20,6 +22,9 @@ pub use container::{
 };
 pub use legacy_import::{ImportSummary, import_legacy_electron_settings};
 pub use nfs::{MountEntry, detect_nfs_on_linux, find_mount_for_path, is_nfs_mount, parse_proc_mounts};
+pub use prefs::{
+    default_settings_path, load_settings, load_settings_from, save_settings, save_settings_to,
+};
 pub use releases::{fetch_release_tags, parse_release_tags};
 pub use telemetry::{TelemetryEvent, build_telemetry_event};
 

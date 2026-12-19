@@ -1,4 +1,4 @@
-//! Executes `sciget_core::Effect` variants on worker threads via `rune::task::spawn`
+//! Executes `sciget_core::Effect` variants on dedicated OS worker threads
 //! and feeds resulting `sciget_core::Event`s (and connected Option 5A Glass streams)
 //! back onto the UI thread (`AppHandle::update`) or a test channel sink.
 
@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::Duration;
 
 use rune::AppHandle;
@@ -84,8 +85,8 @@ struct ActiveContainer {
     session_id: String,
 }
 
-/// Executes background backend effects on Rune's worker pool (`rune::task::spawn`)
-/// while tracking the active `AttemptId` so stale/cancelled pollers exit promptly.
+/// Executes background backend effects on dedicated OS worker threads while tracking the
+/// active `AttemptId` so stale/cancelled pollers exit promptly and never emit stale errors.
 pub struct EffectRunner {
     vm: Arc<BuiltinVmAdapter>,
     sink: Arc<dyn EventSink>,
@@ -120,6 +121,7 @@ impl EffectRunner {
     }
 
     pub fn force_drop_supervisor(&self) {
+        self.active_attempt.store(0, Ordering::Release);
         self.vm.force_drop_supervisor();
         if let Some(c) = self
             .active_container
@@ -143,67 +145,83 @@ impl EffectRunner {
                     let attempt = *attempt;
                     let vm = Arc::clone(&self.vm);
                     let sink = Arc::clone(&self.sink);
-                    spawn_worker("sciget-preflight", move || match spec.backend {
-                        BackendKind::BuiltinVm => match vm.preflight() {
-                            PreflightOutcome::Passed { info, backend } => {
-                                let backend_name =
-                                    backend.unwrap_or_else(|| "hypervisor".into());
-                                let ver = info.version.as_deref().unwrap_or("unknown");
-                                let glass_note = if info.has_capability("glass_stream") {
-                                    "integrated Glass stream"
-                                } else {
-                                    "legacy Glass"
-                                };
-                                sink.emit(
-                                    Event::PreflightPassed { attempt },
-                                    Some(format!(
-                                        "Preflight passed: NeurodeskAppX {ver} ({backend_name}, {glass_note})"
-                                    )),
-                                );
-                            }
-                            PreflightOutcome::Failed(error) => {
-                                let line = format!(
-                                    "Preflight failed [{}]: {}",
-                                    error.code, error.message
-                                );
-                                sink.emit(Event::Failed { attempt, error }, Some(line));
-                            }
-                            PreflightOutcome::BackendExited(diagnostic) => {
-                                sink.emit(
-                                    Event::BackendExitedUnexpectedly {
-                                        attempt,
-                                        diagnostic: diagnostic.clone(),
-                                    },
-                                    Some(diagnostic),
-                                );
-                            }
-                        },
-                        BackendKind::Docker | BackendKind::Podman => {
-                            match probe_container_engine(spec.backend) {
-                                Availability::Ready => {
+                    let active = Arc::clone(&self.active_attempt);
+                    spawn_worker("sciget-preflight", move || {
+                        let is_cancelled = || active.load(Ordering::Acquire) != attempt.0;
+                        match spec.backend {
+                            BackendKind::BuiltinVm => match vm.preflight(is_cancelled) {
+                                PreflightOutcome::Passed { info, backend } => {
+                                    if is_cancelled() {
+                                        return;
+                                    }
+                                    let glass_note = if info.capabilities.glass_stream {
+                                        "integrated Glass stream"
+                                    } else {
+                                        "legacy Glass"
+                                    };
                                     sink.emit(
                                         Event::PreflightPassed { attempt },
                                         Some(format!(
-                                            "Preflight passed: {} daemon reachable",
-                                            spec.backend.label()
+                                            "Preflight passed: NeurodeskAppX {} ({backend}, {glass_note})",
+                                            info.version
                                         )),
                                     );
                                 }
-                                Availability::Blocked { code, hint } => {
-                                    let code_str = format!("{code:?}");
-                                    sink.emit(
-                                        Event::Failed {
-                                            attempt,
-                                            error: SessionError {
-                                                code: code_str.clone(),
-                                                message: hint.clone(),
-                                                phase: Some("preflight".into()),
-                                                retryable: true,
-                                                gpu_related: false,
-                                            },
-                                        },
-                                        Some(format!("Preflight failed [{code_str}]: {hint}")),
+                                PreflightOutcome::Cancelled => {}
+                                PreflightOutcome::Failed(error) => {
+                                    if is_cancelled() {
+                                        return;
+                                    }
+                                    let line = format!(
+                                        "Preflight failed [{}]: {}",
+                                        error.code, error.message
                                     );
+                                    sink.emit(Event::Failed { attempt, error }, Some(line));
+                                }
+                                PreflightOutcome::BackendExited(diagnostic) => {
+                                    if is_cancelled() {
+                                        return;
+                                    }
+                                    sink.emit(
+                                        Event::BackendExitedUnexpectedly {
+                                            attempt,
+                                            diagnostic: diagnostic.clone(),
+                                        },
+                                        Some(diagnostic),
+                                    );
+                                }
+                            },
+                            BackendKind::Docker | BackendKind::Podman => {
+                                let avail = probe_container_engine(spec.backend);
+                                if is_cancelled() {
+                                    return;
+                                }
+                                match avail {
+                                    Availability::Ready => {
+                                        sink.emit(
+                                            Event::PreflightPassed { attempt },
+                                            Some(format!(
+                                                "Preflight passed: {} daemon reachable",
+                                                spec.backend.label()
+                                            )),
+                                        );
+                                    }
+                                    Availability::Blocked { code, hint } => {
+                                        let code_str = format!("{code:?}");
+                                        sink.emit(
+                                            Event::Failed {
+                                                attempt,
+                                                error: SessionError {
+                                                    code: code_str.clone(),
+                                                    message: hint.clone(),
+                                                    phase: Some("preflight".into()),
+                                                    retryable: true,
+                                                    gpu_related: false,
+                                                },
+                                            },
+                                            Some(format!("Preflight failed [{code_str}]: {hint}")),
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -216,62 +234,78 @@ impl EffectRunner {
                     let vm = Arc::clone(&self.vm);
                     let sink = Arc::clone(&self.sink);
                     let active = Arc::clone(&self.active_attempt);
-                    spawn_worker("sciget-pull", move || match spec.backend {
-                        BackendKind::BuiltinVm => {
-                            let outcome = vm.pull_image(&spec, |progress| {
-                                if active.load(Ordering::Acquire) != attempt.0 {
-                                    return false;
+                    spawn_worker("sciget-pull", move || {
+                        let is_cancelled = || active.load(Ordering::Acquire) != attempt.0;
+                        match spec.backend {
+                            BackendKind::BuiltinVm => {
+                                let outcome = vm.pull_image(&spec, is_cancelled, |progress| {
+                                    if !is_cancelled() {
+                                        sink.emit(Event::PullProgress { attempt, progress }, None);
+                                    }
+                                });
+                                if is_cancelled() {
+                                    return;
                                 }
-                                sink.emit(Event::PullProgress { attempt, progress }, None);
-                                true
-                            });
-                            match outcome {
-                                PullOutcome::Ready(image_id) => {
-                                    sink.emit(
-                                        Event::ImageReady {
-                                            attempt,
-                                            image_id: image_id.clone(),
-                                        },
-                                        Some(format!("Image ready: {image_id}")),
-                                    );
-                                }
-                                PullOutcome::Cancelled => {}
-                                PullOutcome::Failed(error) => {
-                                    let line = format!(
-                                        "Image pull failed [{}]: {}",
-                                        error.code, error.message
-                                    );
-                                    sink.emit(Event::Failed { attempt, error }, Some(line));
-                                }
-                                PullOutcome::BackendExited(diagnostic) => {
-                                    sink.emit(
-                                        Event::BackendExitedUnexpectedly {
-                                            attempt,
-                                            diagnostic: diagnostic.clone(),
-                                        },
-                                        Some(diagnostic),
-                                    );
+                                match outcome {
+                                    PullOutcome::Ready(image_id) => {
+                                        sink.emit(
+                                            Event::ImageReady {
+                                                attempt,
+                                                image_id: image_id.clone(),
+                                            },
+                                            Some(format!("Image ready: {image_id}")),
+                                        );
+                                    }
+                                    PullOutcome::Cancelled => {}
+                                    PullOutcome::Failed(error) => {
+                                        let line = format!(
+                                            "Image pull failed [{}]: {}",
+                                            error.code, error.message
+                                        );
+                                        sink.emit(Event::Failed { attempt, error }, Some(line));
+                                    }
+                                    PullOutcome::BackendExited(diagnostic) => {
+                                        sink.emit(
+                                            Event::BackendExitedUnexpectedly {
+                                                attempt,
+                                                diagnostic: diagnostic.clone(),
+                                            },
+                                            Some(diagnostic),
+                                        );
+                                    }
                                 }
                             }
-                        }
-                        BackendKind::Docker | BackendKind::Podman => {
-                            let engine = to_container_engine(spec.backend);
-                            sink.emit(
-                                Event::PullProgress {
-                                    attempt,
-                                    progress: PullProgress {
-                                        phase: format!("Pulling {} via {}", spec.image, engine.executable()),
-                                        ..Default::default()
+                            BackendKind::Docker | BackendKind::Podman => {
+                                let engine = to_container_engine(spec.backend);
+                                if is_cancelled() {
+                                    return;
+                                }
+                                sink.emit(
+                                    Event::PullProgress {
+                                        attempt,
+                                        progress: PullProgress {
+                                            phase: format!(
+                                                "Pulling {} via {}",
+                                                spec.image,
+                                                engine.executable()
+                                            ),
+                                            ..Default::default()
+                                        },
                                     },
-                                },
-                                Some(format!("Running `{} pull {}`", engine.executable(), spec.image)),
-                            );
-                            match Command::new(engine.executable())
-                                .args(["pull", &spec.image])
-                                .output()
-                            {
-                                Ok(out) if out.status.success() => {
-                                    if active.load(Ordering::Acquire) == attempt.0 {
+                                    Some(format!(
+                                        "Running `{} pull {}`",
+                                        engine.executable(),
+                                        spec.image
+                                    )),
+                                );
+                                let res = Command::new(engine.executable())
+                                    .args(["pull", &spec.image])
+                                    .output();
+                                if is_cancelled() {
+                                    return;
+                                }
+                                match res {
+                                    Ok(out) if out.status.success() => {
                                         sink.emit(
                                             Event::ImageReady {
                                                 attempt,
@@ -280,44 +314,51 @@ impl EffectRunner {
                                             Some(format!("Container image ready: {}", spec.image)),
                                         );
                                     }
-                                }
-                                Ok(out) => {
-                                    let stderr =
-                                        String::from_utf8_lossy(&out.stderr).trim().to_owned();
-                                    let message = if stderr.is_empty() {
-                                        format!("{} pull exited with {}", engine.executable(), out.status)
-                                    } else {
-                                        stderr
-                                    };
-                                    sink.emit(
-                                        Event::Failed {
-                                            attempt,
-                                            error: SessionError {
-                                                code: "container_pull_failed".into(),
-                                                message: message.clone(),
-                                                phase: Some("pulling".into()),
-                                                retryable: true,
-                                                gpu_related: false,
+                                    Ok(out) => {
+                                        let stderr =
+                                            String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                                        let message = if stderr.is_empty() {
+                                            format!(
+                                                "{} pull exited with {}",
+                                                engine.executable(),
+                                                out.status
+                                            )
+                                        } else {
+                                            stderr
+                                        };
+                                        sink.emit(
+                                            Event::Failed {
+                                                attempt,
+                                                error: SessionError {
+                                                    code: "container_pull_failed".into(),
+                                                    message: message.clone(),
+                                                    phase: Some("pulling".into()),
+                                                    retryable: true,
+                                                    gpu_related: false,
+                                                },
                                             },
-                                        },
-                                        Some(format!("Image pull failed: {message}")),
-                                    );
-                                }
-                                Err(err) => {
-                                    let message = format!("Failed to invoke {}: {err}", engine.executable());
-                                    sink.emit(
-                                        Event::Failed {
-                                            attempt,
-                                            error: SessionError {
-                                                code: "container_exec_failed".into(),
-                                                message: message.clone(),
-                                                phase: Some("pulling".into()),
-                                                retryable: true,
-                                                gpu_related: false,
+                                            Some(format!("Image pull failed: {message}")),
+                                        );
+                                    }
+                                    Err(err) => {
+                                        let message = format!(
+                                            "Failed to invoke {}: {err}",
+                                            engine.executable()
+                                        );
+                                        sink.emit(
+                                            Event::Failed {
+                                                attempt,
+                                                error: SessionError {
+                                                    code: "container_exec_failed".into(),
+                                                    message: message.clone(),
+                                                    phase: Some("pulling".into()),
+                                                    retryable: true,
+                                                    gpu_related: false,
+                                                },
                                             },
-                                        },
-                                        Some(message),
-                                    );
+                                            Some(message),
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -336,55 +377,84 @@ impl EffectRunner {
                     let sink = Arc::clone(&self.sink);
                     let active = Arc::clone(&self.active_attempt);
                     let active_container = Arc::clone(&self.active_container);
-                    spawn_worker("sciget-boot", move || match spec.backend {
-                        BackendKind::BuiltinVm => {
-                            let outcome = vm.start_session(&spec, &image_id, |phase| {
-                                if active.load(Ordering::Acquire) != attempt.0 {
-                                    return false;
+                    spawn_worker("sciget-boot", move || {
+                        let is_cancelled = || active.load(Ordering::Acquire) != attempt.0;
+                        match spec.backend {
+                            BackendKind::BuiltinVm => {
+                                let outcome =
+                                    vm.start_session(&spec, &image_id, is_cancelled, |phase| {
+                                        if !is_cancelled() {
+                                            let label = phase.label().to_owned();
+                                            sink.emit(
+                                                Event::BootPhaseChanged { attempt, phase },
+                                                Some(format!("Boot phase: {label}")),
+                                            );
+                                        }
+                                    });
+                                if is_cancelled() {
+                                    return;
                                 }
-                                let label = phase.label().to_owned();
-                                sink.emit(
-                                    Event::BootPhaseChanged { attempt, phase },
-                                    Some(format!("Boot phase: {label}")),
-                                );
-                                true
-                            });
-                            match outcome {
-                                StartOutcome::Ready(running) => {
-                                    let vm_id = running.vm_or_container_id.clone();
-                                    sink.emit(
-                                        Event::SessionReady { attempt, running },
-                                        Some(format!("Session {vm_id} is ready")),
-                                    );
-                                }
-                                StartOutcome::Cancelled => {}
-                                StartOutcome::Failed(error) => {
-                                    let line = format!(
-                                        "VM boot failed [{}]: {}",
-                                        error.code, error.message
-                                    );
-                                    sink.emit(Event::Failed { attempt, error }, Some(line));
-                                }
-                                StartOutcome::BackendExited(diagnostic) => {
-                                    sink.emit(
-                                        Event::BackendExitedUnexpectedly {
-                                            attempt,
-                                            diagnostic: diagnostic.clone(),
-                                        },
-                                        Some(diagnostic),
-                                    );
+                                match outcome {
+                                    StartOutcome::Ready(running) => {
+                                        let vm_id = running.vm_or_container_id.clone();
+                                        sink.emit(
+                                            Event::SessionReady { attempt, running },
+                                            Some(format!("Session {vm_id} is ready")),
+                                        );
+                                        // Watch for unexpected sidecar exit while `Running`.
+                                        let watch_vm = Arc::clone(&vm);
+                                        let watch_sink = Arc::clone(&sink);
+                                        let watch_active = Arc::clone(&active);
+                                        spawn_worker("sciget-vm-watch", move || {
+                                            while watch_active.load(Ordering::Acquire) == attempt.0
+                                            {
+                                                if let Some(diag) = watch_vm.check_child_exited() {
+                                                    if watch_active.load(Ordering::Acquire)
+                                                        == attempt.0
+                                                    {
+                                                        watch_sink.emit(
+                                                            Event::BackendExitedUnexpectedly {
+                                                                attempt,
+                                                                diagnostic: diag.clone(),
+                                                            },
+                                                            Some(diag),
+                                                        );
+                                                    }
+                                                    break;
+                                                }
+                                                thread::sleep(Duration::from_millis(100));
+                                            }
+                                        });
+                                    }
+                                    StartOutcome::Cancelled => {}
+                                    StartOutcome::Failed(error) => {
+                                        let line = format!(
+                                            "VM boot failed [{}]: {}",
+                                            error.code, error.message
+                                        );
+                                        sink.emit(Event::Failed { attempt, error }, Some(line));
+                                    }
+                                    StartOutcome::BackendExited(diagnostic) => {
+                                        sink.emit(
+                                            Event::BackendExitedUnexpectedly {
+                                                attempt,
+                                                diagnostic: diagnostic.clone(),
+                                            },
+                                            Some(diagnostic),
+                                        );
+                                    }
                                 }
                             }
-                        }
-                        BackendKind::Docker | BackendKind::Podman => {
-                            start_container_session(
-                                &spec,
-                                attempt,
-                                &image_id,
-                                &active,
-                                &active_container,
-                                &sink,
-                            );
+                            BackendKind::Docker | BackendKind::Podman => {
+                                start_container_session(
+                                    &spec,
+                                    attempt,
+                                    &image_id,
+                                    &active,
+                                    &active_container,
+                                    &sink,
+                                );
+                            }
                         }
                     });
                 }
@@ -399,11 +469,17 @@ impl EffectRunner {
                     let focus_if_open = *focus_if_open;
                     let vm = Arc::clone(&self.vm);
                     let sink = Arc::clone(&self.sink);
+                    let active = Arc::clone(&self.active_attempt);
                     spawn_worker("sciget-desktop", move || {
+                        if active.load(Ordering::Acquire) != attempt.0 {
+                            return;
+                        }
                         if vm.supports_glass_stream() {
                             match vm.open_glass_stream(&vm_id) {
                                 Ok(client) => {
-                                    sink.on_glass_stream_connected(attempt, vm_id, client);
+                                    if active.load(Ordering::Acquire) == attempt.0 {
+                                        sink.on_glass_stream_connected(attempt, vm_id, client);
+                                    }
                                     return;
                                 }
                                 Err(stream_err) => {
@@ -413,18 +489,29 @@ impl EffectRunner {
                                 }
                             }
                         }
+                        if active.load(Ordering::Acquire) != attempt.0 {
+                            return;
+                        }
                         match vm.open_desktop(&vm_id, focus_if_open) {
-                            Ok(()) => sink.emit(
-                                Event::DesktopOpened { attempt },
-                                Some(format!("Integrated desktop ready for {vm_id}")),
-                            ),
-                            Err(message) => sink.emit(
-                                Event::DesktopFailed {
-                                    attempt,
-                                    message: message.clone(),
-                                },
-                                Some(format!("Could not open desktop: {message}")),
-                            ),
+                            Ok(()) => {
+                                if active.load(Ordering::Acquire) == attempt.0 {
+                                    sink.emit(
+                                        Event::DesktopOpened { attempt },
+                                        Some(format!("Integrated desktop ready for {vm_id}")),
+                                    );
+                                }
+                            }
+                            Err(message) => {
+                                if active.load(Ordering::Acquire) == attempt.0 {
+                                    sink.emit(
+                                        Event::DesktopFailed {
+                                            attempt,
+                                            message: message.clone(),
+                                        },
+                                        Some(format!("Could not open desktop: {message}")),
+                                    );
+                                }
+                            }
                         }
                     });
                 }
@@ -434,7 +521,8 @@ impl EffectRunner {
                     timeout_seconds,
                     ..
                 } => {
-                    // Mark attempt inactive so any in-flight pull/boot pollers stop promptly.
+                    // Mark attempt inactive immediately so any in-flight preflight/pull/boot
+                    // pollers and the running exit-watcher stop without emitting stale errors.
                     self.active_attempt.store(0, Ordering::Release);
                     let attempt = *attempt;
                     let timeout_seconds = *timeout_seconds;
@@ -747,7 +835,7 @@ pub fn fetch_release_tags_async(handle: AppHandle<AppState>, domain_id: String, 
 }
 
 fn spawn_worker(name: &'static str, work: impl FnOnce() + Send + 'static) {
-    if let Err(err) = rune::task::spawn(name, work) {
-        log::error!("rune::task::spawn({name}) failed: {err}");
+    if let Err(err) = thread::Builder::new().name(name.into()).spawn(work) {
+        log::error!("failed to spawn worker thread '{name}': {err}");
     }
 }

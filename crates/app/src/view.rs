@@ -81,10 +81,11 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
 pub fn jupyter_window_view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let k = kit_for_state(s, cx);
 
-    let supports_desktop = match &s.session {
-        Session::Running { running, .. } => running.capabilities.native_desktop,
-        _ => false,
-    };
+    let supports_desktop = !s.jupyter_host.is_remote()
+        && match &s.session {
+            Session::Running { running, .. } => running.capabilities.native_desktop,
+            _ => false,
+        };
     let app_title = s
         .jupyter_host
         .app_title()
@@ -189,6 +190,9 @@ pub fn jupyter_window_view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             .grow(1.0)
             .w_full()
             .min_h(0.0)
+            .on_layout(|st: &mut AppState, rect: [f32; 4]| {
+                st.jupyter_host.sync_bounds(rect[2], rect[3]);
+            })
             .native_view(&nv)
     } else {
         col()

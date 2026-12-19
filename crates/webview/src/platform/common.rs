@@ -5,6 +5,7 @@ use wry::{NewWindowResponse, Rect, WebView, WebViewBuilder};
 
 use crate::{
     JupyterWindowConfig, NavigationDecision, WebviewCallbacks, WebviewError, decide_navigation,
+    resolve_download_destination, sanitize_external_handoff_url,
 };
 
 pub(crate) struct WryWebViewHost {
@@ -46,7 +47,16 @@ impl WryWebViewHost {
 }
 
 /// Builds a `wry::WebViewBuilder` configured with Sciget's strict navigation guard,
-/// external-browser handoff, and optional ephemeral (incognito) storage.
+/// safe download handler, and optional ephemeral (incognito) storage.
+///
+/// Key safety invariants:
+/// - Never returns `NewWindowResponse::Allow` (avoids X11 `ApplicationWindow` panic in wry and
+///   prevents unguarded popup windows on macOS/Windows/Wayland).
+/// - In `with_navigation_handler` (which also fires for subframes on WKWebView and WebKitGTK),
+///   allows same-origin, `about:blank`/`about:srcdoc`, and same-origin `blob:` URLs; silently
+///   denies cross-origin `http(s)` subframe navigations instead of spamming the OS browser.
+/// - External links (`target="_blank"` / `window.open`) route through `with_new_window_req_handler`,
+///   where `sanitize_external_handoff_url` strips tokens before opening the OS browser.
 pub(crate) fn build_wry_builder(
     config: &JupyterWindowConfig,
     callbacks: &WebviewCallbacks,
@@ -57,6 +67,7 @@ pub(crate) fn build_wry_builder(
 
     let popup_origin = origin;
     let popup_external = Arc::clone(&callbacks.on_open_external);
+    let popup_same_origin = Arc::clone(&callbacks.on_same_origin_popup);
 
     let builder = WebViewBuilder::new()
         .with_url(config.auth_url.expose())
@@ -65,7 +76,13 @@ pub(crate) fn build_wry_builder(
             match decide_navigation(&nav_origin, &target_url) {
                 NavigationDecision::AllowInApp => true,
                 NavigationDecision::OpenExternalBrowser => {
-                    (nav_external)(target_url);
+                    if target_url.starts_with("mailto:")
+                        && let Some(safe) = sanitize_external_handoff_url(&nav_origin, &target_url)
+                    {
+                        (nav_external)(safe);
+                    }
+                    // Silently deny cross-origin navigations here so embedded notebook iframes
+                    // on macOS/Linux do not open unsolicited system browser tabs.
                     false
                 }
                 NavigationDecision::Block => {
@@ -76,9 +93,16 @@ pub(crate) fn build_wry_builder(
         })
         .with_new_window_req_handler(move |target_url, _features| {
             match decide_navigation(&popup_origin, &target_url) {
-                NavigationDecision::AllowInApp => NewWindowResponse::Allow,
+                NavigationDecision::AllowInApp => {
+                    // Never return `Allow` (crashes X11 child webviews and spawns unguarded popups).
+                    // Route same-origin popup requests back to the existing in-app webview.
+                    (popup_same_origin)(target_url);
+                    NewWindowResponse::Deny
+                }
                 NavigationDecision::OpenExternalBrowser => {
-                    (popup_external)(target_url);
+                    if let Some(safe) = sanitize_external_handoff_url(&popup_origin, &target_url) {
+                        (popup_external)(safe);
+                    }
                     NewWindowResponse::Deny
                 }
                 NavigationDecision::Block => {
@@ -86,6 +110,10 @@ pub(crate) fn build_wry_builder(
                     NewWindowResponse::Deny
                 }
             }
+        })
+        .with_download_started_handler(|_url, path| {
+            *path = resolve_download_destination(path);
+            true
         });
 
     Ok(builder)
