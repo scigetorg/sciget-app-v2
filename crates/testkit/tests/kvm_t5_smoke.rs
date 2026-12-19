@@ -10,9 +10,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use sciget_ndappx::{
-    CreateVmRequest, CvmfsConfig, DisplayConfig, GlassBridge, GlassServerMessage, HomeConfig,
-    JupyterRequestConfig, NdappxSupervisor, NetworkConfig, OperationState, PullRequest,
-    SpawnConfig, StorageConfig, TcpGlassClient,
+    CreateVmRequest, CvmfsConfig, DEFAULT_READY_TIMEOUT, DisplayConfig, GlassBridge,
+    GlassServerMessage, HomeConfig, JupyterRequestConfig, NdappxSupervisor, NetworkConfig,
+    OperationState, PullRequest, SpawnConfig, StorageConfig, TcpGlassClient,
 };
 
 #[test]
@@ -45,6 +45,7 @@ fn t5_real_kvm_vm_boot_jupyter_screenshot_and_shutdown() {
         cache_dir,
         extra_args: Vec::new(),
         env: Vec::new(),
+        ready_timeout: Some(DEFAULT_READY_TIMEOUT),
     })
     .expect("spawn real NeurodeskAppX --headless");
 
@@ -61,11 +62,13 @@ fn t5_real_kvm_vm_boot_jupyter_screenshot_and_shutdown() {
     let pull_op = client
         .pull_image(&PullRequest {
             reference: image.clone(),
-            refresh: None,
+            policy: None,
+            platform: None,
+            timeout_seconds: Some(600),
         })
         .expect("POST /v1/images/pull");
     let pull_done = client
-        .poll_operation(&pull_op.id, |_| {})
+        .poll_operation(&pull_op.operation_id, |_| {})
         .expect("poll pull operation");
     assert_eq!(pull_done.state, OperationState::Succeeded, "pull failed: {pull_done:?}");
     let image_id = pull_done
@@ -114,7 +117,7 @@ fn t5_real_kvm_vm_boot_jupyter_screenshot_and_shutdown() {
         .expect("POST /v1/vms");
 
     let vm_done = client
-        .poll_operation(&vm_op.id, |_| {})
+        .poll_operation(&vm_op.operation_id, |_| {})
         .expect("poll VM creation");
     assert_eq!(vm_done.state, OperationState::Succeeded, "VM boot failed: {vm_done:?}");
 
@@ -136,7 +139,7 @@ fn t5_real_kvm_vm_boot_jupyter_screenshot_and_shutdown() {
         .expect("jupyter.url in create_vm response");
     assert!(jup_url.starts_with("http://127.0.0.1:"));
 
-    if info.has_capability("glass_stream") {
+    if info.capabilities.glass_stream {
         let mut glass = TcpGlassClient::connect(sup.connection(), &vm_id)
             .expect("connect Option 5A glass/stream");
         let msg = glass.recv_message().expect("receive initial glass message");
