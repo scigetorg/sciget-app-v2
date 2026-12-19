@@ -1,5 +1,6 @@
 /target
 *.png
 !tests/goldens/**/*.png
+!assets/icons/*.png
 .DS_Store
 Thumbs.db

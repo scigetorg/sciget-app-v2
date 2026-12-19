@@ -25,10 +25,18 @@ install -d -m 0755 \
   "$STAGE/usr" \
   "$STAGE/usr/bin" \
   "$STAGE/usr/share" \
-  "$STAGE/usr/share/applications"
+  "$STAGE/usr/share/applications" \
+  "$STAGE/usr/share/icons" \
+  "$STAGE/usr/share/icons/hicolor" \
+  "$STAGE/usr/share/icons/hicolor/512x512" \
+  "$STAGE/usr/share/icons/hicolor/512x512/apps"
 install -m 0755 "$APP_BIN" "$STAGE/usr/bin/sciget-app-v2"
 install -m 0644 "$(dirname "$0")/org.sciget.desktop.desktop" "$STAGE/usr/share/applications/org.sciget.desktop.desktop"
 install -m 0644 "$(dirname "$0")/sciget-app-v2.apparmor" "$STAGE/etc/apparmor.d/sciget-app-v2"
+ICON_PNG="$(dirname "$0")/../../assets/icons/icon.png"
+if [ -f "$ICON_PNG" ]; then
+  install -m 0644 "$ICON_PNG" "$STAGE/usr/share/icons/hicolor/512x512/apps/org.sciget.desktop.png"
+fi
 
 if [ -n "$NDAPPX_BIN" ] && [ -f "$NDAPPX_BIN" ]; then
   install -d -m 0755 "$STAGE/usr/libexec" "$STAGE/usr/libexec/sciget"
@@ -63,6 +71,9 @@ if [ "$1" = "configure" ] && command -v apparmor_parser >/dev/null 2>&1; then
     fi
   fi
 fi
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+  gtk-update-icon-cache -f -t /usr/share/icons/hicolor >/dev/null 2>&1 || true
+fi
 exit 0
 EOF
 chmod 0755 "$STAGE/DEBIAN/postinst"
@@ -73,6 +84,9 @@ set -e
 if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
   if command -v apparmor_parser >/dev/null 2>&1 && command -v aa-enabled >/dev/null 2>&1 && aa-enabled --quiet 2>/dev/null; then
     apparmor_parser -R /etc/apparmor.d/sciget-app-v2 2>/dev/null || true
+  fi
+  if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    gtk-update-icon-cache -f -t /usr/share/icons/hicolor >/dev/null 2>&1 || true
   fi
 fi
 exit 0

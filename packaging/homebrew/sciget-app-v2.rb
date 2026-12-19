@@ -1,7 +1,7 @@
 # Homebrew Cask template for Sciget App v2 (org.sciget.desktop).
 # Installs side-by-side alongside legacy Electron sciget-app during M4 public beta.
-# IMPORTANT: Replace the SHA-256 placeholders below from the published `SHA256SUMS.txt`
-# before publishing this cask to a Homebrew tap (never ship `:no_check` on a versioned URL).
+# Release CI automatically renders a verified copy with real DMG SHA-256 checksums via
+# `cargo run -p xtask -- render-homebrew-cask` into `release-bundle/sciget-app-v2.rb`.
 
 cask "sciget-app-v2" do
   arch arm: "arm64", intel: "x64"
