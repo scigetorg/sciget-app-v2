@@ -3,7 +3,20 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "docs/**"
+      - "**.md"
+      - "LICENSE"
   pull_request:
+    paths-ignore:
+      - "docs/**"
+      - "**.md"
+      - "LICENSE"
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 jobs:
   test-and-headless-snap:
@@ -13,12 +26,21 @@ jobs:
         include:
           - os: ubuntu-latest
             name: linux-x64
+            run_on_pr: true
+            run_clippy: true
           - os: macos-15
             name: macos-arm64
-          - os: macos-15-intel
-            name: macos-x64
+            run_on_pr: true
+            run_clippy: true
           - os: windows-latest
             name: windows-x64
+            run_on_pr: true
+            run_clippy: true
+          - os: macos-15-intel
+            name: macos-x64
+            run_on_pr: false
+            run_clippy: false
+    if: matrix.run_on_pr || github.event_name != 'pull_request'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -27,12 +49,17 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libgtk-3-dev
       - name: Install pinned Rust toolchain
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.99.1
           components: clippy
+      - name: Cache Rust dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-${{ matrix.name }}
+          cache-on-failure: true
       - name: Check KVM availability on Linux
         if: runner.os == 'Linux'
         run: |
@@ -44,19 +71,31 @@ jobs:
       - name: Run workspace unit, protocol, Rune Runtime, and T4 tests
         run: cargo test --workspace
       - name: Run workspace clippy
+        if: matrix.run_clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Build binary for headless PNG snapshots
+        run: cargo build -p sciget-app-v2
       - name: Render headless PNG snapshots
+        shell: bash
         run: |
-          cargo run -p sciget-app-v2 -- --scene catalog --snap catalog-${{ matrix.name }}.png --settle
-          cargo run -p sciget-app-v2 -- --scene version-picker --snap version-picker-${{ matrix.name }}.png --settle
-          cargo run -p sciget-app-v2 -- --scene running-vm --snap running-vm-${{ matrix.name }}.png --settle
-          cargo run -p sciget-app-v2 -- --scene running-vm-gpu-fallback --snap running-vm-gpu-fallback-${{ matrix.name }}.png --settle
-          cargo run -p sciget-app-v2 -- --scene settings-resources --snap settings-resources-${{ matrix.name }}.png --settle
-          cargo run -p sciget-app-v2 -- --scene settings-storage --snap settings-storage-${{ matrix.name }}.png --settle
-          cargo run -p sciget-app-v2 -- --scene settings-updates --snap settings-updates-${{ matrix.name }}.png --settle
-          cargo run -p sciget-app-v2 -- --scene glass-desktop --snap glass-desktop-${{ matrix.name }}.png --settle
+          BIN="./target/debug/sciget-app-v2"
+          if [ "${RUNNER_OS}" = "Windows" ]; then
+            BIN="./target/debug/sciget-app-v2.exe"
+          fi
+          for scene in \
+            catalog \
+            version-picker \
+            running-vm \
+            running-vm-gpu-fallback \
+            settings-resources \
+            settings-storage \
+            settings-updates \
+            glass-desktop; do
+            "$BIN" --scene "$scene" --snap "${scene}-${{ matrix.name }}.png" --settle
+          done
       - name: Upload headless snapshots
         uses: actions/upload-artifact@v4
         with:
           name: snaps-${{ matrix.name }}
           path: "*.png"
+          retention-days: 7

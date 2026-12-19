@@ -14,6 +14,10 @@ on:
         required: false
         default: "ghcr.io/neurodesk/neurodesktop:latest"
 
+concurrency:
+  group: nightly-kvm-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   kvm-t5-smoke:
     runs-on: ubuntu-latest
@@ -31,16 +35,30 @@ jobs:
       - name: Install Linux WebKitGTK & GTK3 dev dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libgtk-3-dev
       - name: Install pinned Rust toolchain
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.99.1
+      - name: Cache Rust dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: nightly-kvm
+          cache-on-failure: true
       - name: Install Go toolchain for NeurodeskAppX build
         uses: actions/setup-go@v5
         with:
           go-version: "1.25.5"
           cache: false
+      - name: Cache Go build and module cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: ${{ runner.os }}-go-ndappx-${{ inputs.ndappx_ref || 'main' }}
+          restore-keys: |
+            ${{ runner.os }}-go-ndappx-
       - name: Build NeurodeskAppX from neurodesk/crumblecracker
         run: |
           REF="${{ inputs.ndappx_ref || 'main' }}"
