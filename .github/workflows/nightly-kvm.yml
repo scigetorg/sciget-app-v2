@@ -40,13 +40,14 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version: "1.25.5"
+          cache: false
       - name: Build NeurodeskAppX from neurodesk/crumblecracker
         run: |
           REF="${{ inputs.ndappx_ref || 'main' }}"
           git clone --depth 1 --branch "$REF" https://github.com/neurodesk/crumblecracker.git /tmp/crumblecracker
           cd /tmp/crumblecracker
           go run ./tools/build.go
-          go build -o "$GITHUB_WORKSPACE/NeurodeskAppX" ./cmd/neurodeskappx
+          cp build/NeurodeskAppX "$GITHUB_WORKSPACE/NeurodeskAppX"
           chmod +x "$GITHUB_WORKSPACE/NeurodeskAppX"
       - name: Run T5 real-VM KVM integration test
         env:
