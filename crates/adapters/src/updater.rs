@@ -10,9 +10,35 @@ use base64::engine::general_purpose::STANDARD;
 use rune_update::model::Checksum;
 use rune_update::trust::{SequenceState, SignatureMode, TargetSigningMeta, TrustPolicy};
 use semver::Version;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use url::Url;
+
+/// Serializable mirror of `rune_update::trust::SequenceState` for persisting monotonic
+/// anti-rollback state in app preferences across update checks and restarts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedUpdateSequence {
+    pub last_sequence: u64,
+    pub last_digest: String,
+}
+
+impl From<&SequenceState> for PersistedUpdateSequence {
+    fn from(s: &SequenceState) -> Self {
+        Self {
+            last_sequence: s.last_sequence,
+            last_digest: s.last_digest.clone(),
+        }
+    }
+}
+
+impl PersistedUpdateSequence {
+    pub fn to_sequence_state(&self) -> SequenceState {
+        SequenceState {
+            last_sequence: self.last_sequence,
+            last_digest: self.last_digest.clone(),
+        }
+    }
+}
 
 pub const DEFAULT_UPDATE_FEED_URL: &str =
     "https://github.com/scigetorg/sciget-app-v2/releases/latest/download/latest.json";

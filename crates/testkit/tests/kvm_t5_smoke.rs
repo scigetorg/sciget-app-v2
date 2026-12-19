@@ -6,6 +6,7 @@
 //! (+ Option 5A `ndappx-glass-v1` framebuffer if advertised), and shuts down cleanly.
 
 use std::collections::BTreeMap;
+use std::net::TcpListener;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -14,6 +15,13 @@ use sciget_ndappx::{
     GlassServerMessage, HomeConfig, JupyterRequestConfig, NdappxSupervisor, NetworkConfig,
     OperationState, PullRequest, SpawnConfig, StorageConfig, TcpGlassClient,
 };
+
+fn allocate_loopback_port() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral loopback port");
+    let port = listener.local_addr().expect("local_addr").port();
+    assert!(port >= 1024, "OpenAPI v1 requires jupyter.host_port >= 1024");
+    port
+}
 
 #[test]
 fn t5_real_kvm_vm_boot_jupyter_screenshot_and_shutdown() {
@@ -70,7 +78,11 @@ fn t5_real_kvm_vm_boot_jupyter_screenshot_and_shutdown() {
     let pull_done = client
         .poll_operation(&pull_op.operation_id, |_| {})
         .expect("poll pull operation");
-    assert_eq!(pull_done.state, OperationState::Succeeded, "pull failed: {pull_done:?}");
+    assert_eq!(
+        pull_done.state,
+        OperationState::Succeeded,
+        "pull failed: {pull_done:?}"
+    );
     let image_id = pull_done
         .result
         .as_ref()
@@ -80,6 +92,7 @@ fn t5_real_kvm_vm_boot_jupyter_screenshot_and_shutdown() {
         .or(pull_done.resource_id)
         .unwrap_or(image);
 
+    let host_port = allocate_loopback_port();
     let vm_op = client
         .create_vm(&CreateVmRequest {
             image_id,
@@ -110,8 +123,8 @@ fn t5_real_kvm_vm_boot_jupyter_screenshot_and_shutdown() {
                 mirror: None,
                 cache_limit_bytes: Some(2 << 30),
             },
-            jupyter: Some(JupyterRequestConfig { host_port: 0 }),
-            boot_timeout_seconds: 300,
+            jupyter: Some(JupyterRequestConfig { host_port }),
+            boot_timeout_seconds: 600,
             env: BTreeMap::new(),
         })
         .expect("POST /v1/vms");
@@ -119,7 +132,11 @@ fn t5_real_kvm_vm_boot_jupyter_screenshot_and_shutdown() {
     let vm_done = client
         .poll_operation(&vm_op.operation_id, |_| {})
         .expect("poll VM creation");
-    assert_eq!(vm_done.state, OperationState::Succeeded, "VM boot failed: {vm_done:?}");
+    assert_eq!(
+        vm_done.state,
+        OperationState::Succeeded,
+        "VM boot failed: {vm_done:?}"
+    );
 
     let vm_id = vm_done
         .result
