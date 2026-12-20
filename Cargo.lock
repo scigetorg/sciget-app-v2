@@ -2357,7 +2357,7 @@ dependencies = [
 
 [[package]]
 name = "sciget-adapters"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "base64 0.22.1",
  "log",
@@ -2376,7 +2376,7 @@ dependencies = [
 
 [[package]]
 name = "sciget-app-v2"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "log",
  "rune",
@@ -2395,7 +2395,7 @@ dependencies = [
 
 [[package]]
 name = "sciget-core"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "base64 0.22.1",
  "semver",
@@ -2407,7 +2407,7 @@ dependencies = [
 
 [[package]]
 name = "sciget-ndappx"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "base64 0.22.1",
  "sciget-core",
@@ -2421,7 +2421,7 @@ dependencies = [
 
 [[package]]
 name = "sciget-testkit"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "base64 0.22.1",
  "sciget-core",
@@ -2433,7 +2433,7 @@ dependencies = [
 
 [[package]]
 name = "sciget-webview"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "gtk",
  "log",
@@ -3503,7 +3503,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "base64 0.22.1",
  "rune-update",
