@@ -16,9 +16,9 @@ use sciget_adapters::{
     BuiltinVmAdapter, BuiltinVmDiagnostics, CatalogStore, PersistedUpdateSequence,
     PreflightOutcome, PullOutcome, ShutdownOutcome, StartOutcome, UPDATE_CHANNEL,
     UpdateCheckOutcome, check_for_updates, configured_update_feed_url, configured_update_pubkeys,
-    current_target_key, detect_nfs_on_linux, detect_shared_host, expand_storage_dir,
-    fetch_release_tags, probe_container_engine, start_container, stop_owned_container,
-    wait_for_jupyter_ready,
+    current_target_key, default_update_download_dir, detect_nfs_on_linux, detect_shared_host,
+    download_and_verify_update, expand_storage_dir, fetch_release_tags, probe_container_engine,
+    start_container, stop_owned_container, wait_for_jupyter_ready,
 };
 use sciget_core::container::{ContainerEngine, ContainerLaunchPlan, resolve_container_name};
 use sciget_core::{
@@ -894,6 +894,9 @@ pub fn check_for_updates_async(
                 UpdateCheckOutcome::Available {
                     version,
                     release_page_url,
+                    download_url,
+                    sha256_hex,
+                    size,
                     ..
                 },
                 next_seq,
@@ -912,6 +915,9 @@ pub fn check_for_updates_async(
                     state.update_status = UpdateUiStatus::Available {
                         version,
                         url: release_page_url,
+                        download_url,
+                        sha256_hex,
+                        size,
                     };
                 });
             }
@@ -921,6 +927,50 @@ pub fn check_for_updates_async(
                     if state.update_check_req_id != req_id {
                         return;
                     }
+                    state.update_status = UpdateUiStatus::Error(msg);
+                });
+            }
+        }
+    });
+}
+
+/// Downloads a signed update archive off the UI thread, verifies its exact byte size and
+/// SHA-256 digest against the Ed25519-signed manifest metadata, and reports the verified path.
+pub fn download_verified_update_async(
+    handle: AppHandle<AppState>,
+    req_id: u64,
+    version: String,
+    release_page_url: String,
+    download_url: String,
+    sha256_hex: String,
+    size: u64,
+) {
+    spawn_worker("sciget-download-update", move || {
+        let dest_dir = default_update_download_dir();
+        match download_and_verify_update(&download_url, &version, &sha256_hex, size, &dest_dir) {
+            Ok(saved_path) => {
+                let display_path = saved_path.display().to_string();
+                handle.update(move |state, _| {
+                    if state.update_check_req_id != req_id {
+                        return;
+                    }
+                    state.push_log(format!(
+                        "Verified update v{version} (SHA-256 matched) saved to {display_path}"
+                    ));
+                    state.update_status = UpdateUiStatus::Downloaded {
+                        version,
+                        path: display_path,
+                        url: release_page_url,
+                    };
+                });
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                handle.update(move |state, _| {
+                    if state.update_check_req_id != req_id {
+                        return;
+                    }
+                    state.push_log(format!("Verified update download failed: {msg}"));
                     state.update_status = UpdateUiStatus::Error(msg);
                 });
             }

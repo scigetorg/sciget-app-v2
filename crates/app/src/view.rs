@@ -1672,48 +1672,111 @@ fn settings_tab_content(s: &AppState, k: &Kit, tab: SettingsTab) -> El {
                 }
                 UpdateUiStatus::Checking => "Checking signed release manifest…".into(),
                 UpdateUiStatus::UpToDate { detail } => detail.clone(),
-                UpdateUiStatus::Available { version, .. } => {
-                    format!("Signed update v{version} is available on GitHub Releases")
+                UpdateUiStatus::Available { version, size, .. } => {
+                    let mb = (*size as f64) / (1024.0 * 1024.0);
+                    format!("Signed update v{version} is available ({mb:.1} MiB, SHA-256 verified)")
+                }
+                UpdateUiStatus::Downloading { version } => {
+                    format!("Downloading & verifying SHA-256 for v{version}…")
+                }
+                UpdateUiStatus::Downloaded { version, .. } => {
+                    format!("Verified v{version} (SHA-256 matched) — ready to install")
                 }
                 UpdateUiStatus::Error(err) => format!("Update check failed: {err}"),
             };
+            let downloaded_path_label = match &s.update_status {
+                UpdateUiStatus::Downloaded { path, .. } => {
+                    const MAX_CHARS: usize = 62;
+                    let count = path.chars().count();
+                    let display = if count > MAX_CHARS {
+                        let tail: String = path.chars().skip(count - (MAX_CHARS - 1)).collect();
+                        format!("…{tail}")
+                    } else {
+                        path.clone()
+                    };
+                    Some(format!("Saved to: {display}"))
+                }
+                _ => None,
+            };
 
-            let is_checking = matches!(s.update_status, UpdateUiStatus::Checking);
+            let is_busy = matches!(
+                s.update_status,
+                UpdateUiStatus::Checking | UpdateUiStatus::Downloading { .. }
+            );
             let mut actions = row().gap(space::S2).center_y().child(
-                Button::new(if is_checking {
-                    "Checking…"
-                } else {
-                    "Check for Updates Now"
+                Button::new(match &s.update_status {
+                    UpdateUiStatus::Checking => "Checking…",
+                    UpdateUiStatus::Downloading { .. } => "Downloading…",
+                    _ => "Check for Updates Now",
                 })
                 .variant(ButtonVariant::Neutral)
-                .disabled(is_checking)
+                .disabled(is_busy)
                 .on_press(|st: &mut AppState| st.trigger_update_check())
                 .build(k)
                 .key("btn-settings-check-updates"),
             );
-            if !system_managed && let UpdateUiStatus::Available { url, .. } = &s.update_status {
-                let dl_url = url.clone();
-                let session_active = s.session.is_active();
-                actions = actions.child(
-                    Button::new("Open Release Page")
-                        .variant(ButtonVariant::Contrast)
-                        .disabled(session_active)
-                        .on_press(move |_st: &mut AppState, tx: &mut Tx| {
-                            let _ = tx.open_url(&dl_url);
-                        })
-                        .build(k)
-                        .key("btn-settings-open-update-url"),
-                );
-                if session_active {
-                    actions = actions.child(
-                        text("Stop the active session before installing an update.")
-                            .font(k.ty.text_small)
-                            .color(k.c.text_muted),
-                    );
+            if !system_managed {
+                match &s.update_status {
+                    UpdateUiStatus::Available { url, .. } => {
+                        let dl_url = url.clone();
+                        let session_active = s.session.is_active();
+                        actions = actions
+                            .child(
+                                Button::new("Download Verified Update")
+                                    .variant(ButtonVariant::Contrast)
+                                    .disabled(session_active)
+                                    .on_press(|st: &mut AppState| st.trigger_update_download())
+                                    .build(k)
+                                    .key("btn-settings-download-update"),
+                            )
+                            .child(
+                                Button::new("Open Release Page")
+                                    .variant(ButtonVariant::Neutral)
+                                    .disabled(session_active)
+                                    .on_press(move |_st: &mut AppState, tx: &mut Tx| {
+                                        let _ = tx.open_url(&dl_url);
+                                    })
+                                    .build(k)
+                                    .key("btn-settings-open-update-url"),
+                            );
+                        if session_active {
+                            actions = actions.child(
+                                text("Stop the active session before installing an update.")
+                                    .font(k.ty.text_small)
+                                    .color(k.c.text_muted),
+                            );
+                        }
+                    }
+                    UpdateUiStatus::Downloaded { path, url, .. } => {
+                        let copy_path = path.clone();
+                        let rel_url = url.clone();
+                        actions = actions
+                            .child(
+                                Button::new("Copy File Path")
+                                    .variant(ButtonVariant::Contrast)
+                                    .on_press(move |st: &mut AppState, tx: &mut Tx| {
+                                        tx.copy(copy_path.clone());
+                                        st.status_notice =
+                                            Some("Copied verified update path to clipboard".into());
+                                    })
+                                    .build(k)
+                                    .key("btn-settings-copy-update-path"),
+                            )
+                            .child(
+                                Button::new("Open Release Page")
+                                    .variant(ButtonVariant::Neutral)
+                                    .on_press(move |_st: &mut AppState, tx: &mut Tx| {
+                                        let _ = tx.open_url(&rel_url);
+                                    })
+                                    .build(k)
+                                    .key("btn-settings-open-update-url"),
+                            );
+                    }
+                    _ => {}
                 }
             }
 
-            col()
+            let mut panel = col()
                 .w_full()
                 .gap(space::S3)
                 .child(
@@ -1750,8 +1813,15 @@ fn settings_tab_content(s: &AppState, k: &Kit, tab: SettingsTab) -> El {
                     text(status_text)
                         .font(k.ty.text_small)
                         .color(k.c.text_muted),
-                )
-                .child(actions)
+                );
+            if let Some(path_label) = downloaded_path_label {
+                panel = panel.child(
+                    text(path_label)
+                        .font(k.ty.text_small)
+                        .color(k.c.text_muted),
+                );
+            }
+            panel.child(actions)
         }
 
         SettingsTab::Advanced => {

@@ -13,7 +13,9 @@
 //!   never surfaced to the UI.
 
 use std::collections::BTreeMap;
-use std::io::Read;
+use std::fs::{self, File};
+use std::io::{BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use base64::Engine;
@@ -22,8 +24,10 @@ use rune_update::model::Checksum;
 use rune_update::trust::{SequenceState, SignatureMode, TargetSigningMeta, TrustPolicy};
 use semver::Version;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 use url::Url;
+use uuid::Uuid;
 
 /// Rolling release feed URL that resolves even for prereleases (`0.1.0-alpha.*`).
 pub const DEFAULT_UPDATE_FEED_URL: &str =
@@ -35,6 +39,8 @@ pub const UPDATE_APP_ID: &str = "sciget-app-v2";
 pub const UPDATE_ARTIFACT_ID: &str = "desktop";
 pub const UPDATE_CHANNEL: &str = "stable";
 const MAX_MANIFEST_BYTES: usize = 256 * 1024;
+/// Hard ceiling on downloaded release archive size (512 MiB).
+pub const MAX_UPDATE_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Compile-time baked Ed25519 verifying public keys (primary + rotation slot).
 const COMPILED_UPDATE_PUBKEY_PRIMARY: Option<&str> = option_env!("SCIGET_UPDATE_PUBKEY");
@@ -141,6 +147,8 @@ pub enum UpdateCheckError {
     Verification(String),
     #[error("invalid semver version '{0}'")]
     InvalidVersion(String),
+    #[error("filesystem error while saving verified update: {0}")]
+    Io(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -389,14 +397,179 @@ fn validate_pinned_download_url(raw: &str, signed_version: &str) -> Result<(), U
         )));
     }
     let filename = &raw[expected_prefix.len()..];
-    if filename.is_empty()
-        || filename.contains('/')
-        || filename.contains('\\')
-        || filename.contains("..")
-    {
+    if !is_safe_archive_filename(filename) {
         return Err(UpdateCheckError::InvalidUrl(raw.to_owned()));
     }
     Ok(())
+}
+
+fn is_safe_archive_filename(filename: &str) -> bool {
+    !filename.is_empty()
+        && !filename.contains('/')
+        && !filename.contains('\\')
+        && !filename.contains("..")
+        && !filename.starts_with('.')
+}
+
+fn validate_download_target(
+    download_url: &str,
+    signed_version: &str,
+) -> Result<(String, bool), UpdateCheckError> {
+    #[cfg(debug_assertions)]
+    {
+        if let Ok(parsed) = Url::parse(download_url)
+            && parsed.scheme() == "http"
+            && matches!(parsed.host_str(), Some("127.0.0.1" | "localhost"))
+            && parsed.query().is_none()
+            && parsed.fragment().is_none()
+            && let Some(filename) = parsed.path_segments().and_then(|mut s| s.next_back())
+            && is_safe_archive_filename(filename)
+        {
+            return Ok((filename.to_owned(), true));
+        }
+    }
+
+    validate_pinned_download_url(download_url, signed_version)?;
+    let prefix = format!("{RELEASE_DOWNLOAD_BASE_URL}v{signed_version}/");
+    let filename = download_url[prefix.len()..].to_owned();
+    Ok((filename, false))
+}
+
+/// Default local directory where verified update archives are saved.
+pub fn default_update_download_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    if let Ok(home) = std::env::var("USERPROFILE")
+        && !home.trim().is_empty()
+    {
+        return PathBuf::from(home).join("Downloads").join("ScigetUpdates");
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        return PathBuf::from(home).join("Downloads").join("ScigetUpdates");
+    }
+
+    std::env::temp_dir().join("sciget-updates")
+}
+
+struct PartFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl PartFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PartFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Downloads a signed release artifact over HTTPS, streams it through SHA-256 verification against
+/// the Ed25519-signed `expected_sha256_hex` and `expected_size`, and atomically promotes it to
+/// `dest_dir/<filename>`. Any size/hash/network error deletes the temporary `.part` file.
+pub fn download_and_verify_update(
+    download_url: &str,
+    signed_version: &str,
+    expected_sha256_hex: &str,
+    expected_size: u64,
+    dest_dir: &Path,
+) -> Result<PathBuf, UpdateCheckError> {
+    if expected_size == 0 || expected_size > MAX_UPDATE_ARCHIVE_BYTES {
+        return Err(UpdateCheckError::Verification(format!(
+            "unexpected update archive size {expected_size} bytes"
+        )));
+    }
+    let expected_checksum = Checksum::from_hex_sha256(expected_sha256_hex)
+        .map_err(|e| UpdateCheckError::Malformed(e.to_string()))?;
+    let expected_hex = expected_checksum.to_hex();
+
+    let (filename, is_loopback_http) = validate_download_target(download_url, signed_version)?;
+    fs::create_dir_all(dest_dir).map_err(|e| UpdateCheckError::Io(e.to_string()))?;
+
+    let part_path = dest_dir.join(format!("{filename}.{}.part", Uuid::new_v4()));
+    let mut guard = PartFileGuard::new(part_path.clone());
+
+    let config = ureq::Agent::config_builder()
+        .https_only(!is_loopback_http)
+        .max_redirects(5)
+        .timeout_global(Some(Duration::from_secs(300)))
+        .build();
+    let agent = ureq::Agent::new_with_config(config);
+    let mut resp = agent
+        .get(download_url)
+        .call()
+        .map_err(|e| UpdateCheckError::Network(e.to_string()))?;
+
+    let file = File::create(&part_path).map_err(|e| UpdateCheckError::Io(e.to_string()))?;
+    let mut writer = BufWriter::new(file);
+    let mut reader = resp.body_mut().as_reader();
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut written: u64 = 0;
+
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| UpdateCheckError::Network(e.to_string()))?;
+        if n == 0 {
+            break;
+        }
+        written = written.saturating_add(n as u64);
+        if written > expected_size {
+            return Err(UpdateCheckError::Verification(format!(
+                "downloaded archive exceeded signed size ({expected_size} bytes)"
+            )));
+        }
+        hasher.update(&buf[..n]);
+        writer
+            .write_all(&buf[..n])
+            .map_err(|e| UpdateCheckError::Io(e.to_string()))?;
+    }
+
+    writer
+        .flush()
+        .map_err(|e| UpdateCheckError::Io(e.to_string()))?;
+    drop(writer);
+
+    if written != expected_size {
+        return Err(UpdateCheckError::Verification(format!(
+            "downloaded archive size mismatch: expected {expected_size} bytes, got {written}"
+        )));
+    }
+
+    let digest = hasher.finalize();
+    let mut actual_hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut actual_hex, "{byte:02x}");
+    }
+    if actual_hex != expected_hex {
+        return Err(UpdateCheckError::Verification(format!(
+            "SHA-256 mismatch: expected {expected_hex}, got {actual_hex}"
+        )));
+    }
+
+    let final_path = dest_dir.join(&filename);
+    #[cfg(target_os = "windows")]
+    if final_path.exists() {
+        let _ = fs::remove_file(&final_path);
+    }
+    fs::rename(&part_path, &final_path).map_err(|e| UpdateCheckError::Io(e.to_string()))?;
+    guard.disarm();
+    Ok(final_path)
 }
 
 #[cfg(test)]
@@ -681,5 +854,85 @@ mod tests {
             verify_signed_manifest(&huge, &[pub_b64.as_str()], "0.1.0", "linux-x86_64", None),
             Err(UpdateCheckError::TooLarge)
         ));
+    }
+
+    fn spawn_single_response_server(body: Vec<u8>) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::Write as _;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req_buf = [0u8; 1024];
+                let _ = stream.read(&mut req_buf);
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&body);
+                let _ = stream.flush();
+            }
+        });
+        (
+            format!("http://127.0.0.1:{port}/Sciget-linux-x86_64.tar.zst"),
+            handle,
+        )
+    }
+
+    #[test]
+    fn download_and_verify_update_checks_sha256_and_size_and_cleans_up_on_mismatch() {
+        let payload = b"verified-sciget-release-archive-bytes-0123456789".to_vec();
+        let checksum = sha256_checksum(&payload).to_hex();
+        let tmp_dir = std::env::temp_dir().join(format!("sciget-upd-test-{}", Uuid::new_v4()));
+
+        // Happy path: matching SHA-256 and exact byte length promotes atomically.
+        let (url, srv) = spawn_single_response_server(payload.clone());
+        let saved = download_and_verify_update(
+            &url,
+            "0.2.0",
+            &checksum,
+            payload.len() as u64,
+            &tmp_dir,
+        )
+        .expect("verified download should succeed");
+        let _ = srv.join();
+        assert_eq!(saved, tmp_dir.join("Sciget-linux-x86_64.tar.zst"));
+        assert_eq!(fs::read(&saved).unwrap(), payload);
+
+        // Tampered bytes (same length, different content) must fail and leave no .part files.
+        let mut tampered = payload.clone();
+        tampered[0] ^= 0xff;
+        let bad_dir = tmp_dir.join("tampered");
+        let (bad_url, bad_srv) = spawn_single_response_server(tampered);
+        let err = download_and_verify_update(
+            &bad_url,
+            "0.2.0",
+            &checksum,
+            payload.len() as u64,
+            &bad_dir,
+        )
+        .unwrap_err();
+        let _ = bad_srv.join();
+        assert!(matches!(err, UpdateCheckError::Verification(_)));
+        assert_eq!(fs::read_dir(&bad_dir).unwrap().count(), 0);
+
+        // Truncated/oversized download must fail and leave no .part files.
+        let short_dir = tmp_dir.join("short");
+        let (short_url, short_srv) = spawn_single_response_server(payload[..10].to_vec());
+        let err = download_and_verify_update(
+            &short_url,
+            "0.2.0",
+            &checksum,
+            payload.len() as u64,
+            &short_dir,
+        )
+        .unwrap_err();
+        let _ = short_srv.join();
+        assert!(matches!(err, UpdateCheckError::Verification(_)));
+        assert_eq!(fs::read_dir(&short_dir).unwrap().count(), 0);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

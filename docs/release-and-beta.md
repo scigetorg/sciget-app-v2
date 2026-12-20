@@ -40,10 +40,10 @@ Create an environment named **`release`** with required reviewers enabled. Both 
 | --- | --- |
 | `SCIGET_UPDATE_PUBKEY` | Primary Base64 32-byte Ed25519 verifying key baked into release binaries at compile time |
 | `SCIGET_UPDATE_PUBKEY_NEXT` | Optional rotation slot for zero-downtime key rotation |
-| `NDAPPX_MACOS_ARM64_URL` / `NDAPPX_MACOS_ARM64_SHA256` | HTTPS download URL and mandatory SHA-256 digest for bundled Apple Silicon `NeurodeskAppX` |
-| `NDAPPX_WINDOWS_X64_URL` / `NDAPPX_WINDOWS_X64_SHA256` | HTTPS download URL and mandatory SHA-256 digest for bundled `NeurodeskAppX.exe` |
-| `NDAPPX_LINUX_X64_URL` / `NDAPPX_LINUX_X64_SHA256` | HTTPS download URL and mandatory SHA-256 digest for bundled Linux x64 `NeurodeskAppX` |
-| `NDAPPX_LINUX_ARM64_URL` / `NDAPPX_LINUX_ARM64_SHA256` | HTTPS download URL and mandatory SHA-256 digest for bundled Linux arm64 `NeurodeskAppX` |
+| `NDAPPX_MACOS_ARM64_URL` / `NDAPPX_MACOS_ARM64_SHA256` | Optional prebuilt override (HTTPS URL + mandatory SHA-256); when unset, `release.yml` builds `NeurodeskAppX` from the pinned `neurodesk/crumblecracker` commit |
+| `NDAPPX_WINDOWS_X64_URL` / `NDAPPX_WINDOWS_X64_SHA256` | Optional prebuilt override (HTTPS URL + mandatory SHA-256); otherwise built from pinned `crumblecracker` |
+| `NDAPPX_LINUX_X64_URL` / `NDAPPX_LINUX_X64_SHA256` | Optional prebuilt override (HTTPS URL + mandatory SHA-256); otherwise built from pinned `crumblecracker` |
+| `NDAPPX_LINUX_ARM64_URL` / `NDAPPX_LINUX_ARM64_SHA256` | Optional prebuilt override (HTTPS URL + mandatory SHA-256); otherwise built from pinned `crumblecracker` |
 
 > **Security invariant:** Any `NDAPPX_*_URL` without a matching `NDAPPX_*_SHA256` fails the release build immediately so unchecked binaries can never be signed or notarized.
 

@@ -22,6 +22,11 @@ concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
+env:
+  NDAPPX_REPO: neurodesk/crumblecracker
+  NDAPPX_REF: 348ca929c3c512bb315a3ccf7d1953f2b396ffd1
+  NDAPPX_VERSION: v0.11.0-348ca929
+
 jobs:
   resolve-metadata:
     runs-on: ubuntu-latest
@@ -117,7 +122,39 @@ jobs:
           SCIGET_UPDATE_PUBKEY: ${{ vars.SCIGET_UPDATE_PUBKEY }}
           SCIGET_UPDATE_PUBKEY_NEXT: ${{ vars.SCIGET_UPDATE_PUBKEY_NEXT }}
         run: cargo build --release -p sciget-app-v2
-      - name: Stage Sciget.app bundle (with SHA-256 verified NeurodeskAppX on ARM64)
+      - name: Checkout pinned NeurodeskAppX source (macOS ARM64)
+        if: matrix.bundle_ndappx && vars.NDAPPX_MACOS_ARM64_URL == ''
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.NDAPPX_REPO }}
+          ref: ${{ env.NDAPPX_REF }}
+          path: _ndappx_src
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Set up Go for NeurodeskAppX (macOS ARM64)
+        if: matrix.bundle_ndappx && vars.NDAPPX_MACOS_ARM64_URL == ''
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: _ndappx_src/go.mod
+          cache-dependency-path: _ndappx_src/go.sum
+      - name: Build NeurodeskAppX from pinned crumblecracker commit (macOS ARM64)
+        if: matrix.bundle_ndappx && vars.NDAPPX_MACOS_ARM64_URL == ''
+        run: |
+          set -euo pipefail
+          cd _ndappx_src
+          go run ./internal/core/cmd/build-guestinit -arch arm64
+          build_date="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          ldflags="-X github.com/tinyrange/crumblecracker/internal/version.Release=${NDAPPX_VERSION} -X github.com/tinyrange/crumblecracker/internal/version.Commit=${NDAPPX_REF} -X github.com/tinyrange/crumblecracker/internal/version.Dirty=false -X github.com/tinyrange/crumblecracker/internal/version.BuildDate=${build_date}"
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build \
+            -buildvcs=false \
+            -trimpath \
+            -ldflags "$ldflags" \
+            -o "../NeurodeskAppX" \
+            ./cmd/ndappx
+          cd ..
+          chmod +x NeurodeskAppX
+          ./NeurodeskAppX --help 2>&1 | grep -F "Usage of NeurodeskAppX"
+      - name: Stage Sciget.app bundle (with NeurodeskAppX on ARM64)
         env:
           VERSION: ${{ needs.resolve-metadata.outputs.version }}
           SEQUENCE: ${{ needs.resolve-metadata.outputs.sequence }}
@@ -127,14 +164,20 @@ jobs:
         run: |
           set -euo pipefail
           NDAPPX_ARG="none"
-          if [ "$BUNDLE_NDAPPX" = "true" ] && [ -n "$NDAPPX_URL" ]; then
-            if [ -z "$NDAPPX_SHA256" ]; then
-              echo "::error::NDAPPX_MACOS_ARM64_SHA256 must be pinned whenever NDAPPX_MACOS_ARM64_URL is set"
+          if [ "$BUNDLE_NDAPPX" = "true" ]; then
+            if [ -n "$NDAPPX_URL" ]; then
+              if [ -z "$NDAPPX_SHA256" ]; then
+                echo "::error::NDAPPX_MACOS_ARM64_SHA256 must be pinned whenever NDAPPX_MACOS_ARM64_URL is set"
+                exit 1
+              fi
+              curl -fsSL --proto '=https' --tlsv1.2 "$NDAPPX_URL" -o NeurodeskAppX
+              printf '%s  NeurodeskAppX\n' "$NDAPPX_SHA256" | shasum -a 256 -c -
+              chmod +x NeurodeskAppX
+            fi
+            if [ ! -f NeurodeskAppX ]; then
+              echo "::error::Expected bundled NeurodeskAppX binary for macOS ARM64"
               exit 1
             fi
-            curl -fsSL --proto '=https' --tlsv1.2 "$NDAPPX_URL" -o NeurodeskAppX
-            printf '%s  NeurodeskAppX\n' "$NDAPPX_SHA256" | shasum -a 256 -c -
-            chmod +x NeurodeskAppX
             NDAPPX_ARG="NeurodeskAppX"
           fi
           cargo run -p xtask -- stage-macos-bundle \
@@ -222,6 +265,12 @@ jobs:
               xcrun stapler staple dist/Sciget.app
               rm -f dist/Sciget-notary.zip
             fi
+          elif [ -f dist/Sciget.app/Contents/Helpers/NeurodeskAppX ]; then
+            # Ad-hoc sign with com.apple.security.hypervisor so Hypervisor.framework works on
+            # Apple Silicon even on unsigned alpha/beta builds.
+            codesign --force --sign - \
+              --entitlements packaging/macos/ndappx.entitlements.plist \
+              dist/Sciget.app/Contents/Helpers/NeurodeskAppX
           fi
 
           hdiutil create -volname "Sciget" -srcfolder dist/Sciget.app -ov -format UDZO "$DMG_PATH"
@@ -269,7 +318,37 @@ jobs:
           SCIGET_UPDATE_PUBKEY: ${{ vars.SCIGET_UPDATE_PUBKEY }}
           SCIGET_UPDATE_PUBKEY_NEXT: ${{ vars.SCIGET_UPDATE_PUBKEY_NEXT }}
         run: cargo build --release -p sciget-app-v2
-      - name: Fetch SHA-256 verified NeurodeskAppX.exe, Authenticode sign, and package NSIS + zip
+      - name: Checkout pinned NeurodeskAppX source (Windows x64)
+        if: vars.NDAPPX_WINDOWS_X64_URL == ''
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.NDAPPX_REPO }}
+          ref: ${{ env.NDAPPX_REF }}
+          path: _ndappx_src
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Set up Go for NeurodeskAppX (Windows x64)
+        if: vars.NDAPPX_WINDOWS_X64_URL == ''
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: _ndappx_src/go.mod
+          cache-dependency-path: _ndappx_src/go.sum
+      - name: Build NeurodeskAppX.exe from pinned crumblecracker commit (Windows x64)
+        if: vars.NDAPPX_WINDOWS_X64_URL == ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd _ndappx_src
+          env -u GOOS -u GOARCH go run ./internal/core/cmd/build-guestinit -arch amd64
+          build_date="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          ldflags="-X github.com/tinyrange/crumblecracker/internal/version.Release=${NDAPPX_VERSION} -X github.com/tinyrange/crumblecracker/internal/version.Commit=${NDAPPX_REF} -X github.com/tinyrange/crumblecracker/internal/version.Dirty=false -X github.com/tinyrange/crumblecracker/internal/version.BuildDate=${build_date} -H=windowsgui"
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build \
+            -buildvcs=false \
+            -trimpath \
+            -ldflags "$ldflags" \
+            -o "../NeurodeskAppX.exe" \
+            ./cmd/ndappx
+      - name: Bundle NeurodeskAppX.exe, Authenticode sign, and package NSIS + zip
         shell: pwsh
         env:
           VERSION: ${{ needs.resolve-metadata.outputs.version }}
@@ -297,10 +376,17 @@ jobs:
             if ($actualHash -ne $env:NDAPPX_SHA256.Trim().ToLowerInvariant()) {
               throw "NeurodeskAppX.exe SHA-256 mismatch: got $actualHash"
             }
-            $ndappxAbs = (Resolve-Path "NeurodeskAppX.exe").Path
-            $nsisArgs += "/DNDAPPX_BIN=$ndappxAbs"
-            $zipFiles += $ndappxAbs
           }
+          if (-not (Test-Path "NeurodeskAppX.exe")) {
+            throw "Expected bundled NeurodeskAppX.exe binary for Windows x64"
+          }
+          $helpProc = Start-Process -FilePath ".\NeurodeskAppX.exe" -ArgumentList "--help" -Wait -PassThru
+          if ($helpProc.ExitCode -ne 0) {
+            throw "NeurodeskAppX.exe --help failed with exit code $($helpProc.ExitCode)"
+          }
+          $ndappxAbs = (Resolve-Path "NeurodeskAppX.exe").Path
+          $nsisArgs += "/DNDAPPX_BIN=$ndappxAbs"
+          $zipFiles += $ndappxAbs
 
           $signEnabled = -not [string]::IsNullOrWhiteSpace($env:SIGN_PFX_B64)
           if ((-not $signEnabled) -and ($env:IS_TAG -eq "true") -and ($env:IS_PRERELEASE -ne "true")) {
@@ -398,7 +484,47 @@ jobs:
             exit 1
           fi
           echo "Verified Linux glibc ceiling <= 2.35"
-      - name: Build .deb, .rpm, and .tar.zst packages (with SHA-256 verified NeurodeskAppX)
+      - name: Checkout pinned NeurodeskAppX source (Linux ${{ matrix.deb_arch }})
+        if: vars[matrix.ndappx_url_var] == ''
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.NDAPPX_REPO }}
+          ref: ${{ env.NDAPPX_REF }}
+          path: _ndappx_src
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Set up Go for NeurodeskAppX (Linux ${{ matrix.deb_arch }})
+        if: vars[matrix.ndappx_url_var] == ''
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: _ndappx_src/go.mod
+          cache-dependency-path: _ndappx_src/go.sum
+      - name: Build NeurodeskAppX from pinned crumblecracker commit (Linux ${{ matrix.deb_arch }})
+        if: vars[matrix.ndappx_url_var] == ''
+        env:
+          DEB_ARCH: ${{ matrix.deb_arch }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist-linux
+          cd _ndappx_src
+          env -u GOOS -u GOARCH go run ./internal/core/cmd/build-guestinit -arch "$DEB_ARCH"
+          build_date="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          ldflags="-X github.com/tinyrange/crumblecracker/internal/version.Release=${NDAPPX_VERSION} -X github.com/tinyrange/crumblecracker/internal/version.Commit=${NDAPPX_REF} -X github.com/tinyrange/crumblecracker/internal/version.Dirty=false -X github.com/tinyrange/crumblecracker/internal/version.BuildDate=${build_date}"
+          CGO_ENABLED=0 GOOS=linux GOARCH="$DEB_ARCH" go build \
+            -buildvcs=false \
+            -trimpath \
+            -ldflags "$ldflags" \
+            -o "../dist-linux/NeurodeskAppX" \
+            ./cmd/ndappx
+          cd ..
+          chmod +x dist-linux/NeurodeskAppX
+          ./dist-linux/NeurodeskAppX --help 2>&1 | grep -F "Usage of NeurodeskAppX"
+          BAD_ND_GLIBC="$(readelf --version-info dist-linux/NeurodeskAppX 2>/dev/null | grep -oE 'GLIBC_2\.(3[6-9]|[4-9][0-9])' | sort -u || true)"
+          if [ -n "$BAD_ND_GLIBC" ]; then
+            echo "::error::NeurodeskAppX requires glibc newer than 2.35: $BAD_ND_GLIBC"
+            exit 1
+          fi
+      - name: Build .deb, .rpm, and .tar.zst packages (with bundled NeurodeskAppX)
         env:
           VERSION: ${{ needs.resolve-metadata.outputs.version }}
           DEB_ARCH: ${{ matrix.deb_arch }}
@@ -410,8 +536,6 @@ jobs:
           mkdir -p out dist-linux
           cp target/release/sciget-app-v2 dist-linux/sciget-app-v2
 
-          NDAPPX_PATH=""
-          RPM_NDAPPX_ARGS=()
           if [ -n "$NDAPPX_URL" ]; then
             if [ -z "$NDAPPX_SHA256" ]; then
               echo "::error::SHA-256 checksum variable must be pinned whenever NeurodeskAppX URL is set"
@@ -420,9 +544,13 @@ jobs:
             curl -fsSL --proto '=https' --tlsv1.2 "$NDAPPX_URL" -o dist-linux/NeurodeskAppX
             printf '%s  dist-linux/NeurodeskAppX\n' "$NDAPPX_SHA256" | sha256sum -c -
             chmod +x dist-linux/NeurodeskAppX
-            NDAPPX_PATH="$PWD/dist-linux/NeurodeskAppX"
-            RPM_NDAPPX_ARGS=(--define "_ndappx_bin $NDAPPX_PATH")
           fi
+          if [ ! -f dist-linux/NeurodeskAppX ]; then
+            echo "::error::Expected bundled NeurodeskAppX binary for Linux ${DEB_ARCH}"
+            exit 1
+          fi
+          NDAPPX_PATH="$PWD/dist-linux/NeurodeskAppX"
+          RPM_NDAPPX_ARGS=(--define "_ndappx_bin $NDAPPX_PATH")
 
           ./packaging/linux/build-deb.sh \
             "$VERSION" \

@@ -1086,7 +1086,8 @@ fn control_coverage_ledger_every_keyed_interactive_control_is_exercised() {
             }
         }
 
-        // Also exercise the `btn-settings-open-update-url` button rendered in `settings-updates-available`.
+        // Also exercise the update download/open/copy buttons rendered in `settings-updates-available`
+        // and `settings-updates-downloaded`.
         let mut us = AppState::default_for_scene();
         SCENES
             .iter()
@@ -1097,6 +1098,24 @@ fn control_coverage_ledger_every_keyed_interactive_control_is_exercised() {
         urt.frame(0.0);
         if urt.find("btn-settings-open-update-url").is_some() {
             exercise_click(&mut urt, "btn-settings-open-update-url", 0.1);
+        }
+        if urt.find("btn-settings-download-update").is_some() {
+            exercise_click(&mut urt, "btn-settings-download-update", 0.2);
+        }
+
+        let mut ds = AppState::default_for_scene();
+        SCENES
+            .iter()
+            .find(|&&(n, _)| n == "settings-updates-downloaded")
+            .unwrap()
+            .1(&mut ds);
+        let mut drt = Runtime::new(ds, view, (980.0, 680.0), Env::new(false, 1.0));
+        drt.frame(0.0);
+        if drt.find("btn-settings-copy-update-path").is_some() {
+            exercise_click(&mut drt, "btn-settings-copy-update-path", 0.1);
+        }
+        if drt.find("btn-settings-open-update-url").is_some() {
+            exercise_click(&mut drt, "btn-settings-open-update-url", 0.2);
         }
     }
 
@@ -1319,22 +1338,30 @@ fn t2_update_sequence_persists_non_regressing_and_download_disabled_while_sessio
     });
     assert_eq!(s.update_sequence, Some(seq));
 
-    // When an update is available and Idle, the release page button is enabled.
+    // When an update is available and Idle, both verified download and release page buttons are enabled.
     s.overlay = Overlay::Settings(SettingsTab::Updates);
     s.update_status = UpdateUiStatus::Available {
         version: "0.2.0".into(),
         url: "https://github.com/scigetorg/sciget-app-v2/releases/tag/v0.2.0".into(),
+        download_url: "https://github.com/scigetorg/sciget-app-v2/releases/download/v0.2.0/Sciget-linux-x86_64.tar.zst".into(),
+        sha256_hex: "0".repeat(64),
+        size: 54_000_000,
     };
     let mut idle_rt = Runtime::new(s.clone(), view, (980.0, 680.0), Env::new(false, 1.0));
     idle_rt.frame(0.0);
-    let idle_btn = idle_rt
-        .elements()
-        .into_iter()
-        .find(|e| e.key.as_deref() == Some("btn-settings-open-update-url"))
-        .expect("update release button present when Idle");
-    assert!(!idle_btn.disabled);
+    for key in [
+        "btn-settings-download-update",
+        "btn-settings-open-update-url",
+    ] {
+        let idle_btn = idle_rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("{key} present when Idle"));
+        assert!(!idle_btn.disabled, "{key} must be enabled when Idle");
+    }
 
-    // When a session is active, the release page button is disabled until the session stops.
+    // When a session is active, both update install buttons are disabled until the session stops.
     SCENES
         .iter()
         .find(|&&(n, _)| n == "running-vm")
@@ -1343,13 +1370,18 @@ fn t2_update_sequence_persists_non_regressing_and_download_disabled_while_sessio
     s.overlay = Overlay::Settings(SettingsTab::Updates);
     let mut active_rt = Runtime::new(s, view, (980.0, 680.0), Env::new(false, 1.0));
     active_rt.frame(0.0);
-    let active_btn = active_rt
-        .elements()
-        .into_iter()
-        .find(|e| e.key.as_deref() == Some("btn-settings-open-update-url"))
-        .expect("update release button present when Running");
-    assert!(
-        active_btn.disabled,
-        "update install action must stay disabled while a session is active"
-    );
+    for key in [
+        "btn-settings-download-update",
+        "btn-settings-open-update-url",
+    ] {
+        let active_btn = active_rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("{key} present when Running"));
+        assert!(
+            active_btn.disabled,
+            "{key} must stay disabled while a session is active"
+        );
+    }
 }
