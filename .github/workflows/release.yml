@@ -148,6 +148,7 @@ jobs:
         id: apple_sign_cfg
         env:
           IS_TAG: ${{ needs.resolve-metadata.outputs.is_tag }}
+          IS_PRERELEASE: ${{ needs.resolve-metadata.outputs.is_prerelease }}
           IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
           CERT_P12_B64: ${{ secrets.APPLE_CERT_P12_B64 }}
         run: |
@@ -155,11 +156,11 @@ jobs:
           if [ -n "$IDENTITY" ] && [ -n "$CERT_P12_B64" ]; then
             echo "enabled=true" >> "$GITHUB_OUTPUT"
           else
-            if [ "$IS_TAG" = "true" ]; then
-              echo "::error::APPLE_SIGNING_IDENTITY and APPLE_CERT_P12_B64 are required for tagged macOS releases"
+            if [ "$IS_TAG" = "true" ] && [ "$IS_PRERELEASE" != "true" ]; then
+              echo "::error::APPLE_SIGNING_IDENTITY and APPLE_CERT_P12_B64 are required for stable macOS releases"
               exit 1
             fi
-            echo "::notice::Skipping Apple code signing on unsigned workflow_dispatch dry-run"
+            echo "::warning::Skipping Apple code signing on unsigned prerelease/dry-run build"
             echo "enabled=false" >> "$GITHUB_OUTPUT"
           fi
       - name: Import Apple Developer ID certificate into temporary keychain
@@ -273,6 +274,7 @@ jobs:
         env:
           VERSION: ${{ needs.resolve-metadata.outputs.version }}
           IS_TAG: ${{ needs.resolve-metadata.outputs.is_tag }}
+          IS_PRERELEASE: ${{ needs.resolve-metadata.outputs.is_prerelease }}
           NDAPPX_URL: ${{ vars.NDAPPX_WINDOWS_X64_URL }}
           NDAPPX_SHA256: ${{ vars.NDAPPX_WINDOWS_X64_SHA256 }}
           SIGN_PFX_B64: ${{ secrets.WINDOWS_SIGN_PFX_B64 }}
@@ -301,8 +303,11 @@ jobs:
           }
 
           $signEnabled = -not [string]::IsNullOrWhiteSpace($env:SIGN_PFX_B64)
-          if ((-not $signEnabled) -and ($env:IS_TAG -eq "true")) {
-            throw "WINDOWS_SIGN_PFX_B64 is required for tagged Windows releases"
+          if ((-not $signEnabled) -and ($env:IS_TAG -eq "true") -and ($env:IS_PRERELEASE -ne "true")) {
+            throw "WINDOWS_SIGN_PFX_B64 is required for stable Windows releases"
+          }
+          if (-not $signEnabled) {
+            Write-Host "::warning::Skipping Windows Authenticode signing on unsigned prerelease/dry-run build"
           }
 
           $makensis = (Get-Command makensis -ErrorAction SilentlyContinue)?.Source
