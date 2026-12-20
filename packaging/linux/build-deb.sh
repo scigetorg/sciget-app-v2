@@ -43,13 +43,33 @@ if [ -n "$NDAPPX_BIN" ] && [ -f "$NDAPPX_BIN" ]; then
   install -m 0755 "$NDAPPX_BIN" "$STAGE/usr/libexec/sciget/NeurodeskAppX"
 fi
 
+DEPENDS="libwebkit2gtk-4.1-0, libgtk-3-0"
+if command -v dpkg-shlibdeps >/dev/null 2>&1 && head -c 4 "$APP_BIN" | grep -q $'\x7fELF'; then
+  SHLIB_DIR="$(mktemp -d)"
+  mkdir -p "$SHLIB_DIR/debian"
+  cat > "$SHLIB_DIR/debian/control" <<'EOF'
+Source: sciget-app-v2
+Maintainer: SciGet Contributors <info@neurodesk.org>
+
+Package: sciget-app-v2
+Architecture: any
+EOF
+  if SHLIB_OUT="$(cd "$SHLIB_DIR" && dpkg-shlibdeps -O "$STAGE/usr/bin/sciget-app-v2" 2>/dev/null)"; then
+    DETECTED="${SHLIB_OUT#shlibs:Depends=}"
+    if [ -n "$DETECTED" ]; then
+      DEPENDS="$DETECTED"
+    fi
+  fi
+  rm -rf "$SHLIB_DIR"
+fi
+
 cat > "$STAGE/DEBIAN/control" <<EOF
 Package: sciget-app-v2
 Version: ${DEB_VERSION}
 Section: science
 Priority: optional
 Architecture: ${ARCH}
-Depends: libwebkit2gtk-4.1-0, libgtk-3-0
+Depends: ${DEPENDS}
 Maintainer: SciGet Contributors <info@neurodesk.org>
 Description: Native Rust desktop launcher for Sciget and Neurodesktop
  Built with Rune and NeurodeskAppX --headless, supporting Built-in VMs,
