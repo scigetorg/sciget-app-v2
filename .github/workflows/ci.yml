@@ -8,6 +8,7 @@ on:
       - "**.md"
       - "LICENSE"
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths-ignore:
       - "docs/**"
       - "**.md"
@@ -25,9 +26,11 @@ jobs:
       matrix:
         include: >-
           ${{ fromJSON(
-            github.event_name == 'pull_request'
+            github.event_name == 'pull_request' && github.event.pull_request.draft
+            && '[{"os":"ubuntu-latest","name":"linux-x64","run_clippy":true}]'
+            || (github.event_name == 'pull_request'
             && '[{"os":"ubuntu-latest","name":"linux-x64","run_clippy":true},{"os":"macos-15","name":"macos-arm64","run_clippy":true},{"os":"windows-latest","name":"windows-x64","run_clippy":true}]'
-            || '[{"os":"ubuntu-latest","name":"linux-x64","run_clippy":true},{"os":"macos-15","name":"macos-arm64","run_clippy":true},{"os":"windows-latest","name":"windows-x64","run_clippy":true},{"os":"macos-15-intel","name":"macos-x64","run_clippy":false}]'
+            || '[{"os":"ubuntu-latest","name":"linux-x64","run_clippy":true},{"os":"macos-15","name":"macos-arm64","run_clippy":true},{"os":"windows-latest","name":"windows-x64","run_clippy":true},{"os":"macos-15-intel","name":"macos-x64","run_clippy":false}]')
           ) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
