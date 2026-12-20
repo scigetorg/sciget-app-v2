@@ -17,7 +17,10 @@ Or configure the following manually in **Settings → Environments (`release`)**
 ### GitHub Environment (`release`)
 Create an environment named **`release`** with required reviewers enabled. Both `sign-update-manifest` and `publish-release` run inside this environment so build jobs compiling third-party crates never have access to signing keys or `contents: write`.
 
-### Required Secrets (Tagged Releases)
+### Required Secrets
+
+- **`SCIGET_UPDATE_SIGNING_KEY`** is required for **all** tagged releases (including prereleases) so `latest.json` is always Ed25519-signed.
+- **Apple Developer ID** and **Windows Authenticode** secrets are required for **stable** release tags (e.g. `v1.0.0`) and optional on **prerelease** tags (e.g. `v0.1.0-alpha.1`), which build unsigned OS installers with a CI warning when certificates are not configured.
 
 | Secret | Scope | Used By | Purpose |
 | --- | --- | --- | --- |
