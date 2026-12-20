@@ -1,3 +1,6 @@
+%global debug_package %{nil}
+%global _build_id_links none
+
 Name:           sciget-app-v2
 Version:        %{?_version:%{_version}}%{!?_version:0.1.0}
 Release:        1%{?dist}

@@ -101,7 +101,10 @@ impl Catalog {
             if is_catalog_only(&raw_entry) {
                 continue;
             }
-            match validate_entry(&id, raw_entry, app_version) {
+            let fallback_vm = fallback
+                .and_then(|f| f.get(&id))
+                .and_then(|e| e.vm_support.as_ref());
+            match validate_entry(&id, raw_entry, app_version, fallback_vm) {
                 Ok(entry) => {
                     if !seen_container_names.insert(entry.container_name.clone()) {
                         warnings.push(format!(
@@ -175,6 +178,7 @@ fn validate_entry(
     id: &str,
     raw: RawDomainEntry,
     app_version: &Version,
+    fallback_vm: Option<&VmSupport>,
 ) -> Result<CatalogEntry, Vec<String>> {
     let mut errors = Vec::new();
 
@@ -258,7 +262,8 @@ fn validate_entry(
         }
     }
 
-    // Explicit VM support from catalog `ndappx.image`, plus built-in compatibility mapping
+    // Explicit VM support from catalog `ndappx.image`; when a remote catalog entry omits `ndappx`,
+    // preserve the fallback (bundled) catalog's `vm_support` plus built-in compatibility mapping
     // for Neurodesktop (`neuroimaging`) until `apps-catalog` adds the `ndappx` field.
     let vm_support = match raw.ndappx {
         Some(cfg) => match cfg.image {
@@ -272,11 +277,12 @@ fn validate_entry(
             }
             None => None,
         },
-        None if id == "neuroimaging" => Some(VmSupport {
-            image: "ghcr.io/neurodesk/neurodesktop".to_owned(),
-            default_tag: Some("latest".to_owned()),
+        None => fallback_vm.cloned().or_else(|| {
+            (id == "neuroimaging").then(|| VmSupport {
+                image: "ghcr.io/neurodesk/neurodesktop".to_owned(),
+                default_tag: Some("latest".to_owned()),
+            })
         }),
-        None => None,
     };
 
     if !errors.is_empty() {
@@ -516,5 +522,55 @@ mod tests {
         }"#;
         let err = Catalog::parse_domains_json(raw, &Version::new(2, 2, 0), None).unwrap_err();
         assert_eq!(err, CatalogError::EmptyCatalog);
+    }
+
+    #[test]
+    fn preserves_fallback_vm_support_when_remote_omits_ndappx() {
+        let bundled = r#"{
+            "schemaVersion": 1,
+            "domains": {
+                "genomics": {
+                    "title": "genomics",
+                    "description": "Genomics suite",
+                    "registry": "ghcr.io/scigetorg/genomics",
+                    "defaultVersion": "latest",
+                    "containerName": "genomics",
+                    "volumeMount": "genomics-home",
+                    "defaultStorageMount": "genomics-storage",
+                    "ndappx": {
+                        "image": "ghcr.io/scigetorg/genomics-vm",
+                        "defaultTag": "v1"
+                    }
+                }
+            }
+        }"#;
+        let fallback =
+            Catalog::parse_domains_json(bundled, &Version::new(2, 2, 0), None).unwrap();
+        let remote_without_ndappx = r#"{
+            "schemaVersion": 1,
+            "domains": {
+                "genomics": {
+                    "title": "genomics",
+                    "description": "Genomics suite refreshed",
+                    "registry": "ghcr.io/scigetorg/genomics",
+                    "defaultVersion": "2026-12",
+                    "containerName": "genomics",
+                    "volumeMount": "genomics-home",
+                    "defaultStorageMount": "genomics-storage"
+                }
+            }
+        }"#;
+        let refreshed = Catalog::parse_domains_json(
+            remote_without_ndappx,
+            &Version::new(2, 2, 0),
+            Some(&fallback),
+        )
+        .unwrap();
+        let entry = refreshed.get("genomics").expect("genomics entry");
+        assert_eq!(entry.default_version, "2026-12");
+        assert_eq!(
+            entry.vm_image(None).as_deref(),
+            Some("ghcr.io/scigetorg/genomics-vm:v1")
+        );
     }
 }

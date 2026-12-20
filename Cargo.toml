@@ -11,7 +11,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.3"
 edition = "2024"
 license = "BSD-3-Clause"
 repository = "https://github.com/scigetorg/sciget-app-v2"
@@ -29,6 +29,7 @@ ureq = { version = "3", default-features = false, features = ["json", "rustls"] 
 uuid = { version = "1", features = ["v4"] }
 url = "2"
 semver = "1"
+sha2 = "0.11"
 base64 = "0.22"
 thiserror = "2"
 log = "0.4"

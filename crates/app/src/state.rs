@@ -28,7 +28,8 @@ use semver::Version;
 use crate::glass_host::GlassHost;
 use crate::jupyter_host::JupyterHost;
 use crate::runner::{
-    EffectRunner, check_for_updates_async, fetch_release_tags_async, refresh_catalog_async,
+    EffectRunner, check_for_updates_async, download_verified_update_async,
+    fetch_release_tags_async, refresh_catalog_async,
 };
 use crate::shell::{TrayHost, post_session_ready_notification};
 
@@ -49,7 +50,23 @@ pub enum UpdateUiStatus {
     },
     Available {
         version: String,
-        /// Trusted GitHub release page / download URL verified against the signed version.
+        /// Trusted GitHub release page URL derived from the signed version.
+        url: String,
+        /// Pinned HTTPS release archive URL verified against `v{version}`.
+        download_url: String,
+        /// Lowercase SHA-256 hex digest covered by the Ed25519 manifest signature.
+        sha256_hex: String,
+        /// Exact archive byte length covered by the Ed25519 manifest signature.
+        size: u64,
+    },
+    Downloading {
+        version: String,
+    },
+    Downloaded {
+        version: String,
+        /// Local filesystem path where the SHA-256 verified archive was saved.
+        path: String,
+        /// Trusted GitHub release page URL derived from the signed version.
         url: String,
     },
     Error(String),
@@ -266,7 +283,10 @@ impl AppState {
     }
 
     pub fn trigger_update_check(&mut self) {
-        if matches!(self.update_status, UpdateUiStatus::Checking) {
+        if matches!(
+            self.update_status,
+            UpdateUiStatus::Checking | UpdateUiStatus::Downloading { .. }
+        ) {
             return;
         }
         if let Some(ref handle) = self.app_handle {
@@ -281,6 +301,44 @@ impl AppState {
                     env!("CARGO_PKG_VERSION")
                 ),
             };
+        }
+    }
+
+    pub fn trigger_update_download(&mut self) {
+        if self.session.is_active() {
+            return;
+        }
+        let UpdateUiStatus::Available {
+            version,
+            url,
+            download_url,
+            sha256_hex,
+            size,
+        } = self.update_status.clone()
+        else {
+            return;
+        };
+
+        if let Some(handle) = self.app_handle.clone() {
+            self.update_check_req_id = self.update_check_req_id.wrapping_add(1);
+            let req_id = self.update_check_req_id;
+            self.update_status = UpdateUiStatus::Downloading {
+                version: version.clone(),
+            };
+            self.push_log(format!(
+                "Downloading & verifying SHA-256 for signed update v{version}..."
+            ));
+            download_verified_update_async(
+                handle,
+                req_id,
+                version,
+                url,
+                download_url,
+                sha256_hex,
+                size,
+            );
+        } else {
+            self.update_status = UpdateUiStatus::Downloading { version };
         }
     }
 
@@ -1089,6 +1147,23 @@ pub const SCENES: &[SceneEntry] = &[
         s.overlay = Overlay::Settings(SettingsTab::Updates);
         s.update_status = UpdateUiStatus::Available {
             version: "0.2.0".into(),
+            url: "https://github.com/scigetorg/sciget-app-v2/releases/tag/v0.2.0".into(),
+            download_url: "https://github.com/scigetorg/sciget-app-v2/releases/download/v0.2.0/Sciget-linux-x86_64.tar.zst".into(),
+            sha256_hex: "0".repeat(64),
+            size: 54_000_000,
+        };
+    }),
+    ("settings-updates-downloading", |s| {
+        s.overlay = Overlay::Settings(SettingsTab::Updates);
+        s.update_status = UpdateUiStatus::Downloading {
+            version: "0.2.0".into(),
+        };
+    }),
+    ("settings-updates-downloaded", |s| {
+        s.overlay = Overlay::Settings(SettingsTab::Updates);
+        s.update_status = UpdateUiStatus::Downloaded {
+            version: "0.2.0".into(),
+            path: "/Users/researcher/Downloads/ScigetUpdates/Sciget-darwin-aarch64.tar.zst".into(),
             url: "https://github.com/scigetorg/sciget-app-v2/releases/tag/v0.2.0".into(),
         };
     }),
