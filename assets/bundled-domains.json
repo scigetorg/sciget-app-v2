@@ -122,9 +122,9 @@
       "eessi_stacks": [
         "2025.06"
       ],
-      "title": "moleculardesktop",
+      "title": "molecularimagingdesktop",
       "description": "Molecular imaging research: PET, SPECT, kinetic modelling, radiomics, multimodal registration, and quantitative analysis",
-      "registry": "ghcr.io/scigetorg/moleculardesktop",
+      "registry": "ghcr.io/scigetorg/molecularimagingdesktop",
       "defaultVersion": "latest",
       "containerName": "moleculardesktop",
       "volumeMount": "moleculardesktop-home",
