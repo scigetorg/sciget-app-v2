@@ -18,8 +18,8 @@ pub use builtin_vm::{
 };
 pub use catalog_store::{CatalogSource, CatalogStore, CatalogStoreError, LoadedCatalog};
 pub use container::{
-    ContainerError, detect_shared_host, probe_container_engine, start_container,
-    stop_owned_container, wait_for_jupyter_ready,
+    ContainerError, detect_shared_host, probe_container_engine, pull_container_image,
+    start_container, stop_owned_container, wait_for_jupyter_ready,
 };
 pub use legacy_import::{ImportSummary, import_legacy_electron_settings};
 pub use nfs::{MountEntry, detect_nfs_on_linux, find_mount_for_path, is_nfs_mount, parse_proc_mounts};

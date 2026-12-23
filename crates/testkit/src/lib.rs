@@ -33,6 +33,8 @@ pub enum FakeScenario {
     PullFailed,
     GpuFallback,
     SlowPull,
+    /// The download needs two hours, so it fails when the pull allows less.
+    TwoHourPull,
     SlowBoot,
     CrashWhileRunning,
 }
@@ -45,6 +47,7 @@ impl FakeScenario {
             "pull_failed" => Self::PullFailed,
             "gpu_fallback" => Self::GpuFallback,
             "slow_pull" => Self::SlowPull,
+            "two_hour_pull" => Self::TwoHourPull,
             "slow_boot" => Self::SlowBoot,
             "crash_while_running" => Self::CrashWhileRunning,
             _ => Self::Ok,
@@ -62,6 +65,7 @@ struct ServerState {
     shutdown_attempts: AtomicU32,
     shutting_down: AtomicBool,
     vm_started: AtomicBool,
+    pull_timeout_seconds: AtomicU32,
     jupyter_port: AtomicU32,
     poll_counts: Mutex<HashMap<String, u32>>,
     idempotency: Mutex<HashMap<String, IdempotencyRecord>>,
@@ -99,6 +103,7 @@ impl FakeNdappxServer {
             shutdown_attempts: AtomicU32::new(0),
             shutting_down: AtomicBool::new(false),
             vm_started: AtomicBool::new(false),
+            pull_timeout_seconds: AtomicU32::new(0),
             jupyter_port: AtomicU32::new(18888),
             poll_counts: Mutex::new(HashMap::new()),
             idempotency: Mutex::new(HashMap::new()),
@@ -370,7 +375,9 @@ fn dispatch_get(path: &str, state: &ServerState) -> (u16, String) {
             *count += 1;
 
             if op_id == "op_pull_1" {
-                if state.scenario == FakeScenario::PullFailed {
+                let timed_out = state.scenario == FakeScenario::TwoHourPull
+                    && state.pull_timeout_seconds.load(Ordering::Relaxed) < 7200;
+                if state.scenario == FakeScenario::PullFailed || timed_out {
                     return (
                         200,
                         json!({
@@ -571,6 +578,10 @@ fn dispatch_post(path: &str, body: &str, state: &ServerState) -> (u16, Option<St
                         error_envelope("invalid_request", "unknown PullRequest field", false),
                     );
                 }
+                let timeout = obj.get("timeout_seconds").and_then(Value::as_u64);
+                state
+                    .pull_timeout_seconds
+                    .store(timeout.unwrap_or(1800) as u32, Ordering::Relaxed);
             }
             (
                 202,

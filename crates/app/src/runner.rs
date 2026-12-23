@@ -5,7 +5,6 @@
 use std::fmt;
 use std::net::TcpListener;
 use std::path::PathBuf;
-use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -13,12 +12,12 @@ use std::time::Duration;
 
 use rune::AppHandle;
 use sciget_adapters::{
-    BuiltinVmAdapter, BuiltinVmDiagnostics, CatalogStore, PersistedUpdateSequence,
+    BuiltinVmAdapter, BuiltinVmDiagnostics, CatalogStore, ContainerError, PersistedUpdateSequence,
     PreflightOutcome, PullOutcome, ShutdownOutcome, StartOutcome, UPDATE_CHANNEL,
     UpdateCheckOutcome, check_for_updates, configured_update_feed_url, configured_update_pubkeys,
     current_target_key, default_update_download_dir, detect_nfs_on_linux, detect_shared_host,
     download_and_verify_update, expand_storage_dir, fetch_release_tags, probe_container_engine,
-    start_container, stop_owned_container, wait_for_jupyter_ready,
+    pull_container_image, start_container, stop_owned_container, wait_for_jupyter_ready,
 };
 use sciget_core::container::{ContainerEngine, ContainerLaunchPlan, resolve_container_name};
 use sciget_core::{
@@ -94,6 +93,7 @@ pub struct EffectRunner {
     sink: Arc<dyn EventSink>,
     active_attempt: Arc<AtomicU64>,
     active_container: Arc<Mutex<Option<ActiveContainer>>>,
+    active_pull: Arc<Mutex<()>>,
 }
 
 impl fmt::Debug for EffectRunner {
@@ -111,6 +111,7 @@ impl EffectRunner {
             sink,
             active_attempt: Arc::new(AtomicU64::new(0)),
             active_container: Arc::new(Mutex::new(None)),
+            active_pull: Arc::new(Mutex::new(())),
         }
     }
 
@@ -236,6 +237,7 @@ impl EffectRunner {
                     let vm = Arc::clone(&self.vm);
                     let sink = Arc::clone(&self.sink);
                     let active = Arc::clone(&self.active_attempt);
+                    let active_pull = Arc::clone(&self.active_pull);
                     spawn_worker("sciget-pull", move || {
                         let is_cancelled = || active.load(Ordering::Acquire) != attempt.0;
                         match spec.backend {
@@ -300,58 +302,48 @@ impl EffectRunner {
                                         spec.image
                                     )),
                                 );
-                                let res = Command::new(engine.executable())
-                                    .args(["pull", &spec.image])
-                                    .output();
+                                // Held until the engine's pull has ended, so shutdown can wait.
+                                let _pulling = active_pull.lock();
+                                let res = pull_container_image(
+                                    engine,
+                                    &spec.image,
+                                    is_cancelled,
+                                    |phase| {
+                                        sink.emit(
+                                            Event::PullProgress {
+                                                attempt,
+                                                progress: PullProgress {
+                                                    phase,
+                                                    ..Default::default()
+                                                },
+                                            },
+                                            None,
+                                        );
+                                    },
+                                );
                                 if is_cancelled() {
                                     return;
                                 }
                                 match res {
-                                    Ok(out) if out.status.success() => {
-                                        sink.emit(
-                                            Event::ImageReady {
-                                                attempt,
-                                                image_id: spec.image.clone(),
-                                            },
-                                            Some(format!("Container image ready: {}", spec.image)),
-                                        );
-                                    }
-                                    Ok(out) => {
-                                        let stderr =
-                                            String::from_utf8_lossy(&out.stderr).trim().to_owned();
-                                        let message = if stderr.is_empty() {
-                                            format!(
-                                                "{} pull exited with {}",
-                                                engine.executable(),
-                                                out.status
-                                            )
-                                        } else {
-                                            stderr
-                                        };
-                                        sink.emit(
-                                            Event::Failed {
-                                                attempt,
-                                                error: SessionError {
-                                                    code: "container_pull_failed".into(),
-                                                    message: message.clone(),
-                                                    phase: Some("pulling".into()),
-                                                    retryable: true,
-                                                    gpu_related: false,
-                                                },
-                                            },
-                                            Some(format!("Image pull failed: {message}")),
-                                        );
-                                    }
+                                    Ok(true) => sink.emit(
+                                        Event::ImageReady {
+                                            attempt,
+                                            image_id: spec.image.clone(),
+                                        },
+                                        Some(format!("Container image ready: {}", spec.image)),
+                                    ),
+                                    Ok(false) => {}
                                     Err(err) => {
-                                        let message = format!(
-                                            "Failed to invoke {}: {err}",
-                                            engine.executable()
-                                        );
+                                        let code = match err {
+                                            ContainerError::Exec { .. } => "container_exec_failed",
+                                            _ => "container_pull_failed",
+                                        };
+                                        let message = err.to_string();
                                         sink.emit(
                                             Event::Failed {
                                                 attempt,
                                                 error: SessionError {
-                                                    code: "container_exec_failed".into(),
+                                                    code: code.into(),
                                                     message: message.clone(),
                                                     phase: Some("pulling".into()),
                                                     retryable: true,
@@ -531,7 +523,9 @@ impl EffectRunner {
                     let vm = Arc::clone(&self.vm);
                     let sink = Arc::clone(&self.sink);
                     let active_container = Arc::clone(&self.active_container);
+                    let active_pull = Arc::clone(&self.active_pull);
                     spawn_worker("sciget-shutdown", move || {
+                        drop(active_pull.lock());
                         if let Some(c) = active_container
                             .lock()
                             .ok()

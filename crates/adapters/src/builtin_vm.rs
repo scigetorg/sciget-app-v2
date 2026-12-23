@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use sciget_core::{
     ArtifactProgress, BackendCapabilities, BootPhase, CvmfsMode, DesktopSurfaceState, GpuChoice,
@@ -24,6 +24,10 @@ pub const NDAPPX_CACHE_DIR_ENV: &str = "SCIGET_NDAPPX_CACHE_DIR";
 pub const NDAPPX_POLL_MS_ENV: &str = "SCIGET_NDAPPX_POLL_MS";
 pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(500);
 pub const DEFAULT_BOOT_TIMEOUT_SECONDS: u32 = 600;
+/// Largest total time the API accepts. Its default of 1800 s stops large images on slow
+/// connections, so `pull_stall_limit` ends a dead download instead.
+pub const PULL_TIMEOUT_SECONDS: u32 = 86_400;
+pub const DEFAULT_PULL_STALL_LIMIT: Duration = Duration::from_secs(600);
 
 #[derive(Debug, Clone)]
 pub struct BuiltinVmConfig {
@@ -36,6 +40,8 @@ pub struct BuiltinVmConfig {
     pub poll_interval: Duration,
     /// Deadline waiting for the stdout JSON readiness line (defaults to 30 s).
     pub ready_timeout: Duration,
+    /// How long an image download may receive nothing before it fails (defaults to 10 min).
+    pub pull_stall_limit: Duration,
     /// Extra child-only environment variables (used safely by tests without mutating process env).
     pub child_env: Vec<(String, String)>,
 }
@@ -53,6 +59,7 @@ impl Default for BuiltinVmConfig {
             cache_dir: None,
             poll_interval,
             ready_timeout: DEFAULT_READY_TIMEOUT,
+            pull_stall_limit: DEFAULT_PULL_STALL_LIMIT,
             child_env: Vec::new(),
         }
     }
@@ -360,7 +367,7 @@ impl BuiltinVmAdapter {
             reference: spec.image.clone(),
             policy: None,
             platform: None,
-            timeout_seconds: None,
+            timeout_seconds: Some(PULL_TIMEOUT_SECONDS),
         }) {
             Ok(acc) => acc,
             Err(err) => {
@@ -371,11 +378,20 @@ impl BuiltinVmAdapter {
             }
         };
 
+        let mut stall = StallClock::default();
+        let mut stalled = false;
         let polled = client.poll_operation_until(&acc.operation_id, |update| {
             if is_cancelled() {
                 return false;
             }
             if let Some(ref prog) = update.progress {
+                let receiving = update.phase == "downloading"
+                    && prog.total_bytes.is_none_or(|t| prog.completed_bytes < t);
+                if stall.idle_time(receiving, prog.completed_bytes) >= self.config.pull_stall_limit
+                {
+                    stalled = !update.state.is_terminal();
+                    return !stalled;
+                }
                 on_progress(map_pull_progress(&update.phase, prog));
             }
             !is_cancelled()
@@ -383,6 +399,21 @@ impl BuiltinVmAdapter {
 
         if is_cancelled() {
             return PullOutcome::Cancelled;
+        }
+
+        if stalled {
+            // The API cannot cancel one pull, so end the process that runs it.
+            self.force_drop_supervisor();
+            return PullOutcome::Failed(SessionError {
+                code: "pull_stalled".into(),
+                message: format!(
+                    "No data was received for {} minutes. Check your internet connection and try again.",
+                    self.config.pull_stall_limit.as_secs() / 60
+                ),
+                phase: Some("pulling".into()),
+                retryable: true,
+                gpu_related: false,
+            });
         }
 
         match polled {
@@ -854,6 +885,32 @@ fn client_error_to_session_error(err: ClientError, phase: &str) -> SessionError 
             retryable: true,
             gpu_related: false,
         },
+    }
+}
+
+/// Measures how long a download has received nothing.
+#[derive(Debug, Default)]
+struct StallClock {
+    last_poll: Option<Instant>,
+    completed_bytes: u64,
+    idle: Duration,
+}
+
+impl StallClock {
+    /// A longer gap between polls means that the computer slept.
+    const MAX_POLL_GAP: Duration = Duration::from_secs(30);
+
+    fn idle_time(&mut self, receiving: bool, completed_bytes: u64) -> Duration {
+        let now = Instant::now();
+        let gap = self.last_poll.map_or(Duration::ZERO, |t| now - t);
+        if !receiving || completed_bytes != self.completed_bytes {
+            self.idle = Duration::ZERO;
+        } else if gap <= Self::MAX_POLL_GAP {
+            self.idle += gap;
+        }
+        self.last_poll = Some(now);
+        self.completed_bytes = completed_bytes;
+        self.idle
     }
 }
 
