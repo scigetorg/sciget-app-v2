@@ -402,7 +402,7 @@ impl BuiltinVmAdapter {
         }
 
         if stalled {
-            // The API cannot cancel one pull, and a retry conflicts with a running one.
+            // The API cannot cancel one pull, so end the process that runs it.
             self.force_drop_supervisor();
             return PullOutcome::Failed(SessionError {
                 code: "pull_stalled".into(),

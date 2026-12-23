@@ -1,6 +1,6 @@
 //! Docker & Podman container lifecycle adapter using typed `Command` argv arrays.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, BufReader, Read};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -68,6 +68,9 @@ pub fn detect_shared_host(engine: ContainerEngine, own_container_name: &str) -> 
         trimmed != own_container_name && trimmed.starts_with("neurodesktop-")
     })
 }
+
+/// Engine output that a failed pull shows. The reason comes last.
+const MAX_ERROR_LINES: usize = 20;
 
 /// Layers of a running `docker pull` or `podman pull`. Neither reports bytes without a terminal.
 #[derive(Debug, Default)]
@@ -146,15 +149,15 @@ fn run_pull(
     for stream in streams.into_iter().flatten() {
         let tx = tx.clone();
         thread::spawn(move || {
-            for line in BufReader::new(stream).lines().map_while(Result::ok) {
-                let _ = tx.send(line);
+            for line in BufReader::new(stream).split(b'\n').map_while(Result::ok) {
+                let _ = tx.send(String::from_utf8_lossy(&line).trim_end().to_owned());
             }
         });
     }
     drop(tx);
 
     let mut layers = PullLayers::default();
-    let mut other_output = Vec::new();
+    let mut other_output = VecDeque::new();
     loop {
         if is_cancelled() {
             let _ = child.kill();
@@ -163,7 +166,12 @@ fn run_pull(
         }
         match lines.recv_timeout(Duration::from_millis(100)) {
             Ok(line) if layers.update(&line) => on_progress(layers.summary(engine)),
-            Ok(line) => other_output.push(line),
+            Ok(line) => {
+                if other_output.len() == MAX_ERROR_LINES {
+                    other_output.pop_front();
+                }
+                other_output.push_back(line);
+            }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
@@ -173,9 +181,11 @@ fn run_pull(
         return Ok(true);
     }
     if other_output.is_empty() {
-        other_output.push(format!("{} pull exited with {status}", engine.executable()));
+        other_output.push_back(format!("{} pull exited with {status}", engine.executable()));
     }
-    Err(ContainerError::PullFailed(other_output.join("\n")))
+    Err(ContainerError::PullFailed(
+        Vec::from(other_output).join("\n"),
+    ))
 }
 
 /// Starts a container using `sciget-core`'s shell-free argv builder and returns its container ID.
@@ -316,12 +326,17 @@ mod tests {
     fn pull_failure_carries_the_engine_error() {
         let err = run_pull(
             ContainerEngine::Podman,
-            pull_script("echo 'Copying blob sha256:ab'; echo 'no space left' >&2; exit 125"),
+            pull_script(
+                "echo 'Copying blob sha256:ab'; printf 'caf\\351: no space left\\n' >&2; exit 125",
+            ),
             || false,
             |_| {},
         )
         .unwrap_err();
-        assert_eq!(err.to_string(), "image download failed: no space left");
+        assert_eq!(
+            err.to_string(),
+            "image download failed: caf\u{fffd}: no space left"
+        );
     }
 
     #[cfg(unix)]

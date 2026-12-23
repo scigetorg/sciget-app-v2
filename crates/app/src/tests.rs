@@ -797,7 +797,7 @@ fn t4_full_stack_pull_may_take_hours() {
 }
 
 #[test]
-fn t4_full_stack_pull_that_receives_nothing_fails_and_can_be_retried() {
+fn t4_full_stack_pull_that_receives_nothing_fails() {
     let (mut state, runner, rx, _guard) = setup_t4_state("slow_pull");
     state.launch_entry("neuroimaging");
 
