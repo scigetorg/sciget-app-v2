@@ -99,6 +99,7 @@ fn setup_t4_state(scenario: &str) -> (AppState, Arc<EffectRunner>, EventRx, Temp
         cache_dir: Some(cache_dir.clone()),
         poll_interval: Duration::from_millis(5),
         ready_timeout: Duration::from_secs(10),
+        pull_stall_limit: Duration::from_secs(3),
         child_env: vec![("FAKE_NDAPPX_SCENARIO".into(), scenario.into())],
     }));
 
@@ -777,6 +778,35 @@ fn t4_full_stack_cancel_during_pull_returns_idle_not_failed() {
     pump_until(&mut state, &rx, Duration::from_secs(10), |s, _| {
         matches!(s.session, Session::Idle)
     });
+    assert!(!runner.has_active_supervisor());
+}
+
+#[test]
+fn t4_full_stack_pull_may_take_hours() {
+    let (mut state, _runner, rx, _guard) = setup_t4_state("two_hour_pull");
+    state.launch_entry("neuroimaging");
+
+    pump_until(&mut state, &rx, Duration::from_secs(20), |s, _| {
+        assert!(
+            !matches!(s.session, Session::Failed { .. }),
+            "{:?}",
+            s.session
+        );
+        matches!(s.session, Session::Running { .. })
+    });
+}
+
+#[test]
+fn t4_full_stack_pull_that_receives_nothing_fails_and_can_be_retried() {
+    let (mut state, runner, rx, _guard) = setup_t4_state("slow_pull");
+    state.launch_entry("neuroimaging");
+
+    pump_until(
+        &mut state,
+        &rx,
+        Duration::from_secs(20),
+        |s, _| matches!(&s.session, Session::Failed { error, .. } if error.code == "pull_stalled"),
+    );
     assert!(!runner.has_active_supervisor());
 }
 

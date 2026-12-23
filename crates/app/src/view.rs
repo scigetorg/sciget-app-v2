@@ -472,7 +472,10 @@ fn main_content(s: &AppState, k: &Kit) -> El {
                     progress.completed_bytes as f64 / 1e9,
                     total as f64 / 1e9
                 ),
-                None => "Working out download size…".into(),
+                None if spec.backend == BackendKind::BuiltinVm => {
+                    "Working out download size…".into()
+                }
+                None => "Large images can take hours on a slow connection.".into(),
             };
             progress_view(
                 k,

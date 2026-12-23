@@ -1,6 +1,9 @@
 //! Docker & Podman container lifecycle adapter using typed `Command` argv arrays.
 
-use std::process::Command;
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Read};
+use std::process::{Command, Stdio};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -12,6 +15,8 @@ use thiserror::Error;
 pub enum ContainerError {
     #[error("failed to execute {engine}: {message}")]
     Exec { engine: String, message: String },
+    #[error("image download failed: {0}")]
+    PullFailed(String),
     #[error("container exited or failed to start: {0}")]
     LaunchFailed(String),
     #[error("Jupyter did not become ready within {0:?}")]
@@ -62,6 +67,115 @@ pub fn detect_shared_host(engine: ContainerEngine, own_container_name: &str) -> 
         let trimmed = name.trim();
         trimmed != own_container_name && trimmed.starts_with("neurodesktop-")
     })
+}
+
+/// Layers of a running `docker pull` or `podman pull`. Neither reports bytes without a terminal.
+#[derive(Debug, Default)]
+struct PullLayers(BTreeMap<String, bool>);
+
+impl PullLayers {
+    /// Returns whether `line` is about a layer.
+    fn update(&mut self, line: &str) -> bool {
+        if let Some(blob) = line.strip_prefix("Copying blob ") {
+            let id = blob.split_whitespace().next().unwrap_or(blob);
+            self.0.entry(id.to_owned()).or_insert(false);
+            return true;
+        }
+        let Some((id, status)) = line.split_once(": ") else {
+            return false;
+        };
+        if id.len() != 12 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return false;
+        }
+        let received = matches!(
+            status,
+            "Download complete" | "Pull complete" | "Already exists"
+        );
+        *self.0.entry(id.to_owned()).or_default() |= received;
+        true
+    }
+
+    fn summary(&self, engine: ContainerEngine) -> String {
+        let total = self.0.len();
+        match engine {
+            ContainerEngine::Docker => {
+                let received = self.0.values().filter(|r| **r).count();
+                format!("{received} of {total} layers downloaded")
+            }
+            // Podman only names each layer when it starts.
+            ContainerEngine::Podman => format!("{total} layers"),
+        }
+    }
+}
+
+/// Downloads `image`, reporting each layer change, and ends the engine's pull on cancel.
+/// Returns `false` when cancelled.
+pub fn pull_container_image(
+    engine: ContainerEngine,
+    image: &str,
+    is_cancelled: impl Fn() -> bool,
+    on_progress: impl FnMut(String),
+) -> Result<bool, ContainerError> {
+    let mut command = Command::new(engine.executable());
+    command.args(["pull", image]);
+    run_pull(engine, command, is_cancelled, on_progress)
+}
+
+fn run_pull(
+    engine: ContainerEngine,
+    mut command: Command,
+    is_cancelled: impl Fn() -> bool,
+    mut on_progress: impl FnMut(String),
+) -> Result<bool, ContainerError> {
+    let exec_error = |e: std::io::Error| ContainerError::Exec {
+        engine: engine.executable().into(),
+        message: e.to_string(),
+    };
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(exec_error)?;
+
+    let (tx, lines) = mpsc::channel();
+    let streams: [Option<Box<dyn Read + Send>>; 2] = [
+        child.stdout.take().map(|s| Box::new(s) as _),
+        child.stderr.take().map(|s| Box::new(s) as _),
+    ];
+    for stream in streams.into_iter().flatten() {
+        let tx = tx.clone();
+        thread::spawn(move || {
+            for line in BufReader::new(stream).lines().map_while(Result::ok) {
+                let _ = tx.send(line);
+            }
+        });
+    }
+    drop(tx);
+
+    let mut layers = PullLayers::default();
+    let mut other_output = Vec::new();
+    loop {
+        if is_cancelled() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(false);
+        }
+        match lines.recv_timeout(Duration::from_millis(100)) {
+            Ok(line) if layers.update(&line) => on_progress(layers.summary(engine)),
+            Ok(line) => other_output.push(line),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    let status = child.wait().map_err(exec_error)?;
+    if status.success() {
+        return Ok(true);
+    }
+    if other_output.is_empty() {
+        other_output.push(format!("{} pull exited with {status}", engine.executable()));
+    }
+    Err(ContainerError::PullFailed(other_output.join("\n")))
 }
 
 /// Starts a container using `sciget-core`'s shell-free argv builder and returns its container ID.
@@ -172,6 +286,58 @@ mod tests {
     use std::net::TcpListener;
 
     use super::*;
+
+    #[cfg(unix)]
+    fn pull_script(script: &str) -> Command {
+        let mut command = Command::new("sh");
+        command.args(["-c", script]);
+        command
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pull_reports_layers_while_it_runs() {
+        let mut seen = Vec::new();
+        let done = run_pull(
+            ContainerEngine::Docker,
+            pull_script(
+                "echo 'fa1d4b5efb45: Pulling fs layer'; echo '08fa60d06373: Pulling fs layer'; \
+                 echo 'fa1d4b5efb45: Download complete'",
+            ),
+            || false,
+            |p| seen.push(p),
+        );
+        assert!(done.unwrap());
+        assert_eq!(seen.last().unwrap(), "1 of 2 layers downloaded");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pull_failure_carries_the_engine_error() {
+        let err = run_pull(
+            ContainerEngine::Podman,
+            pull_script("echo 'Copying blob sha256:ab'; echo 'no space left' >&2; exit 125"),
+            || false,
+            |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), "image download failed: no space left");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancel_ends_the_engine_process() {
+        let started = Instant::now();
+        let pid = std::cell::RefCell::new(String::new());
+        let done = run_pull(
+            ContainerEngine::Podman,
+            pull_script("echo \"Copying blob $$\"; exec sleep 30"),
+            || !pid.borrow().is_empty(),
+            |_| *pid.borrow_mut() = "seen".into(),
+        );
+        assert!(!done.unwrap());
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
 
     #[test]
     fn jupyter_readiness_poller_succeeds_against_loopback_probe() {
