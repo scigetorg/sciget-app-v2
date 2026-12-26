@@ -1366,10 +1366,33 @@ fn t2_update_sequence_persists_non_regressing_and_separates_download_from_instal
         last_sequence: 7,
         last_digest: "sha256:deadbeef".into(),
     };
-    assert!(s.save_update_sequence(seq.clone()).is_ok());
-    assert_eq!(s.update_sequence, Some(seq.clone()));
+    // Memory-only Prefs must fail closed (Err) while still advancing the in-memory watermark.
+    let mem_err = s
+        .save_update_sequence(seq.clone())
+        .expect_err("memory-only prefs must fail closed");
+    assert!(mem_err.contains("memory-only"), "got: {mem_err}");
+    assert_eq!(
+        s.update_sequence,
+        Some(seq.clone()),
+        "in-memory watermark must still advance when durable persistence fails"
+    );
+
+    // Durable Prefs succeeds and enforces monotonic non-regression.
+    let durable_app_id = format!("org.sciget.desktop.test.{}", uuid::Uuid::new_v4().simple());
+    let durable_prefs = rune::prefs::Prefs::open(&durable_app_id);
+    if durable_prefs.is_persistent() {
+        *s.prefs.borrow_mut() = durable_prefs;
+        let seq_next = PersistedUpdateSequence {
+            channel: UPDATE_CHANNEL.into(),
+            last_sequence: 8,
+            last_digest: "sha256:cafebabe".into(),
+        };
+        assert!(s.save_update_sequence(seq_next.clone()).is_ok());
+        assert_eq!(s.update_sequence, Some(seq_next));
+    }
 
     // Stale lower sequence or mismatched channel must never regress the stored sequence.
+    let before = s.update_sequence.clone();
     assert!(
         s.save_update_sequence(PersistedUpdateSequence {
             channel: UPDATE_CHANNEL.into(),
@@ -1378,7 +1401,7 @@ fn t2_update_sequence_persists_non_regressing_and_separates_download_from_instal
         })
         .is_err()
     );
-    assert_eq!(s.update_sequence, Some(seq.clone()));
+    assert_eq!(s.update_sequence, before);
     assert!(
         s.save_update_sequence(PersistedUpdateSequence {
             channel: "beta".into(),
@@ -1387,7 +1410,7 @@ fn t2_update_sequence_persists_non_regressing_and_separates_download_from_instal
         })
         .is_err()
     );
-    assert_eq!(s.update_sequence, Some(seq));
+    assert_eq!(s.update_sequence, before);
 
     // When an update is available and Idle, both verified download and release page buttons are enabled.
     let offer_v2 = VerifiedUpdateOffer {

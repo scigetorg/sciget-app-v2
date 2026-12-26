@@ -20,34 +20,55 @@ pub const DEFAULT_LOG_MAX_FILES: usize = 5;
 pub const MAX_FAILURE_SNAPSHOTS: usize = 10;
 const LOG_CHANNEL_CAPACITY: usize = 2048;
 
-/// Default OS-appropriate application data directory for `org.sciget.desktop`.
-pub fn default_app_data_dir() -> PathBuf {
+/// Returns the OS-private per-user application data directory for `org.sciget.desktop`, or
+/// `None` when no private user home/data directory is configured (refusing to fall back to a
+/// predictable shared `/tmp` directory).
+pub fn private_app_data_dir() -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
-    if let Some(home) = std::env::var_os("HOME") {
-        return PathBuf::from(home).join("Library/Application Support/org.sciget.desktop");
+    if let Some(home) = std::env::var_os("HOME")
+        && !home.is_empty()
+    {
+        return Some(PathBuf::from(home).join("Library/Application Support/org.sciget.desktop"));
     }
     #[cfg(target_os = "windows")]
-    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        return PathBuf::from(local).join("org.sciget.desktop");
+    if let Some(local) = std::env::var_os("LOCALAPPDATA")
+        && !local.is_empty()
+    {
+        return Some(PathBuf::from(local).join("org.sciget.desktop"));
     }
     #[cfg(target_os = "linux")]
     {
         if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
             let p = PathBuf::from(xdg);
             if p.is_absolute() {
-                return p.join("sciget-app-v2");
+                return Some(p.join("sciget-app-v2"));
             }
         }
-        if let Some(home) = std::env::var_os("HOME") {
-            return PathBuf::from(home).join(".local/share/sciget-app-v2");
+        if let Some(home) = std::env::var_os("HOME")
+            && !home.is_empty()
+        {
+            return Some(PathBuf::from(home).join(".local/share/sciget-app-v2"));
         }
     }
-    std::env::temp_dir().join(format!("sciget-app-v2-{}", std::process::id()))
+    None
+}
+
+/// Default OS-appropriate application data directory for display/diagnostics.
+/// Callers performing private persistence should use [`private_app_data_dir`] so persistence
+/// disables cleanly when no private user directory is available.
+pub fn default_app_data_dir() -> PathBuf {
+    private_app_data_dir()
+        .unwrap_or_else(|| std::env::temp_dir().join(format!("sciget-app-v2-{}", Uuid::new_v4())))
 }
 
 /// Default directory for rotated Sciget application logs and failure snapshots.
 pub fn default_logs_dir() -> PathBuf {
     default_app_data_dir().join("logs")
+}
+
+/// Returns the private per-user logs directory, or `None` when private user storage is unavailable.
+pub fn private_logs_dir() -> Option<PathBuf> {
+    private_app_data_dir().map(|d| d.join("logs"))
 }
 
 /// Scrubs credentials from log and diagnostic lines BEFORE storing in memory or writing to disk:
@@ -253,6 +274,18 @@ impl fmt::Debug for RotatingLogWriter {
 }
 
 impl RotatingLogWriter {
+    /// Opens `sciget.log` inside the OS-private per-user logs directory, returning an error
+    /// instead of falling back to a shared temp directory when private storage is unavailable.
+    pub fn open_default() -> io::Result<Self> {
+        let dir = private_logs_dir().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "private user data directory unavailable; disabling disk logging",
+            )
+        })?;
+        Self::open(dir)
+    }
+
     /// Opens (or creates) `logs_dir/sciget.log` with default 5 MiB × 5 rotation limits.
     pub fn open(logs_dir: PathBuf) -> io::Result<Self> {
         Self::open_with_limits(logs_dir, DEFAULT_LOG_MAX_BYTES, DEFAULT_LOG_MAX_FILES)
@@ -573,7 +606,20 @@ fn ensure_private_dir(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn reject_existing_symlink(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("refusing to open symlink or non-regular log path {}", path.display()),
+        )),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
 fn open_private_append(path: &Path) -> io::Result<File> {
+    reject_existing_symlink(path)?;
     let mut opts = OpenOptions::new();
     opts.create(true).append(true);
     #[cfg(unix)]
@@ -591,6 +637,7 @@ fn open_private_append(path: &Path) -> io::Result<File> {
 }
 
 fn open_private_create(path: &Path) -> io::Result<File> {
+    reject_existing_symlink(path)?;
     let mut opts = OpenOptions::new();
     opts.create(true).write(true).truncate(true);
     #[cfg(unix)]

@@ -507,6 +507,18 @@ pub fn default_update_download_dir() -> PathBuf {
     crate::logging::default_app_data_dir().join("updates")
 }
 
+/// Returns the private per-user update staging directory, failing closed when no private user
+/// data directory is configured instead of falling back to a shared temp path.
+pub fn private_update_download_dir() -> Result<PathBuf, UpdateCheckError> {
+    crate::logging::private_app_data_dir()
+        .map(|d| d.join("updates"))
+        .ok_or_else(|| {
+            UpdateCheckError::Io(
+                "private user data directory unavailable for update staging".into(),
+            )
+        })
+}
+
 struct PartFileGuard {
     path: PathBuf,
     armed: bool,
@@ -570,23 +582,15 @@ pub fn download_and_verify_update_with_progress(
     let expected_hex = expected_checksum.to_hex();
 
     let (filename, is_loopback_http) = validate_download_target(download_url, signed_version)?;
-    fs::create_dir_all(dest_dir).map_err(|e| UpdateCheckError::Io(e.to_string()))?;
-    let dest_meta =
-        fs::symlink_metadata(dest_dir).map_err(|e| UpdateCheckError::Io(e.to_string()))?;
-    if dest_meta.file_type().is_symlink() || !dest_meta.is_dir() {
-        return Err(UpdateCheckError::Io(format!(
-            "refusing to write update archive into non-directory or symlink {}",
-            dest_dir.display()
-        )));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(dest_dir, fs::Permissions::from_mode(0o700))
-            .map_err(|e| UpdateCheckError::Io(e.to_string()))?;
-    }
+    ensure_private_update_dir(dest_dir)?;
 
-    let part_path = dest_dir.join(format!("{filename}.{}.part", Uuid::new_v4()));
+    // Isolate each verified archive inside an immutable `(version, sha256_prefix)` subdirectory
+    // so an out-of-order superseded download can never overwrite a newer verified archive.
+    let artifact_subdir_name = immutable_artifact_dir_name(signed_version, &expected_hex);
+    let artifact_dir = dest_dir.join(artifact_subdir_name);
+    ensure_private_update_dir(&artifact_dir)?;
+
+    let part_path = artifact_dir.join(format!("{filename}.{}.part", Uuid::new_v4()));
     let mut guard = PartFileGuard::new(part_path.clone());
 
     let config = ureq::Agent::config_builder()
@@ -675,7 +679,7 @@ pub fn download_and_verify_update_with_progress(
         )));
     }
 
-    let final_path = dest_dir.join(&filename);
+    let final_path = artifact_dir.join(&filename);
     #[cfg(target_os = "windows")]
     if final_path.exists() {
         let _ = fs::remove_file(&final_path);
@@ -683,6 +687,39 @@ pub fn download_and_verify_update_with_progress(
     fs::rename(&part_path, &final_path).map_err(|e| UpdateCheckError::Io(e.to_string()))?;
     guard.disarm();
     Ok(final_path)
+}
+
+fn ensure_private_update_dir(dir: &Path) -> Result<(), UpdateCheckError> {
+    fs::create_dir_all(dir).map_err(|e| UpdateCheckError::Io(e.to_string()))?;
+    let meta = fs::symlink_metadata(dir).map_err(|e| UpdateCheckError::Io(e.to_string()))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(UpdateCheckError::Io(format!(
+            "refusing to write update archive into non-directory or symlink {}",
+            dir.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+            .map_err(|e| UpdateCheckError::Io(e.to_string()))?;
+    }
+    Ok(())
+}
+
+fn immutable_artifact_dir_name(signed_version: &str, sha256_hex: &str) -> String {
+    let safe_ver: String = signed_version
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let short_digest = &sha256_hex[..sha256_hex.len().min(16)];
+    format!("{safe_ver}-{short_digest}")
 }
 
 #[cfg(test)]
@@ -1000,7 +1037,8 @@ mod tests {
         let checksum = sha256_checksum(&payload).to_hex();
         let tmp_dir = std::env::temp_dir().join(format!("sciget-upd-test-{}", Uuid::new_v4()));
 
-        // Happy path: matching SHA-256 and exact byte length promotes atomically.
+        // Happy path: matching SHA-256 and exact byte length promotes atomically into an
+        // immutable digest-qualified directory.
         let (url, srv) = spawn_single_response_server(payload.clone());
         let saved = download_and_verify_update(
             &url,
@@ -1011,8 +1049,42 @@ mod tests {
         )
         .expect("verified download should succeed");
         let _ = srv.join();
-        assert_eq!(saved, tmp_dir.join("Sciget-linux-x86_64.tar.zst"));
+        assert_eq!(
+            saved,
+            tmp_dir
+                .join(format!("0.2.0-{}", &checksum[..16]))
+                .join("Sciget-linux-x86_64.tar.zst")
+        );
         assert_eq!(fs::read(&saved).unwrap(), payload);
+
+        // Out-of-order completion: a newer archive (v0.3.0) completes first, then an older
+        // superseded archive (v0.2.0) with the same filename completes later; the newer archive's
+        // path and file contents must remain untouched.
+        let newer_payload = b"newer-v0.3.0-verified-release-archive-bytes-999999".to_vec();
+        let newer_checksum = sha256_checksum(&newer_payload).to_hex();
+        let (newer_url, newer_srv) = spawn_single_response_server(newer_payload.clone());
+        let newer_saved = download_and_verify_update(
+            &newer_url,
+            "0.3.0",
+            &newer_checksum,
+            newer_payload.len() as u64,
+            &tmp_dir,
+        )
+        .expect("newer download succeeds");
+        let _ = newer_srv.join();
+        let (older_url, older_srv) = spawn_single_response_server(payload.clone());
+        let older_saved = download_and_verify_update(
+            &older_url,
+            "0.2.0",
+            &checksum,
+            payload.len() as u64,
+            &tmp_dir,
+        )
+        .expect("older out-of-order download succeeds in its own digest dir");
+        let _ = older_srv.join();
+        assert_ne!(newer_saved, older_saved);
+        assert_eq!(fs::read(&newer_saved).unwrap(), newer_payload);
+        assert_eq!(fs::read(&older_saved).unwrap(), payload);
 
         // Tampered bytes (same length, different content) must fail and leave no .part files.
         let mut tampered = payload.clone();
@@ -1029,7 +1101,8 @@ mod tests {
         .unwrap_err();
         let _ = bad_srv.join();
         assert!(matches!(err, UpdateCheckError::Verification(_)));
-        assert_eq!(fs::read_dir(&bad_dir).unwrap().count(), 0);
+        let bad_subdir = bad_dir.join(format!("0.2.0-{}", &checksum[..16]));
+        assert_eq!(fs::read_dir(&bad_subdir).unwrap().count(), 0);
 
         // Truncated/oversized download must fail and leave no .part files.
         let short_dir = tmp_dir.join("short");
@@ -1044,7 +1117,8 @@ mod tests {
         .unwrap_err();
         let _ = short_srv.join();
         assert!(matches!(err, UpdateCheckError::Verification(_)));
-        assert_eq!(fs::read_dir(&short_dir).unwrap().count(), 0);
+        let short_subdir = short_dir.join(format!("0.2.0-{}", &checksum[..16]));
+        assert_eq!(fs::read_dir(&short_subdir).unwrap().count(), 0);
 
         // Progress callback reports monotonic byte counts culminating in exact size.
         let prog_dir = tmp_dir.join("progress");

@@ -12,9 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rune::{App, AppSpec, CloseResponse, QuitCleanup, QuitResponse, Tx};
-use sciget_adapters::{
-    BuiltinVmAdapter, RotatingLogWriter, default_logs_dir, format_version_banner,
-};
+use sciget_adapters::{BuiltinVmAdapter, RotatingLogWriter, format_version_banner};
 use sciget_core::{Event, Session, StopReason};
 
 use crate::runner::{AppHandleSink, EffectRunner, probe_backends_async, start_update_poller};
@@ -157,7 +155,13 @@ fn main() {
     if !headless {
         let handle = app.handle();
         install_notifications(handle.clone());
-        let log_writer = RotatingLogWriter::open(default_logs_dir()).ok();
+        let log_writer = match RotatingLogWriter::open_default() {
+            Ok(w) => Some(w),
+            Err(err) => {
+                log::warn!("Disk logging disabled: {err}");
+                None
+            }
+        };
         let vm = Arc::new(BuiltinVmAdapter::default());
         let sink = Arc::new(AppHandleSink::new(handle.clone()));
         let runner = Arc::new(EffectRunner::new(Arc::clone(&vm), sink));

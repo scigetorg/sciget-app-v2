@@ -15,11 +15,10 @@ use sciget_adapters::{
     BuiltinVmAdapter, BuiltinVmDiagnostics, CatalogStore, ContainerError, PersistedUpdateSequence,
     PreflightOutcome, PullOutcome, ShutdownOutcome, StartOutcome, UPDATE_CHANNEL,
     UpdateCheckError, UpdateCheckOutcome, check_for_updates, configured_update_feed_url,
-    configured_update_pubkeys, current_target_key, default_update_download_dir,
-    detect_macos_rosetta, detect_nfs_on_linux, detect_shared_host,
-    download_and_verify_update_with_progress, expand_storage_dir, fetch_release_tags,
-    probe_container_engine, pull_container_image, start_container, stop_owned_container,
-    wait_for_jupyter_ready,
+    configured_update_pubkeys, current_target_key, detect_macos_rosetta, detect_nfs_on_linux,
+    detect_shared_host, download_and_verify_update_with_progress, expand_storage_dir,
+    fetch_release_tags, private_update_download_dir, probe_container_engine, pull_container_image,
+    start_container, stop_owned_container, wait_for_jupyter_ready,
 };
 use sciget_core::container::{ContainerEngine, ContainerLaunchPlan, resolve_container_name};
 use sciget_core::{
@@ -1010,7 +1009,25 @@ pub fn download_verified_update_async(
     offer: VerifiedUpdateOffer,
 ) {
     spawn_worker("sciget-download-update", move || {
-        let dest_dir = default_update_download_dir();
+        let dest_dir = match private_update_download_dir() {
+            Ok(dir) => dir,
+            Err(err) => {
+                let msg = err.to_string();
+                handle.update(move |state, _| {
+                    if state.update_download_req_id != req_id
+                        || !state.update.matches_offer(&offer)
+                    {
+                        return;
+                    }
+                    state.push_log(format!("Verified update download refused: {msg}"));
+                    state.update.download = UpdateDownloadPhase::Error {
+                        version: offer.version,
+                        message: msg,
+                    };
+                });
+                return;
+            }
+        };
         let progress_handle = handle.clone();
         let progress_offer = offer.clone();
         match download_and_verify_update_with_progress(

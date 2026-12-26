@@ -422,12 +422,25 @@ impl AppState {
         }
         let raw = serde_json::to_string(&seq)
             .map_err(|e| format!("failed to encode update sequence: {e}"))?;
-        // Advance the in-memory watermark immediately so even if durable storage fails, this
-        // process never regresses below an already-verified sequence.
+        // Advance the in-memory watermark immediately so even if durable storage is unavailable or
+        // fails, this process never regresses below an already-verified sequence.
         self.update_sequence = Some(seq);
-        let persist_res = self.prefs.borrow_mut().set(PREFS_UPDATE_SEQ_KEY, &raw);
+        let (is_persistent, persist_res, saved_ok) = {
+            let mut prefs = self.prefs.borrow_mut();
+            let before_persistent = prefs.is_persistent();
+            let res = prefs.set(PREFS_UPDATE_SEQ_KEY, &raw);
+            let after_persistent = prefs.is_persistent();
+            let ok = prefs.last_save_ok();
+            (before_persistent && after_persistent, res, ok)
+        };
         if let Err(err) = persist_res {
             let msg = format!("failed to persist update sequence state: {err}");
+            log::error!("{msg}");
+            self.push_log(format!("Warning: {msg}"));
+            return Err(msg);
+        }
+        if !is_persistent || !saved_ok {
+            let msg = "durable update sequence storage unavailable (memory-only prefs)".to_owned();
             log::error!("{msg}");
             self.push_log(format!("Warning: {msg}"));
             return Err(msg);
