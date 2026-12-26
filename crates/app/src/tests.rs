@@ -1147,6 +1147,20 @@ fn control_coverage_ledger_every_keyed_interactive_control_is_exercised() {
         if drt.find("btn-settings-open-update-url").is_some() {
             exercise_click(&mut drt, "btn-settings-open-update-url", 0.2);
         }
+
+        // Top-bar update pill opens Settings -> Updates directly.
+        let mut ps = AppState::default_for_scene();
+        SCENES
+            .iter()
+            .find(|&&(n, _)| n == "catalog-update-available")
+            .unwrap()
+            .1(&mut ps);
+        let mut prt = Runtime::new(ps, view, (980.0, 680.0), Env::new(false, 1.0));
+        prt.frame(0.0);
+        if prt.find("btn-topbar-update-pill").is_some() {
+            exercise_click(&mut prt, "btn-topbar-update-pill", 0.1);
+            assert_eq!(prt.state.overlay, Overlay::Settings(SettingsTab::Updates));
+        }
     }
 
     // Progress (Cancel + Logs), Running (Desktop + Jupyter + Diagnostics + Stop),
@@ -1175,6 +1189,7 @@ fn control_coverage_ledger_every_keyed_interactive_control_is_exercised() {
         exercise_click(&mut rt, "btn-open-desktop", 0.1);
         exercise_click(&mut rt, "btn-open-jupyter", 0.2);
         exercise_click(&mut rt, "btn-toggle-diagnostics", 0.3);
+        exercise_click(&mut rt, "btn-diagnostics-copy-logs-path", 0.35);
         exercise_click(&mut rt, "btn-diagnostics-copy-report", 0.4);
         exercise_click(&mut rt, "btn-diagnostics-toggle-logs", 0.5);
         exercise_click(&mut rt, "btn-diagnostics-close", 0.6);
@@ -1340,10 +1355,10 @@ fn t2_tray_menu_and_keep_running_close_behavior() {
 }
 
 #[test]
-fn t2_update_sequence_persists_non_regressing_and_download_disabled_while_session_active() {
+fn t2_update_sequence_persists_non_regressing_and_separates_download_from_install() {
     use sciget_adapters::{PersistedUpdateSequence, UPDATE_CHANNEL};
 
-    use crate::state::UpdateUiStatus;
+    use crate::state::{UpdateCheckPhase, UpdateDownloadPhase, VerifiedUpdateOffer};
 
     let mut s = AppState::default_for_scene();
     let seq = PersistedUpdateSequence {
@@ -1351,32 +1366,39 @@ fn t2_update_sequence_persists_non_regressing_and_download_disabled_while_sessio
         last_sequence: 7,
         last_digest: "sha256:deadbeef".into(),
     };
-    s.save_update_sequence(seq.clone());
+    assert!(s.save_update_sequence(seq.clone()));
     assert_eq!(s.update_sequence, Some(seq.clone()));
 
     // Stale lower sequence or mismatched channel must never regress the stored sequence.
-    s.save_update_sequence(PersistedUpdateSequence {
+    assert!(!s.save_update_sequence(PersistedUpdateSequence {
         channel: UPDATE_CHANNEL.into(),
         last_sequence: 6,
         last_digest: "sha256:old".into(),
-    });
+    }));
     assert_eq!(s.update_sequence, Some(seq.clone()));
-    s.save_update_sequence(PersistedUpdateSequence {
+    assert!(!s.save_update_sequence(PersistedUpdateSequence {
         channel: "beta".into(),
         last_sequence: 99,
         last_digest: "sha256:beta".into(),
-    });
+    }));
     assert_eq!(s.update_sequence, Some(seq));
 
     // When an update is available and Idle, both verified download and release page buttons are enabled.
     s.overlay = Overlay::Settings(SettingsTab::Updates);
-    s.update_status = UpdateUiStatus::Available {
+    s.update.offer = Some(VerifiedUpdateOffer {
         version: "0.2.0".into(),
-        url: "https://github.com/scigetorg/sciget-app-v2/releases/tag/v0.2.0".into(),
+        release_page_url: "https://github.com/scigetorg/sciget-app-v2/releases/tag/v0.2.0".into(),
         download_url: "https://github.com/scigetorg/sciget-app-v2/releases/download/v0.2.0/Sciget-linux-x86_64.tar.zst".into(),
         sha256_hex: "0".repeat(64),
         size: 54_000_000,
-    };
+    });
+    // A subsequent offline check failure must NOT clobber the already-verified offer!
+    s.update.check = UpdateCheckPhase::Error("network unreachable".into());
+    assert_eq!(
+        s.update.top_bar_badge_label().as_deref(),
+        Some("Update v0.2.0")
+    );
+
     let mut idle_rt = Runtime::new(s.clone(), view, (980.0, 680.0), Env::new(false, 1.0));
     idle_rt.frame(0.0);
     for key in [
@@ -1391,27 +1413,42 @@ fn t2_update_sequence_persists_non_regressing_and_download_disabled_while_sessio
         assert!(!idle_btn.disabled, "{key} must be enabled when Idle");
     }
 
-    // When a session is active, both update install buttons are disabled until the session stops.
+    // When a session is active, downloading remains allowed (non-destructive background staging),
+    // while opening the release page / installing stays disabled until the session stops.
     SCENES
         .iter()
         .find(|&&(n, _)| n == "running-vm")
         .unwrap()
         .1(&mut s);
     s.overlay = Overlay::Settings(SettingsTab::Updates);
-    let mut active_rt = Runtime::new(s, view, (980.0, 680.0), Env::new(false, 1.0));
+    let mut active_rt = Runtime::new(s.clone(), view, (980.0, 680.0), Env::new(false, 1.0));
     active_rt.frame(0.0);
-    for key in [
-        "btn-settings-download-update",
-        "btn-settings-open-update-url",
-    ] {
-        let active_btn = active_rt
-            .elements()
-            .into_iter()
-            .find(|e| e.key.as_deref() == Some(key))
-            .unwrap_or_else(|| panic!("{key} present when Running"));
-        assert!(
-            active_btn.disabled,
-            "{key} must stay disabled while a session is active"
-        );
-    }
+    let dl_btn = active_rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("btn-settings-download-update"))
+        .expect("download button present when Running");
+    assert!(
+        !dl_btn.disabled,
+        "download should stay enabled during an active session"
+    );
+    let open_btn = active_rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("btn-settings-open-update-url"))
+        .expect("open release page button present when Running");
+    assert!(
+        open_btn.disabled,
+        "open release page / install action must stay disabled while a session is active"
+    );
+
+    // If a verified download disappears from disk (e.g. cache cleaner), reconcile falls back cleanly.
+    s.update.download = UpdateDownloadPhase::Downloaded {
+        version: "0.2.0".into(),
+        path: "/nonexistent/sciget/missing-update.tar.zst".into(),
+        release_page_url: "https://github.com/scigetorg/sciget-app-v2/releases/tag/v0.2.0".into(),
+    };
+    assert!(s.update.reconcile_downloaded_file_exists());
+    assert_eq!(s.update.download, UpdateDownloadPhase::Idle);
+    assert!(s.update.offer.is_some());
 }

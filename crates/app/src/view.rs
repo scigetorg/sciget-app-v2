@@ -11,7 +11,9 @@ use sciget_core::{
 };
 use sciget_ndappx::GlassInputEvent;
 
-use crate::state::{APP_NAME, AppState, Overlay, SceneWindow, UpdateUiStatus};
+use crate::state::{
+    APP_NAME, AppState, Overlay, SceneWindow, UpdateCheckPhase, UpdateDownloadPhase,
+};
 use crate::theme::sciget_kit;
 
 fn kit_for_state(s: &AppState, cx: &Cx<AppState>) -> Kit {
@@ -415,6 +417,21 @@ fn top_bar(s: &AppState, k: &Kit) -> El {
         )
         .child(spacer());
 
+    if !is_system_packaged_linux()
+        && let Some(badge_label) = s.update.top_bar_badge_label()
+    {
+        bar = bar.child(
+            Button::new(badge_label)
+                .variant(ButtonVariant::Contrast)
+                .on_press(|st: &mut AppState| {
+                    st.update.reconcile_downloaded_file_exists();
+                    st.overlay = Overlay::Settings(SettingsTab::Updates);
+                })
+                .build(k)
+                .key("btn-topbar-update-pill"),
+        );
+    }
+
     if let Some(spec) = s.session.spec()
         && s.session.is_active()
     {
@@ -530,6 +547,17 @@ fn main_content(s: &AppState, k: &Kit) -> El {
 
 fn catalog_view(s: &AppState, k: &Kit) -> El {
     let mut root = col().key("catalog-view").w_full().gap(16.0);
+
+    if s.running_under_rosetta {
+        root = root.child(
+            Callout::warning()
+                .description(
+                    "Running the Intel macOS build under Rosetta on Apple Silicon — install the Apple Silicon (arm64) build to enable the Built-in VM backend.",
+                )
+                .build(k)
+                .key("rosetta-warning-callout"),
+        );
+    }
 
     if let Some(ref banner) = s.offline_banner {
         root = root.child(
@@ -872,6 +900,17 @@ fn diagnostics_drawer(
                         .color(k.c.text_base),
                 )
                 .child(spacer())
+                .child(
+                    Button::new("Copy Logs Path")
+                        .variant(ButtonVariant::Ghost)
+                        .on_press(|st: &mut AppState, tx: &mut Tx| {
+                            let dir = st.logs_dir().display().to_string();
+                            tx.copy(dir);
+                            st.status_notice = Some("Copied logs directory path".into());
+                        })
+                        .build(k)
+                        .key("btn-diagnostics-copy-logs-path"),
+                )
                 .child(
                     Button::new("Copy Report")
                         .variant(ButtonVariant::Neutral)
@@ -1654,41 +1693,101 @@ fn settings_tab_content(s: &AppState, k: &Kit, tab: SettingsTab) -> El {
         SettingsTab::Updates => {
             let system_managed = is_system_packaged_linux();
             let has_signing_key = !configured_update_pubkeys().is_empty();
-            let status_text = match &s.update_status {
-                UpdateUiStatus::Idle => {
-                    if system_managed {
-                        format!(
-                            "Current version: v{} • Updates are managed by your system package manager (apt/dnf)",
-                            env!("CARGO_PKG_VERSION")
-                        )
-                    } else if has_signing_key {
-                        format!(
-                            "Current version: v{} • Ed25519 signed manifest verification active",
-                            env!("CARGO_PKG_VERSION")
-                        )
+            let session_active = s.session.is_active();
+            let is_checking = s.update.is_checking();
+            let is_downloading = s.update.is_downloading();
+
+            let status_text = match &s.update.download {
+                UpdateDownloadPhase::Downloading {
+                    version,
+                    downloaded_bytes,
+                    total_bytes,
+                } => {
+                    let dl_mb = (*downloaded_bytes as f64) / (1024.0 * 1024.0);
+                    let total_mb = (*total_bytes as f64) / (1024.0 * 1024.0);
+                    let pct = if *total_bytes > 0 {
+                        ((*downloaded_bytes as f64 / *total_bytes as f64) * 100.0)
+                            .clamp(0.0, 100.0)
+                            .round() as u32
                     } else {
-                        format!(
-                            "Current version: v{} • Signed update verification activates in official release builds",
-                            env!("CARGO_PKG_VERSION")
-                        )
-                    }
+                        0
+                    };
+                    format!(
+                        "Downloading & verifying SHA-256 for v{version} ({dl_mb:.1} / {total_mb:.1} MiB, {pct}%)…"
+                    )
                 }
-                UpdateUiStatus::Checking => "Checking signed release manifest…".into(),
-                UpdateUiStatus::UpToDate { detail } => detail.clone(),
-                UpdateUiStatus::Available { version, size, .. } => {
-                    let mb = (*size as f64) / (1024.0 * 1024.0);
-                    format!("Signed update v{version} is available ({mb:.1} MiB, SHA-256 verified)")
-                }
-                UpdateUiStatus::Downloading { version } => {
-                    format!("Downloading & verifying SHA-256 for v{version}…")
-                }
-                UpdateUiStatus::Downloaded { version, .. } => {
+                UpdateDownloadPhase::Downloaded { version, .. } => {
                     format!("Verified v{version} (SHA-256 matched) — ready to install")
                 }
-                UpdateUiStatus::Error(err) => format!("Update check failed: {err}"),
+                UpdateDownloadPhase::Error { version, message } => {
+                    format!("Download for v{version} failed: {message}")
+                }
+                UpdateDownloadPhase::Idle => {
+                    if let Some(ref offer) = s.update.offer {
+                        let mb = (offer.size as f64) / (1024.0 * 1024.0);
+                        format!(
+                            "Signed update v{} is available ({mb:.1} MiB, SHA-256 verified)",
+                            offer.version
+                        )
+                    } else {
+                        match &s.update.check {
+                            UpdateCheckPhase::Idle => {
+                                if system_managed {
+                                    format!(
+                                        "Current version: v{} • Updates are managed by your system package manager (apt/dnf)",
+                                        env!("CARGO_PKG_VERSION")
+                                    )
+                                } else if has_signing_key {
+                                    format!(
+                                        "Current version: v{} • Ed25519 signed manifest verification active",
+                                        env!("CARGO_PKG_VERSION")
+                                    )
+                                } else {
+                                    format!(
+                                        "Current version: v{} • Signed update verification activates in official release builds",
+                                        env!("CARGO_PKG_VERSION")
+                                    )
+                                }
+                            }
+                            UpdateCheckPhase::Checking => {
+                                "Checking signed release manifest…".into()
+                            }
+                            UpdateCheckPhase::UpToDate { detail } => detail.clone(),
+                            UpdateCheckPhase::Error(err) => format!("Update check failed: {err}"),
+                        }
+                    }
+                }
             };
-            let downloaded_path_label = match &s.update_status {
-                UpdateUiStatus::Downloaded { path, .. } => {
+
+            let secondary_check_note = if s.update.offer.is_some()
+                || !matches!(s.update.download, UpdateDownloadPhase::Idle)
+            {
+                match &s.update.check {
+                    UpdateCheckPhase::Checking => {
+                        Some("Refreshing signed release manifest in background…".to_owned())
+                    }
+                    UpdateCheckPhase::Error(err) => Some(format!(
+                        "Latest check failed ({err}) — keeping previously verified update offer"
+                    )),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+
+            let download_progress_frac = match &s.update.download {
+                UpdateDownloadPhase::Downloading {
+                    downloaded_bytes,
+                    total_bytes,
+                    ..
+                } if *total_bytes > 0 => {
+                    Some((*downloaded_bytes as f32 / *total_bytes as f32).clamp(0.0, 1.0))
+                }
+                _ => None,
+            };
+
+            let downloaded_path_label = match &s.update.download {
+                UpdateDownloadPhase::Downloaded { path, .. } => {
                     const MAX_CHARS: usize = 62;
                     let count = path.chars().count();
                     let display = if count > MAX_CHARS {
@@ -1702,57 +1801,28 @@ fn settings_tab_content(s: &AppState, k: &Kit, tab: SettingsTab) -> El {
                 _ => None,
             };
 
-            let is_busy = matches!(
-                s.update_status,
-                UpdateUiStatus::Checking | UpdateUiStatus::Downloading { .. }
-            );
             let mut actions = row().gap(space::S2).center_y().child(
-                Button::new(match &s.update_status {
-                    UpdateUiStatus::Checking => "Checking…",
-                    UpdateUiStatus::Downloading { .. } => "Downloading…",
-                    _ => "Check for Updates Now",
+                Button::new(if is_checking {
+                    "Checking…"
+                } else {
+                    "Check for Updates Now"
                 })
                 .variant(ButtonVariant::Neutral)
-                .disabled(is_busy)
+                .disabled(is_checking)
                 .on_press(|st: &mut AppState| st.trigger_update_check())
                 .build(k)
                 .key("btn-settings-check-updates"),
             );
+
             if !system_managed {
-                match &s.update_status {
-                    UpdateUiStatus::Available { url, .. } => {
-                        let dl_url = url.clone();
-                        let session_active = s.session.is_active();
-                        actions = actions
-                            .child(
-                                Button::new("Download Verified Update")
-                                    .variant(ButtonVariant::Contrast)
-                                    .disabled(session_active)
-                                    .on_press(|st: &mut AppState| st.trigger_update_download())
-                                    .build(k)
-                                    .key("btn-settings-download-update"),
-                            )
-                            .child(
-                                Button::new("Open Release Page")
-                                    .variant(ButtonVariant::Neutral)
-                                    .disabled(session_active)
-                                    .on_press(move |_st: &mut AppState, tx: &mut Tx| {
-                                        let _ = tx.open_url(&dl_url);
-                                    })
-                                    .build(k)
-                                    .key("btn-settings-open-update-url"),
-                            );
-                        if session_active {
-                            actions = actions.child(
-                                text("Stop the active session before installing an update.")
-                                    .font(k.ty.text_small)
-                                    .color(k.c.text_muted),
-                            );
-                        }
-                    }
-                    UpdateUiStatus::Downloaded { path, url, .. } => {
+                match &s.update.download {
+                    UpdateDownloadPhase::Downloaded {
+                        path,
+                        release_page_url,
+                        ..
+                    } => {
                         let copy_path = path.clone();
-                        let rel_url = url.clone();
+                        let rel_url = release_page_url.clone();
                         actions = actions
                             .child(
                                 Button::new("Copy File Path")
@@ -1768,12 +1838,52 @@ fn settings_tab_content(s: &AppState, k: &Kit, tab: SettingsTab) -> El {
                             .child(
                                 Button::new("Open Release Page")
                                     .variant(ButtonVariant::Neutral)
+                                    .disabled(session_active)
                                     .on_press(move |_st: &mut AppState, tx: &mut Tx| {
                                         let _ = tx.open_url(&rel_url);
                                     })
                                     .build(k)
                                     .key("btn-settings-open-update-url"),
                             );
+                        if session_active {
+                            actions = actions.child(
+                                text("Stop the active session before installing this update.")
+                                    .font(k.ty.text_small)
+                                    .color(k.c.text_muted),
+                            );
+                        }
+                    }
+                    UpdateDownloadPhase::Idle | UpdateDownloadPhase::Error { .. }
+                        if !is_downloading =>
+                    {
+                        if let Some(ref offer) = s.update.offer {
+                            let dl_url = offer.release_page_url.clone();
+                            actions = actions
+                                .child(
+                                    Button::new("Download Verified Update")
+                                        .variant(ButtonVariant::Contrast)
+                                        .on_press(|st: &mut AppState| st.trigger_update_download())
+                                        .build(k)
+                                        .key("btn-settings-download-update"),
+                                )
+                                .child(
+                                    Button::new("Open Release Page")
+                                        .variant(ButtonVariant::Neutral)
+                                        .disabled(session_active)
+                                        .on_press(move |_st: &mut AppState, tx: &mut Tx| {
+                                            let _ = tx.open_url(&dl_url);
+                                        })
+                                        .build(k)
+                                        .key("btn-settings-open-update-url"),
+                                );
+                            if session_active {
+                                actions = actions.child(
+                                    text("Downloads run safely in the background; stop the active session before installing.")
+                                        .font(k.ty.text_small)
+                                        .color(k.c.text_muted),
+                                );
+                            }
+                        }
                     }
                     _ => {}
                 }
@@ -1817,6 +1927,20 @@ fn settings_tab_content(s: &AppState, k: &Kit, tab: SettingsTab) -> El {
                         .font(k.ty.text_small)
                         .color(k.c.text_muted),
                 );
+            if let Some(frac) = download_progress_frac {
+                panel = panel.child(
+                    Progress::new(Some(frac))
+                        .build(k)
+                        .key("update-download-progress"),
+                );
+            }
+            if let Some(note) = secondary_check_note {
+                panel = panel.child(
+                    text(note)
+                        .font(k.ty.text_small)
+                        .color(k.c.text_muted),
+                );
+            }
             if let Some(path_label) = downloaded_path_label {
                 panel = panel.child(
                     text(path_label)

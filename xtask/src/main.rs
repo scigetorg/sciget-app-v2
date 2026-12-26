@@ -15,6 +15,8 @@ use rune_update::zeroize::Zeroizing;
 const SCENES: &[&str] = &[
     "catalog",
     "catalog-offline",
+    "catalog-rosetta",
+    "catalog-update-available",
     "engine-picker",
     "version-picker",
     "preflight",
@@ -32,6 +34,8 @@ const SCENES: &[&str] = &[
     "settings-updates",
     "settings-updates-checking",
     "settings-updates-available",
+    "settings-updates-downloading",
+    "settings-updates-downloaded",
     "settings-updates-error",
     "settings-advanced",
     "remote-connect",
@@ -315,6 +319,11 @@ fn generate_sciget_info_plist(
     plist.category = Some("public.app-category.developer-tools".into());
     plist.copyright = Some("Copyright © SciGet Contributors (BSD-3-Clause)".into());
     plist.url_schemes = vec![UrlScheme::new("org.sciget.desktop", vec!["sciget".into()])];
+    // Preserve exact SemVer (including `-alpha.N` / `-beta.N`) for `rune-update`'s
+    // `MacUpdateConfig.version_key` while keeping Apple's CFBundle* versions strictly numeric.
+    plist
+        .extra_strings
+        .insert("ScigetFullVersion".into(), version.to_owned());
     render_info_plist(&plist).map_err(|e| e.to_string())
 }
 
@@ -403,10 +412,12 @@ fn build_macos_inside_out_signing_plan(
 
 fn run_sign_manifest(args: &[String]) -> Result<PathBuf, String> {
     let mut version: Option<String> = None;
+    let mut channel: String = "stable".into();
     let mut sequence: Option<u64> = None;
     let mut out_path: Option<PathBuf> = None;
     let mut notes: Option<String> = None;
     let mut verify_pubkey_b64: Option<String> = None;
+    let mut require_targets: Vec<String> = Vec::new();
     let mut allow_unsigned = false;
     let mut targets: Vec<TargetArtifactInput> = Vec::new();
 
@@ -416,6 +427,18 @@ fn run_sign_manifest(args: &[String]) -> Result<PathBuf, String> {
             "--version" => {
                 i += 1;
                 version = args.get(i).cloned();
+            }
+            "--channel" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --channel".to_owned())?;
+                if !matches!(raw.as_str(), "stable" | "beta") {
+                    return Err(format!(
+                        "invalid --channel '{raw}' (expected 'stable' or 'beta')"
+                    ));
+                }
+                channel = raw.clone();
             }
             "--sequence" => {
                 i += 1;
@@ -441,6 +464,15 @@ fn run_sign_manifest(args: &[String]) -> Result<PathBuf, String> {
             "--verify-pubkey" => {
                 i += 1;
                 verify_pubkey_b64 = args.get(i).cloned();
+            }
+            "--require-targets" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --require-targets".to_owned())?;
+                for key in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    require_targets.push(key.to_owned());
+                }
             }
             "--allow-unsigned" => {
                 allow_unsigned = true;
@@ -477,6 +509,17 @@ fn run_sign_manifest(args: &[String]) -> Result<PathBuf, String> {
     let out_path = out_path.ok_or_else(|| "missing --out".to_owned())?;
     if targets.is_empty() {
         return Err("at least one --target KEY=FILE=URL is required".into());
+    }
+    let missing_required: Vec<&str> = require_targets
+        .iter()
+        .filter(|req| !targets.iter().any(|t| t.target_key == **req))
+        .map(String::as_str)
+        .collect();
+    if !missing_required.is_empty() {
+        return Err(format!(
+            "missing required target artifacts: {}",
+            missing_required.join(", ")
+        ));
     }
 
     let keypair = match env::var("SCIGET_UPDATE_SIGNING_KEY") {
@@ -522,7 +565,7 @@ fn run_sign_manifest(args: &[String]) -> Result<PathBuf, String> {
     let input = ManifestBuildInput {
         app: "sciget-app-v2".into(),
         artifact: "desktop".into(),
-        channel: "stable".into(),
+        channel,
         sequence,
         version: version.clone(),
         rollout_percent: 100,
@@ -595,6 +638,7 @@ cask "sciget-app-v2" do
   desc "Native Rust desktop launcher for Sciget and Neurodesktop"
   homepage "https://github.com/scigetorg/sciget-app-v2"
 
+  auto_updates true
   depends_on macos: ">= :ventura"
 
   app "Sciget.app"
@@ -699,16 +743,49 @@ mod tests {
     }
 
     #[test]
-    fn generates_valid_sciget_info_plist_with_numeric_prerelease_versions() {
-        let xml = generate_sciget_info_plist("0.2.0-alpha.1", Some("42")).expect("render Info.plist");
+    fn generates_valid_sciget_info_plist_with_numeric_prerelease_versions_and_full_version() {
+        let xml =
+            generate_sciget_info_plist("0.2.0-alpha.1", Some("42")).expect("render Info.plist");
         assert!(xml.contains("<string>org.sciget.desktop</string>"));
         assert!(xml.contains("<string>sciget-app-v2</string>"));
         assert!(xml.contains("<string>Sciget.icns</string>"));
         assert!(xml.contains("<string>13.0</string>"));
         assert!(xml.contains("<string>sciget</string>"));
-        assert!(xml.contains("<string>0.2.0</string>"));
-        assert!(xml.contains("<string>42</string>"));
-        assert!(!xml.contains("alpha.1"), "Apple bundle versions must be numeric only");
+        assert!(xml.contains("<key>CFBundleShortVersionString</key>\n\t<string>0.2.0</string>"));
+        assert!(xml.contains("<key>CFBundleVersion</key>\n\t<string>42</string>"));
+        assert!(
+            xml.contains("<key>ScigetFullVersion</key>\n\t<string>0.2.0-alpha.1</string>"),
+            "ScigetFullVersion must preserve full SemVer prerelease string"
+        );
+    }
+
+    #[test]
+    fn xtask_scene_list_matches_app_state_scenes() {
+        let state_src = fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../crates/app/src/state.rs"),
+        )
+        .expect("read crates/app/src/state.rs");
+        let start = state_src
+            .find("pub const SCENES: &[SceneEntry] = &[")
+            .expect("find SCENES declaration");
+        let block = &state_src[start..];
+        let mut app_scenes = Vec::new();
+        for line in block.lines().skip(1) {
+            let trimmed = line.trim();
+            if trimmed == "];" {
+                break;
+            }
+            if let Some(rest) = trimmed.strip_prefix("(\"")
+                && let Some(end) = rest.find('"')
+            {
+                app_scenes.push(rest[..end].to_owned());
+            }
+        }
+        let xtask_scenes: Vec<String> = SCENES.iter().map(|s| (*s).to_owned()).collect();
+        assert_eq!(
+            xtask_scenes, app_scenes,
+            "xtask SCENES drifted from crates/app/src/state.rs"
+        );
     }
 
     #[test]
@@ -758,6 +835,7 @@ mod tests {
         let arm_sha = rune_update::packaging::sha256_checksum(b"arm64-dmg-bytes");
         let x64_sha = rune_update::packaging::sha256_checksum(b"x64-dmg-bytes");
         assert!(cask.contains("version \"0.1.0-alpha.1\""));
+        assert!(cask.contains("auto_updates true"));
         assert!(cask.contains(&arm_sha.to_hex()));
         assert!(cask.contains(&x64_sha.to_hex()));
         assert!(!cask.contains("REPLACE_WITH_"));
@@ -796,6 +874,28 @@ mod tests {
             let _ = fs::remove_file(&tmp);
             assert!(err.contains("SCIGET_UPDATE_SIGNING_KEY"), "got: {err}");
         }
+
+        // --require-targets fails loudly when any expected platform archive is absent.
+        let tmp = env::temp_dir().join(format!("xtask-req-targets-{}", std::process::id()));
+        fs::write(&tmp, b"payload").unwrap();
+        let err = run_sign_manifest(&[
+            "--version".into(),
+            "0.2.0".into(),
+            "--channel".into(),
+            "beta".into(),
+            "--sequence".into(),
+            "1".into(),
+            "--allow-unsigned".into(),
+            "--require-targets".into(),
+            "linux-x86_64,darwin-aarch64".into(),
+            "--out".into(),
+            "out.json".into(),
+            "--target".into(),
+            format!("linux-x86_64={}=https://github.com/scigetorg/sciget-app-v2/releases/download/v0.2.0/Sciget-linux-x86_64.tar.zst", tmp.display()),
+        ])
+        .expect_err("missing required target must fail");
+        let _ = fs::remove_file(&tmp);
+        assert!(err.contains("darwin-aarch64"), "got: {err}");
     }
 
     #[test]

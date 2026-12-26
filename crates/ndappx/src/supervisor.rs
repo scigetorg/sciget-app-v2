@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
@@ -14,6 +14,7 @@ use crate::readiness::{
 };
 
 const MAX_STDERR_LINES: usize = 200;
+const MAX_STDERR_LINE_BYTES: usize = 16 * 1024;
 const DEFAULT_EXIT_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Error)]
@@ -88,25 +89,7 @@ impl NdappxSupervisor {
         thread::Builder::new()
             .name("ndappx-stderr".into())
             .spawn(move || {
-                let reader = BufReader::new(stderr);
-                for line in reader.lines().map_while(Result::ok) {
-                    if line.contains("ndappx-") && line.ends_with(".log") {
-                        let candidate = line
-                            .split_whitespace()
-                            .find(|tok| tok.contains("ndappx-") && tok.ends_with(".log"));
-                        if let Some(p) = candidate
-                            && let Ok(mut slot) = log_bg.lock()
-                        {
-                            *slot = Some(PathBuf::from(p));
-                        }
-                    }
-                    if let Ok(mut buf) = lines_bg.lock() {
-                        if buf.len() >= MAX_STDERR_LINES {
-                            buf.pop_front();
-                        }
-                        buf.push_back(line);
-                    }
-                }
+                drain_stderr_lossy(stderr, &lines_bg, &log_bg);
             })
             .ok();
 
@@ -191,5 +174,79 @@ impl Drop for NdappxSupervisor {
     fn drop(&mut self) {
         // Closing stdin notifies NeurodeskAppX --headless to run bounded cleanup.
         drop(self._stdin.take());
+    }
+}
+
+/// Drains a child's stderr byte-by-byte into `stderr_lines` using lossy UTF-8 decoding and a
+/// per-line byte ceiling so invalid UTF-8 or huge lines never close the pipe early (which would
+/// otherwise risk SIGPIPE in the Go child).
+fn drain_stderr_lossy<R: Read>(
+    stderr: R,
+    lines_bg: &Arc<Mutex<VecDeque<String>>>,
+    log_bg: &Arc<Mutex<Option<PathBuf>>>,
+) {
+    let mut reader = BufReader::new(stderr);
+    let mut raw = Vec::new();
+    loop {
+        raw.clear();
+        match reader.read_until(b'\n', &mut raw) {
+            Ok(0) => break,
+            Ok(_) => {
+                while matches!(raw.last(), Some(b'\n' | b'\r')) {
+                    raw.pop();
+                }
+                let truncated = raw.len() > MAX_STDERR_LINE_BYTES;
+                if truncated {
+                    raw.truncate(MAX_STDERR_LINE_BYTES);
+                }
+                let mut line = String::from_utf8_lossy(&raw).into_owned();
+                if truncated {
+                    line.push_str(" …[truncated]");
+                }
+                if line.contains("ndappx-") && line.ends_with(".log") {
+                    let candidate = line
+                        .split_whitespace()
+                        .find(|tok| tok.contains("ndappx-") && tok.ends_with(".log"));
+                    if let Some(p) = candidate
+                        && let Ok(mut slot) = log_bg.lock()
+                    {
+                        *slot = Some(PathBuf::from(p));
+                    }
+                }
+                if let Ok(mut buf) = lines_bg.lock() {
+                    if buf.len() >= MAX_STDERR_LINES {
+                        buf.pop_front();
+                    }
+                    buf.push_back(line);
+                }
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drain_stderr_lossy_survives_invalid_utf8_and_extracts_log_path() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"first line\n");
+        bytes.extend_from_slice(&[0xff, 0xfe, b' ', b'b', b'a', b'd', b'\n']);
+        bytes.extend_from_slice(b"writing log to /tmp/ndappx-1234.log\n");
+
+        let lines = Arc::new(Mutex::new(VecDeque::new()));
+        let log_path = Arc::new(Mutex::new(None));
+        drain_stderr_lossy(bytes.as_slice(), &lines, &log_path);
+
+        let collected: Vec<String> = lines.lock().unwrap().iter().cloned().collect();
+        assert_eq!(collected.len(), 3);
+        assert_eq!(collected[0], "first line");
+        assert!(collected[1].contains("bad"));
+        assert_eq!(
+            log_path.lock().unwrap().as_deref(),
+            Some(std::path::Path::new("/tmp/ndappx-1234.log"))
+        );
     }
 }

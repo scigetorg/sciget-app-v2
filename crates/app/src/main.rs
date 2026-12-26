@@ -12,10 +12,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rune::{App, AppSpec, CloseResponse, QuitCleanup, QuitResponse, Tx};
-use sciget_adapters::BuiltinVmAdapter;
+use sciget_adapters::{
+    BuiltinVmAdapter, RotatingLogWriter, default_logs_dir, format_version_banner,
+};
 use sciget_core::{Event, Session, StopReason};
 
-use crate::runner::{AppHandleSink, EffectRunner, probe_backends_async};
+use crate::runner::{AppHandleSink, EffectRunner, probe_backends_async, start_update_poller};
 use crate::shell::{install_notifications, post_tray_background_notification};
 use crate::state::{APP_ID, APP_NAME, AppState, Overlay, SCENES};
 
@@ -77,18 +79,41 @@ fn on_quit_cleanup(s: &mut AppState, cleanup: QuitCleanup, tx: &mut Tx) {
     if let Some(runner) = s.runner.clone()
         && runner.has_active_supervisor()
     {
+        let log_writer = s.log_writer.clone();
         let _ = rune::task::spawn("sciget-quit-cleanup", move || {
             runner.force_drop_supervisor();
+            if let Some(writer) = log_writer {
+                writer.shutdown();
+            }
             cleanup.finish();
         });
         return;
     }
 
+    if let Some(writer) = s.log_writer.take() {
+        writer.shutdown();
+    }
     cleanup.finish();
 }
 
 fn main() {
-    rune::handoff::Handoff::new().init();
+    let version_banner = format_version_banner(env!("CARGO_PKG_VERSION"));
+    rune::handoff::Handoff::new()
+        .stage_warm_banner(&version_banner)
+        .init();
+
+    // Match argv[1] == "--version" cleanly before single_instance/GPU init so `rune-update`
+    // staging verification and release smoke checks get the channel-qualified banner and exit 0.
+    if std::env::args_os()
+        .nth(1)
+        .and_then(|arg| arg.into_string().ok())
+        .as_deref()
+        == Some("--version")
+    {
+        println!("{version_banner}");
+        return;
+    }
+
     rune::prewarm_gpu();
 
     let headless = rune::is_headless();
@@ -132,17 +157,21 @@ fn main() {
     if !headless {
         let handle = app.handle();
         install_notifications(handle.clone());
+        let log_writer = RotatingLogWriter::open(default_logs_dir()).ok();
         let vm = Arc::new(BuiltinVmAdapter::default());
         let sink = Arc::new(AppHandleSink::new(handle.clone()));
         let runner = Arc::new(EffectRunner::new(Arc::clone(&vm), sink));
         let attach_handle = handle.clone();
         let tray_handle = handle.clone();
+        let poller_handle = handle.clone();
         handle.update(move |state, tx| {
+            state.attach_log_writer(log_writer);
             state.attach_runtime(runner, Some(attach_handle));
             state.initialize_live_persistence(tx);
             state.tray_host.install(tray_handle);
         });
         probe_backends_async(handle, vm);
+        start_update_poller(poller_handle);
     }
 
     app.run();
