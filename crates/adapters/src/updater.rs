@@ -13,7 +13,7 @@
 //!   never surfaced to the UI.
 
 use std::collections::BTreeMap;
-use std::fs::{self, File};
+use std::fs;
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -85,8 +85,12 @@ pub fn configured_update_feed_url() -> String {
     DEFAULT_UPDATE_FEED_URL.to_owned()
 }
 
-/// Returns the channel label (`"beta"` for SemVer prereleases, `"stable"` otherwise) matching
-/// `rune-update`'s channel-qualified `--version` banner contract.
+/// Returns the build-channel label (`"beta"` for SemVer prereleases, `"stable"` otherwise)
+/// matching `rune-update`'s channel-qualified `--version` banner contract.
+///
+/// Note: During the M4 single-feed prerelease bridge, the signed manifest feed still uses
+/// [`UPDATE_CHANNEL`] (`"stable"`) so existing `0.1.0-alpha.*` clients continue receiving updates
+/// seamlessly until separate `stable` / `beta` feeds are cut over together.
 pub fn build_channel_label(version: &str) -> &'static str {
     if version.contains('-') {
         "beta"
@@ -567,10 +571,19 @@ pub fn download_and_verify_update_with_progress(
 
     let (filename, is_loopback_http) = validate_download_target(download_url, signed_version)?;
     fs::create_dir_all(dest_dir).map_err(|e| UpdateCheckError::Io(e.to_string()))?;
+    let dest_meta =
+        fs::symlink_metadata(dest_dir).map_err(|e| UpdateCheckError::Io(e.to_string()))?;
+    if dest_meta.file_type().is_symlink() || !dest_meta.is_dir() {
+        return Err(UpdateCheckError::Io(format!(
+            "refusing to write update archive into non-directory or symlink {}",
+            dest_dir.display()
+        )));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(dest_dir, fs::Permissions::from_mode(0o700));
+        fs::set_permissions(dest_dir, fs::Permissions::from_mode(0o700))
+            .map_err(|e| UpdateCheckError::Io(e.to_string()))?;
     }
 
     let part_path = dest_dir.join(format!("{filename}.{}.part", Uuid::new_v4()));
@@ -587,7 +600,25 @@ pub fn download_and_verify_update_with_progress(
         .call()
         .map_err(|e| UpdateCheckError::Network(e.to_string()))?;
 
-    let file = File::create(&part_path).map_err(|e| UpdateCheckError::Io(e.to_string()))?;
+    let file = {
+        let mut opts = fs::OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let f = opts
+            .open(&part_path)
+            .map_err(|e| UpdateCheckError::Io(e.to_string()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|e| UpdateCheckError::Io(e.to_string()))?;
+        }
+        f
+    };
     let mut writer = BufWriter::new(file);
     let mut reader = resp.body_mut().as_reader();
     let mut hasher = Sha256::new();

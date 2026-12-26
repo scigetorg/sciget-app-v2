@@ -42,7 +42,7 @@ pub fn default_app_data_dir() -> PathBuf {
             return PathBuf::from(home).join(".local/share/sciget-app-v2");
         }
     }
-    std::env::temp_dir().join("sciget-app-v2")
+    std::env::temp_dir().join(format!("sciget-app-v2-{}", std::process::id()))
 }
 
 /// Default directory for rotated Sciget application logs and failure snapshots.
@@ -67,12 +67,12 @@ fn redact_bearer_and_query_tokens(input: &str) -> String {
     while !rest.is_empty() {
         let lower = rest.to_ascii_lowercase();
         let next_tok = lower.find("token=");
-        let next_bearer = lower.find("bearer ");
+        let next_bearer = find_bearer_prefix(&lower);
         match (next_tok, next_bearer) {
-            (Some(ti), Some(bi)) if bi < ti => {
+            (Some(ti), Some((bi, b_ws_end))) if bi < ti => {
                 out.push_str(&rest[..bi]);
                 out.push_str("Bearer [REDACTED]");
-                let after = &rest[bi + 7..];
+                let after = &rest[b_ws_end..];
                 let end = after
                     .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | '}'))
                     .unwrap_or(after.len());
@@ -89,10 +89,10 @@ fn redact_bearer_and_query_tokens(input: &str) -> String {
                     .unwrap_or(after.len());
                 rest = &after[end..];
             }
-            (None, Some(bi)) => {
+            (None, Some((bi, b_ws_end))) => {
                 out.push_str(&rest[..bi]);
                 out.push_str("Bearer [REDACTED]");
-                let after = &rest[bi + 7..];
+                let after = &rest[b_ws_end..];
                 let end = after
                     .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | '}'))
                     .unwrap_or(after.len());
@@ -105,6 +105,26 @@ fn redact_bearer_and_query_tokens(input: &str) -> String {
         }
     }
     out
+}
+
+/// Finds `bearer` followed by one or more ASCII whitespace characters (spaces or tabs) and
+/// returns `(start_of_bearer, index_after_whitespace)`.
+fn find_bearer_prefix(lower: &str) -> Option<(usize, usize)> {
+    let bytes = lower.as_bytes();
+    let mut offset = 0;
+    while let Some(rel) = lower[offset..].find("bearer") {
+        let idx = offset + rel;
+        let after_word = idx + 6;
+        if after_word < bytes.len() && matches!(bytes[after_word], b' ' | b'\t') {
+            let mut ws_end = after_word;
+            while ws_end < bytes.len() && matches!(bytes[ws_end], b' ' | b'\t') {
+                ws_end += 1;
+            }
+            return Some((idx, ws_end));
+        }
+        offset = after_word;
+    }
+    None
 }
 
 const SECRET_JSON_KEYS: &[&str] = &[
@@ -141,13 +161,17 @@ fn redact_json_secret_fields(input: &str) -> String {
                     while j < bytes.len() && bytes[j].is_ascii_whitespace() {
                         j += 1;
                     }
-                    if j < bytes.len()
-                        && bytes[j] == b'"'
-                        && let Some(val_end) = find_json_string_end(bytes, j + 1)
-                    {
+                    if j < bytes.len() && bytes[j] == b'"' {
                         out.push_str(&input[i..=j]);
-                        out.push_str("[REDACTED]\"");
-                        i = val_end + 1;
+                        if let Some(val_end) = find_json_string_end(bytes, j + 1) {
+                            out.push_str("[REDACTED]\"");
+                            i = val_end + 1;
+                        } else {
+                            // Truncated JSON secret without a closing quote: conservatively
+                            // scrub through end-of-line so partial credentials never reach disk.
+                            out.push_str("[REDACTED]");
+                            i = bytes.len();
+                        }
                         continue;
                     }
                 }
@@ -196,9 +220,16 @@ fn redact_hex_tokens(input: &str) -> String {
     scrubbed
 }
 
-#[derive(Debug)]
 enum LogMsg {
     Line(String),
+    Snapshot {
+        app_title: String,
+        error_summary: String,
+        app_logs: Vec<String>,
+        stderr_tail: Vec<String>,
+        ndappx_log_path: Option<PathBuf>,
+        on_written: Option<Box<dyn FnOnce(PathBuf) + Send>>,
+    },
     Flush(mpsc::Sender<()>),
     Shutdown,
 }
@@ -242,6 +273,7 @@ impl RotatingLogWriter {
         let file_path = logs_dir.join("sciget.log");
         let (tx, rx) = mpsc::sync_channel::<LogMsg>(LOG_CHANNEL_CAPACITY);
         let worker_path = file_path.clone();
+        let worker_logs_dir = logs_dir.clone();
         let handle = thread::Builder::new()
             .name("sciget-disk-log".into())
             .spawn(move || {
@@ -249,6 +281,26 @@ impl RotatingLogWriter {
                 while let Ok(msg) = rx.recv() {
                     match msg {
                         LogMsg::Line(line) => sink.append_line(&line),
+                        LogMsg::Snapshot {
+                            app_title,
+                            error_summary,
+                            app_logs,
+                            stderr_tail,
+                            ndappx_log_path,
+                            on_written,
+                        } => {
+                            if let Ok(path) = write_failure_snapshot(
+                                &worker_logs_dir,
+                                &app_title,
+                                &error_summary,
+                                &app_logs,
+                                &stderr_tail,
+                                ndappx_log_path.as_deref(),
+                            ) && let Some(cb) = on_written
+                            {
+                                cb(path);
+                            }
+                        }
                         LogMsg::Flush(ack) => {
                             sink.flush();
                             let _ = ack.send(());
@@ -279,6 +331,27 @@ impl RotatingLogWriter {
         let ts = now_unix_secs();
         let formatted = format!("[{ts}] {scrubbed}\n");
         let _ = self.tx.try_send(LogMsg::Line(formatted));
+    }
+
+    /// Enqueues a bounded, off-UI redacted failure snapshot on the background log worker.
+    /// Drops gracefully if the bounded channel is full so the UI thread never blocks on disk I/O.
+    pub fn write_failure_snapshot_async(
+        &self,
+        app_title: String,
+        error_summary: String,
+        app_logs: Vec<String>,
+        stderr_tail: Vec<String>,
+        ndappx_log_path: Option<PathBuf>,
+        on_written: Option<Box<dyn FnOnce(PathBuf) + Send>>,
+    ) {
+        let _ = self.tx.try_send(LogMsg::Snapshot {
+            app_title,
+            error_summary,
+            app_logs,
+            stderr_tail,
+            ndappx_log_path,
+            on_written,
+        });
     }
 
     /// Blocks until all previously enqueued log lines have been flushed to disk.
@@ -431,7 +504,10 @@ pub fn write_failure_snapshot(
         redact_secrets(error_summary),
     ));
     if let Some(nd_path) = ndappx_log_path {
-        content.push_str(&format!("NeurodeskAppX log: {}\n", nd_path.display()));
+        content.push_str(&format!(
+            "NeurodeskAppX log: {}\n",
+            redact_secrets(&nd_path.display().to_string())
+        ));
     }
     if !app_logs.is_empty() {
         content.push_str("\n--- Recent App Logs ---\n");
@@ -482,10 +558,17 @@ fn prune_failure_snapshots(logs_dir: &Path, max_keep: usize) {
 
 fn ensure_private_dir(dir: &Path) -> io::Result<()> {
     fs::create_dir_all(dir)?;
+    let meta = fs::symlink_metadata(dir)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("refusing to use non-directory or symlink path {}", dir.display()),
+        ));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
     }
     Ok(())
 }
@@ -498,7 +581,13 @@ fn open_private_append(path: &Path) -> io::Result<File> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    opts.open(path)
+    let file = opts.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
 }
 
 fn open_private_create(path: &Path) -> io::Result<File> {
@@ -509,7 +598,13 @@ fn open_private_create(path: &Path) -> io::Result<File> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    opts.open(path)
+    let file = opts.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
 }
 
 fn now_unix_secs() -> u64 {
@@ -549,6 +644,22 @@ mod tests {
         assert!(clean.contains("Bearer [REDACTED]"));
         assert!(clean.contains("\"token\":\"[REDACTED]\""));
         assert!(clean.contains("[REDACTED_HEX_TOKEN]"));
+
+        // Multi-space / tab Bearer credentials and truncated JSON secret fields must also redact.
+        let tricky = "Authorization: Bearer   multi-space-cred\tBearer\ttab-cred {\"token\":\"truncated-secret-without-closing-quote";
+        let clean_tricky = redact_secrets(tricky);
+        assert!(
+            !clean_tricky.contains("multi-space-cred"),
+            "multi-space bearer leaked: {clean_tricky}"
+        );
+        assert!(
+            !clean_tricky.contains("tab-cred"),
+            "tab bearer leaked: {clean_tricky}"
+        );
+        assert!(
+            !clean_tricky.contains("truncated-secret-without-closing-quote"),
+            "truncated JSON secret leaked: {clean_tricky}"
+        );
     }
 
     #[test]
@@ -585,7 +696,7 @@ mod tests {
                 &format!("failed attempt {i} token=secret{i}"),
                 &[format!("Bearer tok{i}")],
                 &[format!("{{\"token\":\"ndappx-secret-{i}\"}}")],
-                Some(Path::new("/tmp/ndappx-1.log")),
+                Some(Path::new("/tmp/ndappx-1.log?token=pathsecret")),
             )
             .expect("write snapshot");
             last_path = Some(p);
@@ -606,7 +717,8 @@ mod tests {
         assert!(!latest.contains("secret13"));
         assert!(!latest.contains("tok13"));
         assert!(!latest.contains("ndappx-secret-13"));
-        assert!(latest.contains("/tmp/ndappx-1.log"));
+        assert!(!latest.contains("pathsecret"));
+        assert!(latest.contains("/tmp/ndappx-1.log?token=[REDACTED]"));
 
         let _ = fs::remove_dir_all(&tmp);
     }

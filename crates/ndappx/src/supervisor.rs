@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, Read};
+use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
@@ -177,49 +177,83 @@ impl Drop for NdappxSupervisor {
     }
 }
 
-/// Drains a child's stderr byte-by-byte into `stderr_lines` using lossy UTF-8 decoding and a
-/// per-line byte ceiling so invalid UTF-8 or huge lines never close the pipe early (which would
-/// otherwise risk SIGPIPE in the Go child).
+/// Drains a child's stderr in fixed-size chunks with lossy UTF-8 decoding and a strict
+/// `MAX_STDERR_LINE_BYTES` memory ceiling per line: excess bytes on an oversized or newline-free
+/// line are discarded while continuing to drain the pipe so the child never hits SIGPIPE and
+/// memory stays strictly bounded.
 fn drain_stderr_lossy<R: Read>(
-    stderr: R,
+    mut stderr: R,
     lines_bg: &Arc<Mutex<VecDeque<String>>>,
     log_bg: &Arc<Mutex<Option<PathBuf>>>,
 ) {
-    let mut reader = BufReader::new(stderr);
-    let mut raw = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let mut raw: Vec<u8> = Vec::with_capacity(1024);
+    let mut truncated = false;
+
+    let push_completed_line = |buf: &mut Vec<u8>, was_truncated: &mut bool| {
+        if !*was_truncated {
+            while matches!(buf.last(), Some(b'\r')) {
+                buf.pop();
+            }
+        }
+        let mut line = String::from_utf8_lossy(buf).into_owned();
+        if *was_truncated {
+            line.push_str(" …[truncated]");
+        }
+        buf.clear();
+        *was_truncated = false;
+
+        if line.contains("ndappx-") && line.ends_with(".log") {
+            let candidate = line
+                .split_whitespace()
+                .find(|tok| tok.contains("ndappx-") && tok.ends_with(".log"));
+            if let Some(p) = candidate
+                && let Ok(mut slot) = log_bg.lock()
+            {
+                *slot = Some(PathBuf::from(p));
+            }
+        }
+        if let Ok(mut lines) = lines_bg.lock() {
+            if lines.len() >= MAX_STDERR_LINES {
+                lines.pop_front();
+            }
+            lines.push_back(line);
+        }
+    };
+
     loop {
-        raw.clear();
-        match reader.read_until(b'\n', &mut raw) {
-            Ok(0) => break,
-            Ok(_) => {
-                while matches!(raw.last(), Some(b'\n' | b'\r')) {
-                    raw.pop();
+        match stderr.read(&mut chunk) {
+            Ok(0) => {
+                if !raw.is_empty() || truncated {
+                    push_completed_line(&mut raw, &mut truncated);
                 }
-                let truncated = raw.len() > MAX_STDERR_LINE_BYTES;
-                if truncated {
-                    raw.truncate(MAX_STDERR_LINE_BYTES);
-                }
-                let mut line = String::from_utf8_lossy(&raw).into_owned();
-                if truncated {
-                    line.push_str(" …[truncated]");
-                }
-                if line.contains("ndappx-") && line.ends_with(".log") {
-                    let candidate = line
-                        .split_whitespace()
-                        .find(|tok| tok.contains("ndappx-") && tok.ends_with(".log"));
-                    if let Some(p) = candidate
-                        && let Ok(mut slot) = log_bg.lock()
-                    {
-                        *slot = Some(PathBuf::from(p));
+                break;
+            }
+            Ok(n) => {
+                let mut slice = &chunk[..n];
+                while let Some(nl) = slice.iter().position(|&b| b == b'\n') {
+                    let seg = &slice[..nl];
+                    let remaining = MAX_STDERR_LINE_BYTES.saturating_sub(raw.len());
+                    if seg.len() <= remaining {
+                        raw.extend_from_slice(seg);
+                    } else {
+                        raw.extend_from_slice(&seg[..remaining]);
+                        truncated = true;
                     }
+                    push_completed_line(&mut raw, &mut truncated);
+                    slice = &slice[nl + 1..];
                 }
-                if let Ok(mut buf) = lines_bg.lock() {
-                    if buf.len() >= MAX_STDERR_LINES {
-                        buf.pop_front();
+                if !slice.is_empty() {
+                    let remaining = MAX_STDERR_LINE_BYTES.saturating_sub(raw.len());
+                    if slice.len() <= remaining {
+                        raw.extend_from_slice(slice);
+                    } else {
+                        raw.extend_from_slice(&slice[..remaining]);
+                        truncated = true;
                     }
-                    buf.push_back(line);
                 }
             }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         }
     }
@@ -248,5 +282,22 @@ mod tests {
             log_path.lock().unwrap().as_deref(),
             Some(std::path::Path::new("/tmp/ndappx-1234.log"))
         );
+    }
+
+    #[test]
+    fn drain_stderr_lossy_bounds_oversized_newline_free_stream_and_keeps_draining() {
+        let mut bytes = vec![b'A'; 200 * 1024];
+        bytes.push(b'\n');
+        bytes.extend_from_slice(b"after oversized line\n");
+
+        let lines = Arc::new(Mutex::new(VecDeque::new()));
+        let log_path = Arc::new(Mutex::new(None));
+        drain_stderr_lossy(bytes.as_slice(), &lines, &log_path);
+
+        let collected: Vec<String> = lines.lock().unwrap().iter().cloned().collect();
+        assert_eq!(collected.len(), 2);
+        assert!(collected[0].ends_with(" …[truncated]"));
+        assert!(collected[0].len() <= MAX_STDERR_LINE_BYTES + 32);
+        assert_eq!(collected[1], "after oversized line");
     }
 }

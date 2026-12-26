@@ -15,7 +15,6 @@ cask "sciget-app-v2" do
   desc "Native Rust desktop launcher for Sciget and Neurodesktop"
   homepage "https://github.com/scigetorg/sciget-app-v2"
 
-  auto_updates true
   depends_on macos: ">= :ventura"
 
   app "Sciget.app"

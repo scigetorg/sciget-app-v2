@@ -1195,7 +1195,12 @@ fn render_overlay(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                         } else {
                             ButtonVariant::Ghost
                         })
-                        .on_press(move |st: &mut AppState| st.overlay = Overlay::Settings(tab))
+                        .on_press(move |st: &mut AppState| {
+                            if tab == SettingsTab::Updates {
+                                st.update.reconcile_downloaded_file_exists();
+                            }
+                            st.overlay = Overlay::Settings(tab);
+                        })
                         .build(k)
                         .key(format!("settings-tab-{tab:?}")),
                 );
@@ -1828,6 +1833,13 @@ fn settings_tab_content(s: &AppState, k: &Kit, tab: SettingsTab) -> El {
                                 Button::new("Copy File Path")
                                     .variant(ButtonVariant::Contrast)
                                     .on_press(move |st: &mut AppState, tx: &mut Tx| {
+                                        if st.update.reconcile_downloaded_file_exists() {
+                                            st.status_notice = Some(
+                                                "Downloaded update file is missing — please re-download."
+                                                    .into(),
+                                            );
+                                            return;
+                                        }
                                         tx.copy(copy_path.clone());
                                         st.status_notice =
                                             Some("Copied verified update path to clipboard".into());

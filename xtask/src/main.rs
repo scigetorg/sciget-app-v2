@@ -638,7 +638,6 @@ cask "sciget-app-v2" do
   desc "Native Rust desktop launcher for Sciget and Neurodesktop"
   homepage "https://github.com/scigetorg/sciget-app-v2"
 
-  auto_updates true
   depends_on macos: ">= :ventura"
 
   app "Sciget.app"
@@ -835,7 +834,6 @@ mod tests {
         let arm_sha = rune_update::packaging::sha256_checksum(b"arm64-dmg-bytes");
         let x64_sha = rune_update::packaging::sha256_checksum(b"x64-dmg-bytes");
         assert!(cask.contains("version \"0.1.0-alpha.1\""));
-        assert!(cask.contains("auto_updates true"));
         assert!(cask.contains(&arm_sha.to_hex()));
         assert!(cask.contains(&x64_sha.to_hex()));
         assert!(!cask.contains("REPLACE_WITH_"));

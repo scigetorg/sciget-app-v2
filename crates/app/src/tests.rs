@@ -1366,32 +1366,39 @@ fn t2_update_sequence_persists_non_regressing_and_separates_download_from_instal
         last_sequence: 7,
         last_digest: "sha256:deadbeef".into(),
     };
-    assert!(s.save_update_sequence(seq.clone()));
+    assert!(s.save_update_sequence(seq.clone()).is_ok());
     assert_eq!(s.update_sequence, Some(seq.clone()));
 
     // Stale lower sequence or mismatched channel must never regress the stored sequence.
-    assert!(!s.save_update_sequence(PersistedUpdateSequence {
-        channel: UPDATE_CHANNEL.into(),
-        last_sequence: 6,
-        last_digest: "sha256:old".into(),
-    }));
+    assert!(
+        s.save_update_sequence(PersistedUpdateSequence {
+            channel: UPDATE_CHANNEL.into(),
+            last_sequence: 6,
+            last_digest: "sha256:old".into(),
+        })
+        .is_err()
+    );
     assert_eq!(s.update_sequence, Some(seq.clone()));
-    assert!(!s.save_update_sequence(PersistedUpdateSequence {
-        channel: "beta".into(),
-        last_sequence: 99,
-        last_digest: "sha256:beta".into(),
-    }));
+    assert!(
+        s.save_update_sequence(PersistedUpdateSequence {
+            channel: "beta".into(),
+            last_sequence: 99,
+            last_digest: "sha256:beta".into(),
+        })
+        .is_err()
+    );
     assert_eq!(s.update_sequence, Some(seq));
 
     // When an update is available and Idle, both verified download and release page buttons are enabled.
-    s.overlay = Overlay::Settings(SettingsTab::Updates);
-    s.update.offer = Some(VerifiedUpdateOffer {
+    let offer_v2 = VerifiedUpdateOffer {
         version: "0.2.0".into(),
         release_page_url: "https://github.com/scigetorg/sciget-app-v2/releases/tag/v0.2.0".into(),
         download_url: "https://github.com/scigetorg/sciget-app-v2/releases/download/v0.2.0/Sciget-linux-x86_64.tar.zst".into(),
         sha256_hex: "0".repeat(64),
         size: 54_000_000,
-    });
+    };
+    s.overlay = Overlay::Settings(SettingsTab::Updates);
+    s.update.apply_offer(offer_v2.clone());
     // A subsequent offline check failure must NOT clobber the already-verified offer!
     s.update.check = UpdateCheckPhase::Error("network unreachable".into());
     assert_eq!(
@@ -1442,13 +1449,44 @@ fn t2_update_sequence_persists_non_regressing_and_separates_download_from_instal
         "open release page / install action must stay disabled while a session is active"
     );
 
-    // If a verified download disappears from disk (e.g. cache cleaner), reconcile falls back cleanly.
-    s.update.download = UpdateDownloadPhase::Downloaded {
-        version: "0.2.0".into(),
-        path: "/nonexistent/sciget/missing-update.tar.zst".into(),
-        release_page_url: "https://github.com/scigetorg/sciget-app-v2/releases/tag/v0.2.0".into(),
+    // Superseded download completion (v0.2.0 finishing after v0.3.0 was offered) must NOT become Ready.
+    let offer_v3 = VerifiedUpdateOffer {
+        version: "0.3.0".into(),
+        release_page_url: "https://github.com/scigetorg/sciget-app-v2/releases/tag/v0.3.0".into(),
+        download_url: "https://github.com/scigetorg/sciget-app-v2/releases/download/v0.3.0/Sciget-linux-x86_64.tar.zst".into(),
+        sha256_hex: "1".repeat(64),
+        size: 55_000_000,
     };
-    assert!(s.update.reconcile_downloaded_file_exists());
+    s.update.apply_offer(offer_v3.clone());
+    assert!(
+        !s.update
+            .apply_download_complete(&offer_v2, "/tmp/old-v2.tar.zst".into()),
+        "superseded download completion must be ignored"
+    );
     assert_eq!(s.update.download, UpdateDownloadPhase::Idle);
-    assert!(s.update.offer.is_some());
+    assert_eq!(
+        s.update.top_bar_badge_label().as_deref(),
+        Some("Update v0.3.0")
+    );
+
+    // Matching download completion succeeds, and missing-file reconciliation triggers via ordinary Settings -> Updates tab click.
+    assert!(
+        s.update
+            .apply_download_complete(&offer_v3, "/nonexistent/sciget/missing-update.tar.zst".into())
+    );
+    s.overlay = Overlay::Settings(SettingsTab::General);
+    let mut tab_rt = Runtime::new(s.clone(), view, (980.0, 680.0), Env::new(false, 1.0));
+    tab_rt.frame(0.0);
+    click_key(&mut tab_rt, "settings-tab-Updates", 0.1);
+    assert_eq!(tab_rt.state.update.download, UpdateDownloadPhase::Idle);
+    assert!(tab_rt.state.update.offer.is_some());
+
+    // A verified UpToDate outcome retires stale offers and downloads.
+    tab_rt
+        .state
+        .update
+        .apply_up_to_date("You are up to date (v0.3.0)".into());
+    assert!(tab_rt.state.update.offer.is_none());
+    assert_eq!(tab_rt.state.update.download, UpdateDownloadPhase::Idle);
+    assert_eq!(tab_rt.state.update.top_bar_badge_label(), None);
 }

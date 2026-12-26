@@ -931,12 +931,15 @@ pub fn check_for_updates_async(
                     if state.update_check_req_id != req_id {
                         return;
                     }
-                    if let Some(seq) = persisted {
-                        state.save_update_sequence(seq);
+                    if let Some(seq) = persisted
+                        && let Err(err) = state.save_update_sequence(seq)
+                    {
+                        state.update.check = UpdateCheckPhase::Error(err);
+                        return;
                     }
-                    state.update.check = UpdateCheckPhase::UpToDate {
-                        detail: format!("You are up to date (v{current_version})"),
-                    };
+                    state.update.apply_up_to_date(format!(
+                        "You are up to date (v{current_version})"
+                    ));
                 });
                 if let Some(tx) = network_err_tx {
                     let _ = tx.send(false);
@@ -960,27 +963,21 @@ pub fn check_for_updates_async(
                     if state.update_check_req_id != req_id {
                         return;
                     }
-                    if let Some(seq) = persisted {
-                        state.save_update_sequence(seq);
+                    if let Some(seq) = persisted
+                        && let Err(err) = state.save_update_sequence(seq)
+                    {
+                        // Fail closed when anti-rollback sequence cannot be durably persisted.
+                        state.update.check = UpdateCheckPhase::Error(err);
+                        return;
                     }
                     state.push_log(format!("Signed update available: v{version}"));
-                    // Preserve an existing verified download for the same version; reset stale
-                    // downloads only if a newer version superseded it.
-                    let same_downloaded = matches!(
-                        &state.update.download,
-                        UpdateDownloadPhase::Downloaded { version: dv, .. } if dv == &version
-                    );
-                    if !same_downloaded && !state.update.is_downloading() {
-                        state.update.download = UpdateDownloadPhase::Idle;
-                    }
-                    state.update.offer = Some(VerifiedUpdateOffer {
+                    state.update.apply_offer(VerifiedUpdateOffer {
                         version,
                         release_page_url,
                         download_url,
                         sha256_hex,
                         size,
                     });
-                    state.update.check = UpdateCheckPhase::Idle;
                 });
                 if let Some(tx) = network_err_tx {
                     let _ = tx.send(false);
@@ -1015,7 +1012,7 @@ pub fn download_verified_update_async(
     spawn_worker("sciget-download-update", move || {
         let dest_dir = default_update_download_dir();
         let progress_handle = handle.clone();
-        let progress_version = offer.version.clone();
+        let progress_offer = offer.clone();
         match download_and_verify_update_with_progress(
             &offer.download_url,
             &offer.version,
@@ -1023,13 +1020,15 @@ pub fn download_verified_update_async(
             offer.size,
             &dest_dir,
             move |downloaded_bytes, total_bytes| {
-                let ver = progress_version.clone();
+                let expected = progress_offer.clone();
                 progress_handle.update(move |state, _| {
-                    if state.update_download_req_id != req_id {
+                    if state.update_download_req_id != req_id
+                        || !state.update.matches_offer(&expected)
+                    {
                         return;
                     }
                     state.update.download = UpdateDownloadPhase::Downloading {
-                        version: ver,
+                        version: expected.version,
                         downloaded_bytes,
                         total_bytes,
                     };
@@ -1038,32 +1037,29 @@ pub fn download_verified_update_async(
         ) {
             Ok(saved_path) => {
                 let display_path = saved_path.display().to_string();
-                let version = offer.version;
-                let release_page_url = offer.release_page_url;
                 handle.update(move |state, _| {
                     if state.update_download_req_id != req_id {
                         return;
                     }
-                    state.push_log(format!(
-                        "Verified update v{version} (SHA-256 matched) saved to {display_path}"
-                    ));
-                    state.update.download = UpdateDownloadPhase::Downloaded {
-                        version,
-                        path: display_path,
-                        release_page_url,
-                    };
+                    if state.update.apply_download_complete(&offer, display_path.clone()) {
+                        state.push_log(format!(
+                            "Verified update v{} (SHA-256 matched) saved to {display_path}",
+                            offer.version
+                        ));
+                    }
                 });
             }
             Err(err) => {
                 let msg = err.to_string();
-                let version = offer.version;
                 handle.update(move |state, _| {
-                    if state.update_download_req_id != req_id {
+                    if state.update_download_req_id != req_id
+                        || !state.update.matches_offer(&offer)
+                    {
                         return;
                     }
                     state.push_log(format!("Verified update download failed: {msg}"));
                     state.update.download = UpdateDownloadPhase::Error {
-                        version,
+                        version: offer.version,
                         message: msg,
                     };
                 });

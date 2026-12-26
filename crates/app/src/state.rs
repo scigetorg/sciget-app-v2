@@ -12,7 +12,6 @@ use sciget_adapters::{
     PersistedUpdateSequence, RotatingLogWriter, TelemetryEvent, UPDATE_CHANNEL,
     build_telemetry_event, default_logs_dir, default_ndappx_cache_dir,
     import_legacy_electron_settings, load_bundled_catalog, resolve_ndappx_executable,
-    write_failure_snapshot,
 };
 pub use sciget_adapters::redact_secrets;
 use sciget_core::catalog::is_valid_tag;
@@ -134,6 +133,52 @@ impl UpdateState {
                 .as_ref()
                 .map(|o| format!("Update v{}", o.version)),
         }
+    }
+
+    /// Returns `true` iff `self.offer` still matches the exact verified `(version, sha256_hex, size)`
+    /// of a download request (preventing a superseded download from hiding a newer offer).
+    pub fn matches_offer(&self, expected: &VerifiedUpdateOffer) -> bool {
+        self.offer.as_ref().is_some_and(|cur| {
+            cur.version == expected.version
+                && cur.sha256_hex == expected.sha256_hex
+                && cur.size == expected.size
+        })
+    }
+
+    /// Applies a verified `UpToDate` check outcome, retiring any stale offer/download.
+    pub fn apply_up_to_date(&mut self, detail: String) {
+        self.offer = None;
+        self.download = UpdateDownloadPhase::Idle;
+        self.check = UpdateCheckPhase::UpToDate { detail };
+    }
+
+    /// Applies a newly verified `Available` offer, preserving a matching verified download for the
+    /// exact same artifact identity and retiring any stale download for a different version/digest.
+    pub fn apply_offer(&mut self, offer: VerifiedUpdateOffer) {
+        let same_artifact = self.matches_offer(&offer);
+        if !same_artifact {
+            self.download = UpdateDownloadPhase::Idle;
+        }
+        self.offer = Some(offer);
+        self.check = UpdateCheckPhase::Idle;
+    }
+
+    /// Applies a verified download completion only if `self.offer` still matches the exact signed
+    /// artifact identity `(version, sha256_hex, size)` that was downloaded.
+    pub fn apply_download_complete(
+        &mut self,
+        expected: &VerifiedUpdateOffer,
+        saved_path: String,
+    ) -> bool {
+        if !self.matches_offer(expected) {
+            return false;
+        }
+        self.download = UpdateDownloadPhase::Downloaded {
+            version: expected.version.clone(),
+            path: saved_path,
+            release_page_url: expected.release_page_url.clone(),
+        };
+        true
     }
 
     /// If a previously verified download file was deleted by the user or an OS cache cleaner,
@@ -354,31 +399,40 @@ impl AppState {
     }
 
     /// Persists the monotonic update sequence for `UPDATE_CHANNEL`, never allowing rollback to a
-    /// lower sequence number even if overlapping checks race. Returns `false` if durable
-    /// persistence fails so callers can surface or handle the storage error.
-    pub fn save_update_sequence(&mut self, seq: PersistedUpdateSequence) -> bool {
+    /// lower sequence number even if overlapping checks race.
+    ///
+    /// Always retains the highest verified sequence in memory so a persistence failure can never
+    /// allow a subsequent check in this process to accept an older sequence. Returns `Err` if
+    /// durable persistence fails so callers fail closed on unpersisted anti-rollback state.
+    pub fn save_update_sequence(&mut self, seq: PersistedUpdateSequence) -> Result<(), String> {
         if seq.channel != UPDATE_CHANNEL {
-            return false;
+            return Err(format!(
+                "refusing to persist sequence for unexpected channel '{}'",
+                seq.channel
+            ));
         }
         if let Some(ref cur) = self.update_sequence
             && cur.channel == seq.channel
             && seq.last_sequence < cur.last_sequence
         {
-            return false;
+            return Err(format!(
+                "refusing to regress sequence {} below {}",
+                seq.last_sequence, cur.last_sequence
+            ));
         }
-        let Ok(raw) = serde_json::to_string(&seq) else {
-            return false;
-        };
+        let raw = serde_json::to_string(&seq)
+            .map_err(|e| format!("failed to encode update sequence: {e}"))?;
+        // Advance the in-memory watermark immediately so even if durable storage fails, this
+        // process never regresses below an already-verified sequence.
+        self.update_sequence = Some(seq);
         let persist_res = self.prefs.borrow_mut().set(PREFS_UPDATE_SEQ_KEY, &raw);
         if let Err(err) = persist_res {
-            log::error!("Failed to persist monotonic update sequence: {err}");
-            self.push_log(format!(
-                "Warning: failed to persist update sequence state ({err})"
-            ));
-            return false;
+            let msg = format!("failed to persist update sequence state: {err}");
+            log::error!("{msg}");
+            self.push_log(format!("Warning: {msg}"));
+            return Err(msg);
         }
-        self.update_sequence = Some(seq);
-        true
+        Ok(())
     }
 
     pub fn trigger_update_check(&mut self) {
@@ -631,35 +685,37 @@ impl AppState {
     }
 
     pub fn dispatch_with_tx(&mut self, event: Event, tx: &mut Tx) -> Vec<Effect> {
-        let failure_summary = match &event {
-            Event::Failed { error, .. } => Some(format!("[{}] {}", error.code, error.message)),
-            Event::BackendExitedUnexpectedly { diagnostic, .. } => Some(diagnostic.clone()),
-            _ => None,
-        };
-        let app_title = self
-            .session
-            .spec()
-            .map(|sp| sp.app_title.clone())
-            .unwrap_or_else(|| APP_NAME.into());
+        let was_failed = matches!(self.session, Session::Failed { .. });
         let effects = step(&mut self.session, event);
         self.tray_host.sync_session(&self.session);
-        if let Some(summary) = failure_summary
+        // Only write a failure snapshot when the reducer actually transitions into `Session::Failed`
+        // (ignoring stale/stopping errors and capturing terminal shutdown timeouts), and offload
+        // disk I/O onto the bounded background log writer thread so the UI never blocks.
+        if !was_failed
+            && let Session::Failed { spec, error, .. } = &self.session
             && let Some(ref writer) = self.log_writer
         {
             let diag = self.backend_diagnostics();
-            let logs_dir = writer.logs_dir().to_path_buf();
-            if let Ok(path) = write_failure_snapshot(
-                &logs_dir,
-                &app_title,
-                &summary,
-                &self.log_lines,
-                &diag.stderr_tail,
-                diag.log_file_path.as_deref(),
-            ) {
-                let path_str = path.display().to_string();
-                self.last_failure_snapshot = Some(path_str.clone());
-                self.push_log(format!("Saved redacted failure snapshot to {path_str}"));
-            }
+            let app_title = spec.app_title.clone();
+            let summary = format!("[{}] {}", error.code, error.message);
+            let app_logs = self.log_lines.clone();
+            let on_written = self.app_handle.clone().map(|handle| {
+                Box::new(move |path: std::path::PathBuf| {
+                    let path_str = path.display().to_string();
+                    handle.update(move |state, _| {
+                        state.last_failure_snapshot = Some(path_str.clone());
+                        state.push_log(format!("Saved redacted failure snapshot to {path_str}"));
+                    });
+                }) as Box<dyn FnOnce(std::path::PathBuf) + Send>
+            });
+            writer.write_failure_snapshot_async(
+                app_title,
+                summary,
+                app_logs,
+                diag.stderr_tail,
+                diag.log_file_path,
+                on_written,
+            );
         }
         self.execute_effects(&effects, tx);
         effects
@@ -726,6 +782,9 @@ impl AppState {
                 Effect::FinishAppQuit => {
                     self.jupyter_host.close();
                     self.glass_host.close();
+                    if let Some(writer) = self.log_writer.take() {
+                        writer.shutdown();
+                    }
                     if let Some(cleanup) = self.pending_quit_cleanup.borrow_mut().take() {
                         cleanup.finish();
                     }
