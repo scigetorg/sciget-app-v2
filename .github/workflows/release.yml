@@ -302,7 +302,8 @@ jobs:
           if [ "$IS_PRERELEASE" = "true" ]; then CHANNEL="beta"; fi
           EXPECTED_BANNER="sciget-app-v2 ${VERSION} (${CHANNEL})"
 
-          # 1. Mount shipped DMG and verify binary boots (--version and headless snapshot).
+          # 1. Mount shipped DMG and verify binary boots (--version, RUNE_STAGE_WARM, Info.plist, helper).
+          # Note: Rune strips debug-only `--scene`/`--snap` flags in `--release` builds.
           DMG_PATH="out/Sciget-${VERSION}-macos-${ARCH_LABEL}.dmg"
           MOUNT_DIR="$RUNNER_TEMP/sciget-dmg-mount"
           mkdir -p "$MOUNT_DIR"
@@ -310,13 +311,18 @@ jobs:
           trap 'hdiutil detach "$MOUNT_DIR" -force >/dev/null 2>&1 || true' EXIT
           ACTUAL_DMG_BANNER="$("$MOUNT_DIR/Sciget.app/Contents/MacOS/sciget-app-v2" --version)"
           test "$ACTUAL_DMG_BANNER" = "$EXPECTED_BANNER"
-          "$MOUNT_DIR/Sciget.app/Contents/MacOS/sciget-app-v2" --scene catalog --snap "$RUNNER_TEMP/dmg-catalog.png" --settle
-          test -s "$RUNNER_TEMP/dmg-catalog.png"
+          ACTUAL_WARM_BANNER="$(RUNE_STAGE_WARM=1 "$MOUNT_DIR/Sciget.app/Contents/MacOS/sciget-app-v2" --version)"
+          test "$ACTUAL_WARM_BANNER" = "$EXPECTED_BANNER"
+          ACTUAL_PLIST_VER="$(/usr/libexec/PlistBuddy -c "Print :ScigetFullVersion" "$MOUNT_DIR/Sciget.app/Contents/Info.plist")"
+          test "$ACTUAL_PLIST_VER" = "$VERSION"
+          if [ "$BUNDLE_NDAPPX" = "true" ]; then
+            "$MOUNT_DIR/Sciget.app/Contents/Helpers/NeurodeskAppX" --help 2>&1 | grep -F "Usage of NeurodeskAppX"
+          fi
           hdiutil detach "$MOUNT_DIR" -force
           trap - EXIT
 
           # 2. Extract shipped .tar.zst update archive, verify no AppleDouble files, version banner,
-          #    and (when signed) strict codesign + ARM64 helper hypervisor entitlement.
+          #    ScigetFullVersion plist key, and (when signed) strict codesign + ARM64 helper entitlement.
           TAR_CHECK="$RUNNER_TEMP/sciget-tar-check"
           rm -rf "$TAR_CHECK" && mkdir -p "$TAR_CHECK"
           tar --zstd -xf "out/Sciget-${TARGET_KEY}.tar.zst" -C "$TAR_CHECK"
@@ -326,6 +332,8 @@ jobs:
           fi
           ACTUAL_TAR_BANNER="$("$TAR_CHECK/Sciget.app/Contents/MacOS/sciget-app-v2" --version)"
           test "$ACTUAL_TAR_BANNER" = "$EXPECTED_BANNER"
+          ACTUAL_TAR_PLIST_VER="$(/usr/libexec/PlistBuddy -c "Print :ScigetFullVersion" "$TAR_CHECK/Sciget.app/Contents/Info.plist")"
+          test "$ACTUAL_TAR_PLIST_VER" = "$VERSION"
           if [ "$SIGN_ENABLED" = "true" ]; then
             codesign --verify --deep --strict --verbose=2 "$TAR_CHECK/Sciget.app"
             if [ "$BUNDLE_NDAPPX" = "true" ]; then
@@ -650,24 +658,35 @@ jobs:
           cp rpmbuild/RPMS/*/*.rpm out/
 
           tar --zstd -cf "out/Sciget-${TARGET_KEY}.tar.zst" -C dist-linux .
-      - name: Smoke-test packaged Linux .tar.zst artifact
+      - name: Smoke-test packaged Linux .tar.zst & .deb artifacts
         env:
           VERSION: ${{ needs.resolve-metadata.outputs.version }}
           IS_PRERELEASE: ${{ needs.resolve-metadata.outputs.is_prerelease }}
+          DEB_ARCH: ${{ matrix.deb_arch }}
           TARGET_KEY: ${{ matrix.target_key }}
         run: |
           set -euo pipefail
           CHANNEL="stable"
           if [ "$IS_PRERELEASE" = "true" ]; then CHANNEL="beta"; fi
           EXPECTED_BANNER="sciget-app-v2 ${VERSION} (${CHANNEL})"
+
+          # 1. Verify extracted .tar.zst release archive (note: Rune strips debug-only `--scene`/`--snap` in `--release` builds).
           SMOKE_DIR="$RUNNER_TEMP/sciget-linux-smoke"
           rm -rf "$SMOKE_DIR" && mkdir -p "$SMOKE_DIR"
           tar --zstd -xf "out/Sciget-${TARGET_KEY}.tar.zst" -C "$SMOKE_DIR"
           ACTUAL_BANNER="$("$SMOKE_DIR/sciget-app-v2" --version)"
           test "$ACTUAL_BANNER" = "$EXPECTED_BANNER"
-          "$SMOKE_DIR/sciget-app-v2" --scene catalog --snap "$RUNNER_TEMP/linux-catalog.png" --settle
-          test -s "$RUNNER_TEMP/linux-catalog.png"
+          ACTUAL_WARM_BANNER="$(RUNE_STAGE_WARM=1 "$SMOKE_DIR/sciget-app-v2" --version)"
+          test "$ACTUAL_WARM_BANNER" = "$EXPECTED_BANNER"
           "$SMOKE_DIR/NeurodeskAppX" --help 2>&1 | grep -F "Usage of NeurodeskAppX"
+
+          # 2. Verify extracted .deb package contains both working binaries.
+          DEB_SMOKE_DIR="$RUNNER_TEMP/sciget-deb-smoke"
+          rm -rf "$DEB_SMOKE_DIR" && mkdir -p "$DEB_SMOKE_DIR"
+          dpkg-deb -x "out/sciget-app-v2_${VERSION}_${DEB_ARCH}.deb" "$DEB_SMOKE_DIR"
+          ACTUAL_DEB_BANNER="$("$DEB_SMOKE_DIR/usr/bin/sciget-app-v2" --version)"
+          test "$ACTUAL_DEB_BANNER" = "$EXPECTED_BANNER"
+          "$DEB_SMOKE_DIR/usr/libexec/sciget/NeurodeskAppX" --help 2>&1 | grep -F "Usage of NeurodeskAppX"
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.target_key }}
