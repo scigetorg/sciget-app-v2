@@ -4,7 +4,9 @@ use rune::{
     row, spacer, text,
 };
 use rune_kit::{Badge, Button, ButtonVariant, Callout, Card, Dialog, Kit, Progress, TextInput};
-use sciget_adapters::{configured_update_pubkeys, is_system_packaged_linux};
+use sciget_adapters::{
+    InstallDeliveryMode, RELEASE_TAG_BASE_URL, configured_update_pubkeys, is_system_packaged_linux,
+};
 use sciget_core::{
     Availability, BackendKind, CvmfsMode, DesktopSurfaceState, Event, GpuChoice, GpuOutcome,
     HomeMode, JupyterWindowState, Session, SettingsTab, StopReason, TelemetryConsent, ThemeMode,
@@ -14,6 +16,7 @@ use sciget_ndappx::GlassInputEvent;
 
 use crate::state::{
     APP_NAME, AppState, Overlay, SceneWindow, UpdateCheckPhase, UpdateDownloadPhase,
+    UpdateInPlacePhase,
 };
 use crate::theme::sciget_kit;
 
@@ -418,9 +421,11 @@ fn top_bar(s: &AppState, k: &Kit) -> El {
         )
         .child(spacer());
 
-    if !is_system_packaged_linux()
-        && let Some(badge_label) = s.update.top_bar_badge_label()
-    {
+    let package_managed = matches!(
+        s.update.delivery_mode,
+        InstallDeliveryMode::PackageManaged { .. }
+    ) || is_system_packaged_linux();
+    if !package_managed && let Some(badge_label) = s.update.top_bar_badge_label() {
         bar = bar.child(
             Button::new(badge_label)
                 .variant(ButtonVariant::Contrast)
@@ -542,7 +547,9 @@ fn main_content(s: &AppState, k: &Kit) -> El {
                 .build(k)
                 .key("stopping-card")
         }
-        Session::Failed { spec, stage, error } => failed_view(k, &spec.app_title, *stage, error),
+        Session::Failed { spec, stage, error } => {
+            failed_view(k, &spec.app_title, *stage, error, s.is_update_installing())
+        }
     }
 }
 
@@ -583,6 +590,7 @@ fn catalog_view(s: &AppState, k: &Kit) -> El {
         );
     }
 
+    let update_installing = s.is_update_installing();
     for entry in entries {
         let id_fav = entry.id.clone();
         let id_launch = entry.id.clone();
@@ -598,6 +606,7 @@ fn catalog_view(s: &AppState, k: &Kit) -> El {
                     .child(
                         Button::new("Launch")
                             .variant(ButtonVariant::Contrast)
+                            .disabled(update_installing)
                             .on_press(move |st: &mut AppState, tx: &mut Tx| {
                                 st.launch_entry_with_tx(&id_launch, tx);
                             })
@@ -1028,12 +1037,14 @@ fn failed_view(
     title: &str,
     stage: sciget_core::SessionStage,
     error: &sciget_core::SessionError,
+    update_installing: bool,
 ) -> El {
     let mut buttons = row().gap(space::S2);
     if error.retryable {
         buttons = buttons.child(
             Button::new("Retry")
                 .variant(ButtonVariant::Contrast)
+                .disabled(update_installing)
                 .on_press(|st: &mut AppState, tx: &mut Tx| {
                     let next = st.next_attempt;
                     st.next_attempt = next.next();
@@ -1053,6 +1064,7 @@ fn failed_view(
         buttons = buttons.child(
             Button::new("Try Software Rendering")
                 .variant(ButtonVariant::Neutral)
+                .disabled(update_installing)
                 .on_press(|st: &mut AppState, tx: &mut Tx| {
                     let next = st.next_attempt;
                     st.next_attempt = next.next();
@@ -1733,107 +1745,208 @@ fn settings_tab_content(s: &AppState, k: &Kit, tab: SettingsTab) -> El {
             ),
 
         SettingsTab::Updates => {
-            let system_managed = is_system_packaged_linux();
+            let package_manager_label = match &s.update.delivery_mode {
+                InstallDeliveryMode::PackageManaged { manager } => Some(*manager),
+                _ if is_system_packaged_linux() => Some("apt/dnf"),
+                _ => None,
+            };
+            let system_managed = package_manager_label.is_some();
+            let manual_reason = match &s.update.delivery_mode {
+                InstallDeliveryMode::ManualDownload { reason } if !reason.is_empty() => {
+                    Some(reason.as_str())
+                }
+                _ => None,
+            };
+            let in_place_managed =
+                matches!(s.update.delivery_mode, InstallDeliveryMode::InPlaceManaged);
             let has_signing_key = !configured_update_pubkeys().is_empty();
             let session_active = s.session.is_active();
+            let apply_blocked = s.update_apply_blocked();
             let is_checking = s.update.is_checking();
             let is_downloading = s.update.is_downloading();
             let active_channel = s.settings.effective_update_channel();
 
-            let status_text = match &s.update.download {
-                UpdateDownloadPhase::Downloading {
+            let status_text = match &s.update.in_place {
+                UpdateInPlacePhase::Downloading {
                     version,
+                    step,
                     downloaded_bytes,
                     total_bytes,
                 } => {
-                    let dl_mb = (*downloaded_bytes as f64) / (1024.0 * 1024.0);
-                    let total_mb = (*total_bytes as f64) / (1024.0 * 1024.0);
-                    let pct = if *total_bytes > 0 {
-                        ((*downloaded_bytes as f64 / *total_bytes as f64) * 100.0)
+                    if *total_bytes > 0 {
+                        let dl_mb = (*downloaded_bytes as f64) / (1024.0 * 1024.0);
+                        let total_mb = (*total_bytes as f64) / (1024.0 * 1024.0);
+                        let pct = ((*downloaded_bytes as f64 / *total_bytes as f64) * 100.0)
                             .clamp(0.0, 100.0)
-                            .round() as u32
-                    } else {
-                        0
-                    };
-                    format!(
-                        "Downloading & verifying SHA-256 for v{version} ({dl_mb:.1} / {total_mb:.1} MiB, {pct}%)…"
-                    )
-                }
-                UpdateDownloadPhase::Downloaded { version, .. } => {
-                    format!("Verified v{version} (SHA-256 matched) — ready to install")
-                }
-                UpdateDownloadPhase::Error { version, message } => {
-                    format!("Download for v{version} failed: {message}")
-                }
-                UpdateDownloadPhase::Idle => {
-                    if let Some(ref offer) = s.update.offer {
-                        let mb = (offer.size as f64) / (1024.0 * 1024.0);
+                            .round() as u32;
                         format!(
-                            "Signed {} update v{} is available ({mb:.1} MiB, SHA-256 verified)",
-                            offer.channel.as_str(),
-                            offer.version
+                            "Staging verified {} update v{version} ({step}: {dl_mb:.1} / {total_mb:.1} MiB, {pct}%)…",
+                            active_channel.as_str()
                         )
                     } else {
-                        match &s.update.check {
-                            UpdateCheckPhase::Idle => {
-                                if system_managed {
-                                    format!(
-                                        "Current version: v{} • {} channel • Updates are managed by your system package manager (apt/dnf)",
-                                        env!("CARGO_PKG_VERSION"),
-                                        active_channel.label()
-                                    )
-                                } else if has_signing_key {
-                                    format!(
-                                        "Current version: v{} • {} channel • Ed25519 signed manifest verification active",
-                                        env!("CARGO_PKG_VERSION"),
-                                        active_channel.label()
-                                    )
-                                } else {
-                                    format!(
-                                        "Current version: v{} • {} channel • Signed update verification activates in official release builds",
-                                        env!("CARGO_PKG_VERSION"),
-                                        active_channel.label()
-                                    )
-                                }
-                            }
-                            UpdateCheckPhase::Checking => {
-                                format!(
-                                    "Checking signed {} release manifest…",
-                                    active_channel.as_str()
-                                )
-                            }
-                            UpdateCheckPhase::UpToDate { detail } => detail.clone(),
-                            UpdateCheckPhase::Error(err) => format!("Update check failed: {err}"),
-                        }
+                        format!(
+                            "Staging verified {} update v{version} ({step})…",
+                            active_channel.as_str()
+                        )
                     }
                 }
+                UpdateInPlacePhase::Ready { version } => {
+                    format!("Update v{version} is verified and staged — restart to apply")
+                }
+                UpdateInPlacePhase::Installing { version } => {
+                    format!("Applying verified update v{version} and restarting…")
+                }
+                UpdateInPlacePhase::Installed { version } => {
+                    format!("Update v{version} is installed — restart Sciget to use it")
+                }
+                UpdateInPlacePhase::Idle => match &s.update.download {
+                    UpdateDownloadPhase::Downloading {
+                        version,
+                        downloaded_bytes,
+                        total_bytes,
+                    } => {
+                        let dl_mb = (*downloaded_bytes as f64) / (1024.0 * 1024.0);
+                        let total_mb = (*total_bytes as f64) / (1024.0 * 1024.0);
+                        let pct = if *total_bytes > 0 {
+                            ((*downloaded_bytes as f64 / *total_bytes as f64) * 100.0)
+                                .clamp(0.0, 100.0)
+                                .round() as u32
+                        } else {
+                            0
+                        };
+                        format!(
+                            "Downloading & verifying SHA-256 for v{version} ({dl_mb:.1} / {total_mb:.1} MiB, {pct}%)…"
+                        )
+                    }
+                    UpdateDownloadPhase::Downloaded { version, .. } => {
+                        format!("Verified v{version} (SHA-256 matched) — ready to install")
+                    }
+                    UpdateDownloadPhase::Error { version, message } => {
+                        format!("Download for v{version} failed: {message}")
+                    }
+                    UpdateDownloadPhase::Idle => {
+                        if let Some(ref offer) = s.update.offer {
+                            let mb = (offer.size as f64) / (1024.0 * 1024.0);
+                            format!(
+                                "Signed {} update v{} is available ({mb:.1} MiB, SHA-256 verified)",
+                                offer.channel.as_str(),
+                                offer.version
+                            )
+                        } else if let Some(ref ver) = s.update.fallback_release_version {
+                            format!(
+                                "Signed {} update v{ver} is available — install manually from GitHub Releases",
+                                active_channel.as_str()
+                            )
+                        } else {
+                            match &s.update.check {
+                                UpdateCheckPhase::Idle => {
+                                    if let Some(mgr) = package_manager_label {
+                                        format!(
+                                            "Current version: v{} • {} channel • Updates are managed by your system package manager ({mgr})",
+                                            env!("CARGO_PKG_VERSION"),
+                                            active_channel.label()
+                                        )
+                                    } else if in_place_managed && has_signing_key {
+                                        format!(
+                                            "Current version: v{} • {} channel • Transactional in-place self-update active",
+                                            env!("CARGO_PKG_VERSION"),
+                                            active_channel.label()
+                                        )
+                                    } else if has_signing_key {
+                                        format!(
+                                            "Current version: v{} • {} channel • Ed25519 signed manifest verification active",
+                                            env!("CARGO_PKG_VERSION"),
+                                            active_channel.label()
+                                        )
+                                    } else {
+                                        format!(
+                                            "Current version: v{} • {} channel • Signed update verification activates in official release builds",
+                                            env!("CARGO_PKG_VERSION"),
+                                            active_channel.label()
+                                        )
+                                    }
+                                }
+                                UpdateCheckPhase::Checking => {
+                                    format!(
+                                        "Checking signed {} release manifest…",
+                                        active_channel.as_str()
+                                    )
+                                }
+                                UpdateCheckPhase::UpToDate { detail } => detail.clone(),
+                                UpdateCheckPhase::Error(err) => {
+                                    let lower = err.to_ascii_lowercase();
+                                    let is_verification_err = s.update.stage_verification_rejected
+                                        || lower.contains("signature")
+                                        || lower.contains("checksum")
+                                        || lower.contains("sha256")
+                                        || lower.contains("sha-256")
+                                        || lower.contains("verif")
+                                        || lower.contains("downgrade")
+                                        || lower.contains("rollback")
+                                        || lower.contains("equivocation")
+                                        || lower.contains("tamper");
+                                    if is_verification_err {
+                                        format!(
+                                            "Update failed verification ({err}) — do not install manually."
+                                        )
+                                    } else {
+                                        format!("Update check failed: {err}")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
             };
 
-            let secondary_check_note = if s.update.offer.is_some()
+            let has_active_update = s.update.offer.is_some()
+                || s.update.fallback_release_version.is_some()
                 || !matches!(s.update.download, UpdateDownloadPhase::Idle)
-            {
+                || !matches!(s.update.in_place, UpdateInPlacePhase::Idle);
+
+            let secondary_check_note = if has_active_update {
                 match &s.update.check {
                     UpdateCheckPhase::Checking => {
                         Some("Refreshing signed release manifest in background…".to_owned())
                     }
-                    UpdateCheckPhase::Error(err) => Some(format!(
-                        "Latest check failed ({err}) — keeping previously verified update offer"
-                    )),
+                    UpdateCheckPhase::Error(err) => {
+                        if s.update.fallback_release_version.is_some()
+                            && !s.update.is_in_place_ready()
+                            && s.update.offer.is_none()
+                        {
+                            Some(format!(
+                                "Automatic update staging failed ({err}) — retry or install manually from GitHub Releases"
+                            ))
+                        } else {
+                            Some(format!(
+                                "Latest check failed ({err}) — keeping previously verified update"
+                            ))
+                        }
+                    }
                     _ => None,
                 }
             } else {
                 None
             };
 
-            let download_progress_frac = match &s.update.download {
-                UpdateDownloadPhase::Downloading {
+            let download_progress_frac = match &s.update.in_place {
+                UpdateInPlacePhase::Downloading {
                     downloaded_bytes,
                     total_bytes,
                     ..
                 } if *total_bytes > 0 => {
                     Some((*downloaded_bytes as f32 / *total_bytes as f32).clamp(0.0, 1.0))
                 }
-                _ => None,
+                _ => match &s.update.download {
+                    UpdateDownloadPhase::Downloading {
+                        downloaded_bytes,
+                        total_bytes,
+                        ..
+                    } if *total_bytes > 0 => {
+                        Some((*downloaded_bytes as f32 / *total_bytes as f32).clamp(0.0, 1.0))
+                    }
+                    _ => None,
+                },
             };
 
             let downloaded_path_label = match &s.update.download {
@@ -1858,39 +1971,36 @@ fn settings_tab_content(s: &AppState, k: &Kit, tab: SettingsTab) -> El {
                     "Check for Updates Now"
                 })
                 .variant(ButtonVariant::Neutral)
-                .disabled(is_checking)
+                .disabled(
+                    is_checking
+                        || matches!(s.update.in_place, UpdateInPlacePhase::Installing { .. }),
+                )
                 .on_press(|st: &mut AppState| st.trigger_update_check())
                 .build(k)
                 .key("btn-settings-check-updates"),
             );
 
             if !system_managed {
-                match &s.update.download {
-                    UpdateDownloadPhase::Downloaded {
-                        path,
-                        release_page_url,
-                        ..
-                    } => {
-                        let copy_path = path.clone();
-                        let rel_url = release_page_url.clone();
+                match &s.update.in_place {
+                    UpdateInPlacePhase::Ready { version }
+                    | UpdateInPlacePhase::Installed { version } => {
+                        let rel_url = format!("{RELEASE_TAG_BASE_URL}v{version}");
+                        let cta_label = match &s.update.in_place {
+                            UpdateInPlacePhase::Installed { .. } => {
+                                format!("Restart to Finish v{version}")
+                            }
+                            _ => format!("Restart & Apply v{version}"),
+                        };
                         actions = actions
                             .child(
-                                Button::new("Copy File Path")
+                                Button::new(cta_label)
                                     .variant(ButtonVariant::Contrast)
-                                    .on_press(move |st: &mut AppState, tx: &mut Tx| {
-                                        if st.update.reconcile_downloaded_file_exists() {
-                                            st.status_notice = Some(
-                                                "Downloaded update file is missing — please re-download."
-                                                    .into(),
-                                            );
-                                            return;
-                                        }
-                                        tx.copy(copy_path.clone());
-                                        st.status_notice =
-                                            Some("Copied verified update path to clipboard".into());
+                                    .disabled(apply_blocked)
+                                    .on_press(|st: &mut AppState, tx: &mut Tx| {
+                                        st.trigger_update_apply_with_tx(tx)
                                     })
                                     .build(k)
-                                    .key("btn-settings-copy-update-path"),
+                                    .key("btn-settings-apply-update"),
                             )
                             .child(
                                 Button::new("Open Release Page")
@@ -1902,47 +2012,121 @@ fn settings_tab_content(s: &AppState, k: &Kit, tab: SettingsTab) -> El {
                                     .build(k)
                                     .key("btn-settings-open-update-url"),
                             );
-                        if session_active {
+                        if apply_blocked {
                             actions = actions.child(
-                                text("Stop the active session before installing this update.")
-                                    .font(k.ty.text_small)
-                                    .color(k.c.text_muted),
+                                text(
+                                    "Stop the active session and wait for the backend to exit before applying this update.",
+                                )
+                                .font(k.ty.text_small)
+                                .color(k.c.text_muted),
                             );
                         }
                     }
-                    UpdateDownloadPhase::Idle | UpdateDownloadPhase::Error { .. }
-                        if !is_downloading =>
-                    {
-                        if let Some(ref offer) = s.update.offer {
-                            let dl_url = offer.release_page_url.clone();
+                    UpdateInPlacePhase::Downloading { .. } if session_active => {
+                        actions = actions.child(
+                            text(
+                                "Update staging runs safely in the background; stop the active session before restarting to apply.",
+                            )
+                            .font(k.ty.text_small)
+                            .color(k.c.text_muted),
+                        );
+                    }
+                    UpdateInPlacePhase::Installing { .. }
+                    | UpdateInPlacePhase::Downloading { .. } => {}
+                    UpdateInPlacePhase::Idle => match &s.update.download {
+                        UpdateDownloadPhase::Downloaded {
+                            path,
+                            release_page_url,
+                            ..
+                        } => {
+                            let copy_path = path.clone();
+                            let rel_url = release_page_url.clone();
                             actions = actions
                                 .child(
-                                    Button::new("Download Verified Update")
+                                    Button::new("Copy File Path")
                                         .variant(ButtonVariant::Contrast)
-                                        .on_press(|st: &mut AppState| st.trigger_update_download())
+                                        .on_press(move |st: &mut AppState, tx: &mut Tx| {
+                                            if st.update.reconcile_downloaded_file_exists() {
+                                                st.status_notice = Some(
+                                                    "Downloaded update file is missing — please re-download."
+                                                        .into(),
+                                                );
+                                                return;
+                                            }
+                                            tx.copy(copy_path.clone());
+                                            st.status_notice = Some(
+                                                "Copied verified update path to clipboard".into(),
+                                            );
+                                        })
                                         .build(k)
-                                        .key("btn-settings-download-update"),
+                                        .key("btn-settings-copy-update-path"),
                                 )
                                 .child(
                                     Button::new("Open Release Page")
                                         .variant(ButtonVariant::Neutral)
                                         .disabled(session_active)
                                         .on_press(move |_st: &mut AppState, tx: &mut Tx| {
-                                            let _ = tx.open_url(&dl_url);
+                                            let _ = tx.open_url(&rel_url);
                                         })
                                         .build(k)
                                         .key("btn-settings-open-update-url"),
                                 );
                             if session_active {
                                 actions = actions.child(
-                                    text("Downloads run safely in the background; stop the active session before installing.")
+                                    text("Stop the active session before installing this update.")
                                         .font(k.ty.text_small)
                                         .color(k.c.text_muted),
                                 );
                             }
                         }
-                    }
-                    _ => {}
+                        UpdateDownloadPhase::Idle | UpdateDownloadPhase::Error { .. }
+                            if !is_downloading =>
+                        {
+                            if let Some(ref offer) = s.update.offer {
+                                let dl_url = offer.release_page_url.clone();
+                                actions = actions
+                                    .child(
+                                        Button::new("Download Verified Update")
+                                            .variant(ButtonVariant::Contrast)
+                                            .on_press(|st: &mut AppState| {
+                                                st.trigger_update_download()
+                                            })
+                                            .build(k)
+                                            .key("btn-settings-download-update"),
+                                    )
+                                    .child(
+                                        Button::new("Open Release Page")
+                                            .variant(ButtonVariant::Neutral)
+                                            .disabled(session_active)
+                                            .on_press(move |_st: &mut AppState, tx: &mut Tx| {
+                                                let _ = tx.open_url(&dl_url);
+                                            })
+                                            .build(k)
+                                            .key("btn-settings-open-update-url"),
+                                    );
+                                if session_active {
+                                    actions = actions.child(
+                                        text("Downloads run safely in the background; stop the active session before installing.")
+                                            .font(k.ty.text_small)
+                                            .color(k.c.text_muted),
+                                    );
+                                }
+                            } else if let Some(ref ver) = s.update.fallback_release_version {
+                                let rel_url = format!("{RELEASE_TAG_BASE_URL}v{ver}");
+                                actions = actions.child(
+                                    Button::new("Open Release Page")
+                                        .variant(ButtonVariant::Contrast)
+                                        .disabled(session_active)
+                                        .on_press(move |_st: &mut AppState, tx: &mut Tx| {
+                                            let _ = tx.open_url(&rel_url);
+                                        })
+                                        .build(k)
+                                        .key("btn-settings-open-update-url"),
+                                );
+                            }
+                        }
+                        _ => {}
+                    },
                 }
             }
 
@@ -1979,6 +2163,7 @@ fn settings_tab_content(s: &AppState, k: &Kit, tab: SettingsTab) -> El {
                         } else {
                             ButtonVariant::Neutral
                         })
+                        .disabled(s.is_update_installing())
                         .on_press(|st: &mut AppState| {
                             st.set_update_channel(UpdateChannel::Stable);
                         })
@@ -1992,6 +2177,7 @@ fn settings_tab_content(s: &AppState, k: &Kit, tab: SettingsTab) -> El {
                         } else {
                             ButtonVariant::Neutral
                         })
+                        .disabled(s.is_update_installing())
                         .on_press(|st: &mut AppState| {
                             st.set_update_channel(UpdateChannel::Beta);
                         })
@@ -2025,8 +2211,7 @@ fn settings_tab_content(s: &AppState, k: &Kit, tab: SettingsTab) -> El {
                                 ButtonVariant::Neutral
                             })
                             .on_press(|st: &mut AppState| {
-                                st.settings.auto_check_updates = !st.settings.auto_check_updates;
-                                st.save_settings();
+                                st.set_auto_check_updates(!st.settings.auto_check_updates);
                             })
                             .build(k)
                             .key("btn-settings-toggle-updates"),
@@ -2038,6 +2223,20 @@ fn settings_tab_content(s: &AppState, k: &Kit, tab: SettingsTab) -> El {
                         .font(k.ty.text_small)
                         .color(k.c.text_muted),
                 );
+            if let Some(reason) = manual_reason {
+                panel = panel.child(
+                    text(reason)
+                        .font(k.ty.text_small)
+                        .color(k.c.text_muted),
+                );
+            }
+            if let Some(ref apply_err) = s.update.apply_error {
+                panel = panel.child(
+                    text(format!("Update apply failed: {apply_err}"))
+                        .font(k.ty.text_small)
+                        .color(k.c.danger.fg),
+                );
+            }
             if let Some(frac) = download_progress_frac {
                 panel = panel.child(
                     Progress::new(Some(frac))

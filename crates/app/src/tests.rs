@@ -17,7 +17,7 @@ use crate::glass_host::physical_key_to_evdev;
 use crate::runner::{EffectRunner, EventSink};
 use crate::state::{AppState, Overlay, SCENES, redact_secrets};
 use crate::view::{glass_window_view, jupyter_window_view, view};
-use crate::{on_close_request, on_quit_request};
+use crate::{on_close_request, on_quit_request, on_quit_request_with_reason};
 
 struct TempDirGuard(PathBuf);
 
@@ -1185,6 +1185,18 @@ fn control_coverage_ledger_every_keyed_interactive_control_is_exercised() {
             exercise_click(&mut drt, "btn-settings-open-update-url", 0.2);
         }
 
+        let mut rs = AppState::default_for_scene();
+        SCENES
+            .iter()
+            .find(|&&(n, _)| n == "settings-updates-ready")
+            .unwrap()
+            .1(&mut rs);
+        let mut rrt = Runtime::new(rs, view, (980.0, 680.0), Env::new(false, 1.0));
+        rrt.frame(0.0);
+        if rrt.find("btn-settings-apply-update").is_some() {
+            exercise_click(&mut rrt, "btn-settings-apply-update", 0.1);
+        }
+
         // Top-bar update pill opens Settings -> Updates directly.
         let mut ps = AppState::default_for_scene();
         SCENES
@@ -1937,6 +1949,878 @@ fn t2_diagnostics_and_settings_handle_enabled_and_disabled_disk_logging() {
     if let Some(writer) = enabled_state.log_writer.take() {
         writer.shutdown();
     }
+}
+
+#[test]
+fn t2_apply_gate_blocks_active_session_and_live_supervisor_while_allowing_background_staging() {
+    use rune::QuitReason;
+    use rune_update::machine::View as UpdaterView;
+    use rune_update::platform::StageStep;
+    use rune_update::service::{Progress as UpdaterProgress, Snapshot as UpdaterSnapshot};
+    use sciget_adapters::InstallDeliveryMode;
+
+    use crate::state::UpdateInPlacePhase;
+
+    // 1. In-place Ready state enables Restart & Apply when Idle and no supervisor is running.
+    let mut s = AppState::default_for_scene();
+    s.overlay = Overlay::Settings(SettingsTab::Updates);
+    s.update.delivery_mode = InstallDeliveryMode::InPlaceManaged;
+    let ready_snap = UpdaterSnapshot {
+        state: UpdaterView::Ready("0.2.0".into()),
+        progress: None,
+        staging: None,
+        version: "0.1.0-alpha.5".into(),
+        channel: "stable".into(),
+    };
+    assert!(s.update.sync_from_service(&ready_snap, None, None, None, None, false, false));
+    assert_eq!(
+        s.update.in_place,
+        UpdateInPlacePhase::Ready {
+            version: "0.2.0".into()
+        }
+    );
+    assert_eq!(
+        s.update.top_bar_badge_label().as_deref(),
+        Some("Update v0.2.0 Ready")
+    );
+    assert!(!s.update_apply_blocked());
+
+    let mut idle_rt = Runtime::new(s.clone(), view, (980.0, 680.0), Env::new(false, 1.0));
+    idle_rt.frame(0.0);
+    let apply_btn = idle_rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("btn-settings-apply-update"))
+        .expect("Restart & Apply button rendered when Ready");
+    assert!(!apply_btn.disabled, "Restart & Apply must be enabled when Idle");
+
+    let mut tx = Tx::default();
+    assert_eq!(
+        on_quit_request_with_reason(&mut s, QuitReason::Update, &mut tx),
+        QuitResponse::Quit
+    );
+
+    // 2. Background staging progress renders cleanly even while a session is active.
+    let mut staging_state = AppState::default_for_scene();
+    SCENES
+        .iter()
+        .find(|&&(n, _)| n == "running-vm")
+        .unwrap()
+        .1(&mut staging_state);
+    staging_state.overlay = Overlay::Settings(SettingsTab::Updates);
+    staging_state.update.delivery_mode = InstallDeliveryMode::InPlaceManaged;
+    let dl_snap = UpdaterSnapshot {
+        state: UpdaterView::Downloading("0.2.0".into()),
+        progress: Some(UpdaterProgress {
+            step: StageStep::Downloading { delta: false },
+            downloaded: 25_000_000,
+            total: 50_000_000,
+        }),
+        staging: Some("0.2.0".into()),
+        version: "0.1.0-alpha.5".into(),
+        channel: "stable".into(),
+    };
+    assert!(staging_state.update.sync_from_service(&dl_snap, None, None, None, None, false, false));
+    assert_eq!(
+        staging_state.update.top_bar_badge_label().as_deref(),
+        Some("Updating 50%")
+    );
+
+    // 3. Active session blocks Restart & Apply in UI, action handler, and QuitReason::Update hook.
+    assert!(staging_state.update.sync_from_service(&ready_snap, None, None, None, None, false, false));
+    assert!(staging_state.update_apply_blocked());
+    let mut active_rt = Runtime::new(
+        staging_state.clone(),
+        view,
+        (980.0, 680.0),
+        Env::new(false, 1.0),
+    );
+    active_rt.frame(0.0);
+    let disabled_btn = active_rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("btn-settings-apply-update"))
+        .expect("Restart & Apply button present when Running");
+    assert!(
+        disabled_btn.disabled,
+        "Restart & Apply must be disabled while a session is active"
+    );
+    staging_state.trigger_update_apply();
+    assert_eq!(
+        staging_state.update.in_place,
+        UpdateInPlacePhase::Ready {
+            version: "0.2.0".into()
+        },
+        "trigger_update_apply must refuse to enter Installing while session is active"
+    );
+    let mut tx_active = Tx::default();
+    assert_eq!(
+        on_quit_request_with_reason(&mut staging_state, QuitReason::Update, &mut tx_active),
+        QuitResponse::Defer,
+        "QuitReason::Update must defer/cancel while session is active"
+    );
+
+    // 4. Even when `session` is Idle, a live `NeurodeskAppX` supervisor (`has_active_supervisor`)
+    // MUST still block Restart & Apply so Windows install dir locks cannot break swaps!
+    let (mut sup_state, runner, rx, _guard) = setup_t4_state("ok");
+    sup_state.launch_entry("neuroimaging");
+    let _ = pump_until(&mut sup_state, &rx, Duration::from_secs(10), |st, _| {
+        matches!(st.session, Session::Running { .. })
+    });
+    assert!(runner.has_active_supervisor());
+    // Simulate a lingering supervisor even if session state returned to Idle.
+    sup_state.session = Session::Idle;
+    sup_state.overlay = Overlay::Settings(SettingsTab::Updates);
+    sup_state.update.delivery_mode = InstallDeliveryMode::InPlaceManaged;
+    sup_state.update.in_place = UpdateInPlacePhase::Ready {
+        version: "0.2.0".into(),
+    };
+    assert!(
+        sup_state.has_active_supervisor(),
+        "live supervisor must be detected"
+    );
+    assert!(
+        sup_state.update_apply_blocked(),
+        "live supervisor alone must block Restart & Apply even when Session::Idle"
+    );
+    sup_state.trigger_update_apply();
+    assert_eq!(
+        sup_state.update.in_place,
+        UpdateInPlacePhase::Ready {
+            version: "0.2.0".into()
+        },
+        "trigger_update_apply must stay Ready while supervisor is alive"
+    );
+    let mut tx_sup = Tx::default();
+    assert_eq!(
+        on_quit_request_with_reason(&mut sup_state, QuitReason::Update, &mut tx_sup),
+        QuitResponse::Defer,
+        "QuitReason::Update must refuse while supervisor is alive"
+    );
+
+    // After tearing down the supervisor cleanly, apply is unblocked.
+    runner.force_drop_supervisor();
+    assert!(!sup_state.has_active_supervisor());
+    assert!(!sup_state.update_apply_blocked());
+    let mut tx_clean = Tx::default();
+    assert_eq!(
+        on_quit_request_with_reason(&mut sup_state, QuitReason::Update, &mut tx_clean),
+        QuitResponse::Quit
+    );
+
+    // 5. A transient check error must NOT clobber an already-staged Ready bundle.
+    let err_snap = UpdaterSnapshot {
+        state: UpdaterView::Error("offline".into()),
+        progress: None,
+        staging: None,
+        version: "0.1.0-alpha.5".into(),
+        channel: "stable".into(),
+    };
+    sup_state.update.sync_from_service(
+        &err_snap,
+        Some("previous swap rolled back".into()),
+        None,
+        None,
+        None,
+        false,
+        false,
+    );
+    assert_eq!(
+        sup_state.update.in_place,
+        UpdateInPlacePhase::Ready {
+            version: "0.2.0".into()
+        }
+    );
+    assert_eq!(
+        sup_state.update.apply_error.as_deref(),
+        Some("previous swap rolled back")
+    );
+}
+
+#[test]
+fn t2_failed_launch_retires_idle_supervisor_so_apply_is_not_blocked() {
+    for mode in ["virtualization_denied", "pull_failed"] {
+        let (mut state, runner, rx, _guard) = setup_t4_state(mode);
+        state.launch_entry("neuroimaging");
+        let _ = pump_until(&mut state, &rx, Duration::from_secs(10), |st, _| {
+            matches!(st.session, Session::Failed { .. })
+        });
+        assert!(
+            matches!(state.session, Session::Failed { .. }),
+            "{mode}: session must enter Session::Failed"
+        );
+        assert!(
+            !runner.has_active_supervisor(),
+            "{mode}: failed launch must retire idle NeurodeskAppX supervisor"
+        );
+        assert!(
+            !state.update_apply_blocked(),
+            "{mode}: Restart & Apply must not remain blocked after launch failure"
+        );
+        state.dispatch(Event::DismissFailure);
+        assert_eq!(state.session, Session::Idle);
+        assert!(!runner.has_active_supervisor());
+        assert!(!state.update_apply_blocked());
+    }
+}
+
+#[test]
+fn t2_dismiss_after_prior_failure_retry_and_shutdown_timeout_unblocks_apply() {
+    let (mut state, runner, rx, _guard) = setup_t4_state("shutdown_504_always");
+
+    // 1. Attempt 1 starts and fails (simulating an earlier failed launch setting `last_failed_attempt`).
+    state.launch_entry("neuroimaging");
+    let first_attempt = state.session.attempt().expect("attempt 1 started");
+    state.dispatch(Event::Failed {
+        attempt: first_attempt,
+        error: sciget_core::SessionError {
+            code: "pull_failed".into(),
+            message: "transient network error".into(),
+            phase: None,
+            retryable: true,
+            gpu_related: false,
+        },
+    });
+    assert!(matches!(state.session, Session::Failed { .. }));
+
+    // 2. User clicks Retry -> Attempt 2 boots to Running with a live NeurodeskAppX supervisor.
+    let retry_attempt = state.next_attempt;
+    state.next_attempt = retry_attempt.next();
+    state.dispatch(Event::RetryRequested {
+        attempt: retry_attempt,
+        force_software_gpu: false,
+    });
+    let _ = pump_until(&mut state, &rx, Duration::from_secs(10), |st, _| {
+        matches!(st.session, Session::Running { .. })
+    });
+    assert!(matches!(state.session, Session::Running { .. }));
+    assert!(runner.has_active_supervisor());
+
+    // 3. User stops the session; every `/v1/shutdown` returns HTTP 504 until `shutdown_timeout`.
+    state.dispatch(Event::StopRequested(StopReason::UserStop));
+    let _ = pump_until(&mut state, &rx, Duration::from_secs(10), |st, _| {
+        matches!(st.session, Session::Failed { .. })
+    });
+    assert!(
+        matches!(
+            &state.session,
+            Session::Failed { error, .. } if error.code == "shutdown_timeout"
+        ),
+        "expected Failed(shutdown_timeout), got: {:?}",
+        state.session
+    );
+
+    // 4. User clicks Dismiss -> session returns to Idle, idle supervisor is cleanly retired,
+    // and Restart & Apply is NOT left stuck blocked.
+    state.dispatch(Event::DismissFailure);
+    assert_eq!(state.session, Session::Idle);
+    assert!(
+        !runner.has_active_supervisor(),
+        "dismissing shutdown_timeout after an earlier failure + retry must retire the idle supervisor"
+    );
+    assert!(
+        !state.update_apply_blocked(),
+        "Restart & Apply must be unblocked once shutdown_timeout is dismissed"
+    );
+}
+
+#[test]
+fn t2_installing_update_blocks_session_launch_and_retry() {
+    use sciget_core::LaunchSpec;
+
+    use crate::state::UpdateInPlacePhase;
+
+    let mut s = AppState::default_for_scene();
+    s.settings.default_backend = BackendKind::Docker;
+    s.update.in_place = UpdateInPlacePhase::Installing {
+        version: "0.2.0".into(),
+    };
+    assert!(s.is_update_installing());
+
+    // State-layer refusal for catalog launch.
+    s.launch_entry("neuroimaging");
+    assert_eq!(
+        s.session,
+        Session::Idle,
+        "launch_entry must refuse starting a session while update is Installing"
+    );
+
+    // UI Launch button must also be disabled while Installing.
+    let mut rt = Runtime::new(s.clone(), view, (980.0, 680.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+    let launch_btn = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("launch-neuroimaging"))
+        .expect("launch-neuroimaging button exists");
+    assert!(
+        launch_btn.disabled,
+        "Launch button must be disabled while update is Installing"
+    );
+
+    // State-layer and UI refusal for RetryRequested from Session::Failed.
+    let mut failed_s = AppState::default_for_scene();
+    failed_s.session = Session::Failed {
+        spec: LaunchSpec {
+            app_id: "neuroimaging".into(),
+            app_title: "Neuroimaging".into(),
+            image: "vnmd/neurodesktop:latest".into(),
+            version: "latest".into(),
+            backend: BackendKind::BuiltinVm,
+            resources: sciget_core::Resources::default(),
+            storage_dir: String::new(),
+            shares: Vec::new(),
+            home: sciget_core::HomeMode::Persistent,
+            cvmfs: sciget_core::CvmfsMode::default(),
+            cvmfs_cache_limit_bytes: 0,
+            env: std::collections::BTreeMap::new(),
+        },
+        stage: sciget_core::SessionStage::Preflight,
+        error: sciget_core::SessionError {
+            code: "pull_failed".into(),
+            message: "network timeout".into(),
+            phase: None,
+            retryable: true,
+            gpu_related: true,
+        },
+    };
+    failed_s.update.in_place = UpdateInPlacePhase::Installing {
+        version: "0.2.0".into(),
+    };
+    let effects = failed_s.dispatch(Event::RetryRequested {
+        attempt: AttemptId(9),
+        force_software_gpu: false,
+    });
+    assert!(
+        effects.is_empty(),
+        "RetryRequested must be refused while update is Installing"
+    );
+    assert!(matches!(failed_s.session, Session::Failed { .. }));
+
+    let mut failed_rt = Runtime::new(failed_s, view, (980.0, 680.0), Env::new(false, 1.0));
+    failed_rt.frame(0.0);
+    for key in ["btn-retry-session", "btn-retry-software"] {
+        let btn = failed_rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("{key} button exists"));
+        assert!(btn.disabled, "{key} must be disabled while update is Installing");
+    }
+}
+
+#[test]
+fn t2_update_error_fallback_ticket_clearing_and_installed_relaunch() {
+    use rune_update::machine::{Target as UpdaterTarget, View as UpdaterView};
+    use rune_update::platform::{Platform as UpdaterPlatform, Report as UpdaterReport};
+    use rune_update::service::{Snapshot as UpdaterSnapshot, UpdaterService};
+    use sciget_adapters::InstallDeliveryMode;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::state::UpdateInPlacePhase;
+
+    struct RejectingPlatform {
+        fail_install: Arc<AtomicBool>,
+    }
+
+    impl UpdaterPlatform for RejectingPlatform {
+        fn version(&self) -> &str {
+            "0.1.0-alpha.5"
+        }
+        fn check(&self) -> Result<Option<UpdaterTarget>, String> {
+            Ok(Some(UpdaterTarget::Restart("0.2.0".into())))
+        }
+        fn stage(&self, _report: UpdaterReport<'_>) -> Result<(), String> {
+            Ok(())
+        }
+        fn install(&self) -> Result<(), String> {
+            if self.fail_install.load(Ordering::Acquire) {
+                Err("helper spawn denied by OS".into())
+            } else {
+                Ok(())
+            }
+        }
+        fn relaunches(&self) -> bool {
+            true
+        }
+    }
+
+    // 1. Indeterminate download progress renders "Updating…" (not "Updating 0%").
+    let mut s = AppState::default_for_scene();
+    s.overlay = Overlay::Settings(SettingsTab::Updates);
+    s.update.delivery_mode = InstallDeliveryMode::InPlaceManaged;
+    let dl_indeterminate = UpdaterSnapshot {
+        state: UpdaterView::Downloading("0.2.0".into()),
+        progress: None,
+        staging: Some("0.2.0".into()),
+        version: "0.1.0-alpha.5".into(),
+        channel: "stable".into(),
+    };
+    s.update
+        .sync_from_service(&dl_indeterminate, None, None, Some("0.2.0"), None, false, false);
+    assert_eq!(
+        s.update.top_bar_badge_label().as_deref(),
+        Some("Updating…"),
+        "zero/unknown total bytes must show indeterminate label"
+    );
+
+    // 2. Security/verification failure (UpdaterView::Error) must NEVER degrade to manual download!
+    let verify_err = UpdaterSnapshot {
+        state: UpdaterView::Error("SHA-256 checksum mismatch".into()),
+        progress: None,
+        staging: None,
+        version: "0.1.0-alpha.5".into(),
+        channel: "stable".into(),
+    };
+    s.update
+        .sync_from_service(&verify_err, None, None, Some("0.2.0"), None, false, true);
+    assert_eq!(
+        s.update.fallback_release_version, None,
+        "verification failure must NEVER expose a manual fallback release link"
+    );
+    assert_eq!(s.update.offer, None);
+    let mut verify_rt = Runtime::new(s.clone(), view, (980.0, 680.0), Env::new(false, 1.0));
+    verify_rt.frame(0.0);
+    assert!(
+        verify_rt.find("btn-settings-open-update-url").is_none(),
+        "Open Release Page button must NOT appear after a verification failure"
+    );
+
+    // 2b. Recoverable staging failure (routed by rune-update to DownloadRequired when
+    // `stage_allows_external_fallback() == true`) DOES surface "Open Release Page".
+    struct StageFailPlatform {
+        allow_fallback: bool,
+    }
+    impl UpdaterPlatform for StageFailPlatform {
+        fn version(&self) -> &str {
+            "0.1.0-alpha.5"
+        }
+        fn check(&self) -> Result<Option<UpdaterTarget>, String> {
+            Ok(Some(UpdaterTarget::Restart("0.2.0".into())))
+        }
+        fn stage(&self, _report: UpdaterReport<'_>) -> Result<(), String> {
+            if self.allow_fallback {
+                Err("tar unpack failed: disk full".into())
+            } else {
+                Err("SHA-256 signature verification failed".into())
+            }
+        }
+        fn install(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn fallback_download_url(&self) -> Option<String> {
+            Some("https://github.com/scigetorg/sciget-app-v2/releases/tag/v0.2.0".into())
+        }
+        fn stage_allows_external_fallback(&self) -> bool {
+            self.allow_fallback
+        }
+    }
+
+    let cfg_stage = rune_update::config::UpdaterConfig::new("Sciget", "0.1.0-alpha.5");
+    // 2b-i: Denied fallback (tampered archive) -> Error, no manual button.
+    let deny_svc = UpdaterService::start(
+        &cfg_stage,
+        Box::new(|| Some(Arc::new(StageFailPlatform { allow_fallback: false }))),
+        None,
+        None,
+        None,
+        None,
+    );
+    let mut deny_s = AppState::default_for_scene();
+    deny_s.overlay = Overlay::Settings(SettingsTab::Updates);
+    deny_s.update.delivery_mode = InstallDeliveryMode::InPlaceManaged;
+    deny_s.updater_service = Some(Rc::new(RefCell::new(deny_svc)));
+    deny_s.trigger_update_check();
+    let mut tx_stage = Tx::default();
+    let deadline_deny = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline_deny {
+        deny_s.poll_updater(&mut tx_stage);
+        if matches!(deny_s.update.check, crate::state::UpdateCheckPhase::Error(_)) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        matches!(deny_s.update.check, crate::state::UpdateCheckPhase::Error(_)),
+        "tampered archive must end in Error"
+    );
+    assert_eq!(
+        deny_s.update.fallback_release_version, None,
+        "denied stage fallback must never populate fallback_release_version"
+    );
+    let mut deny_rt = Runtime::new(deny_s, view, (980.0, 680.0), Env::new(false, 1.0));
+    deny_rt.frame(0.0);
+    assert!(
+        deny_rt.find("btn-settings-open-update-url").is_none(),
+        "tampered archive must never render Open Release Page button"
+    );
+
+    // 2b-ii: Allowed fallback (recoverable disk/unpack error) -> DownloadRequired + button.
+    let allow_svc = UpdaterService::start(
+        &cfg_stage,
+        Box::new(|| Some(Arc::new(StageFailPlatform { allow_fallback: true }))),
+        None,
+        None,
+        None,
+        None,
+    );
+    let mut allow_s = AppState::default_for_scene();
+    allow_s.overlay = Overlay::Settings(SettingsTab::Updates);
+    allow_s.update.delivery_mode = InstallDeliveryMode::InPlaceManaged;
+    allow_s.updater_service = Some(Rc::new(RefCell::new(allow_svc)));
+    allow_s.trigger_update_check();
+    let deadline_allow = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline_allow {
+        allow_s.poll_updater(&mut tx_stage);
+        if allow_s.update.fallback_release_version.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        allow_s.update.fallback_release_version.as_deref(),
+        Some("0.2.0"),
+        "recoverable staging failure must degrade to DownloadRequired fallback"
+    );
+    let mut allow_rt = Runtime::new(allow_s, view, (980.0, 680.0), Env::new(false, 1.0));
+    allow_rt.frame(0.0);
+    assert!(
+        allow_rt.find("btn-settings-open-update-url").is_some(),
+        "Open Release Page fallback button must appear for recoverable staging failure"
+    );
+
+    // 3. Rollback/apply error persists ONLY for an unacknowledged scheduled `ReplacementCrashed`
+    // quarantine of a SemVer-newer version on the same channel, and clears cleanly for:
+    // (a) manual UpToDate check (staying cleared on subsequent scheduled checks),
+    // (b) beta crash after switching to Stable,
+    // (c) manual upgrade to a newer version (0.3.0 > crashed 0.2.0),
+    // (d) non-crash MechanismBlocked failure, and
+    // (e) staging a newer version (0.2.1 != 0.2.0).
+    let quarantined_fa = rune_update::store::FailedApply {
+        version: "0.2.0".into(),
+        digest: Some("deadbeef".into()),
+        count: 1,
+        kind: rune_update::store::ApplyFailureKind::ReplacementCrashed,
+    };
+    let up_to_date = UpdaterSnapshot {
+        state: UpdaterView::UpToDate,
+        progress: None,
+        staging: None,
+        version: "0.1.0-alpha.5".into(),
+        channel: "stable".into(),
+    };
+    s.update.apply_error = Some("v0.2.0 crashed on launch; rolled back".into());
+    s.update.apply_error_version = None; // Simulates startup error before any version seen.
+    s.update.sync_from_service(
+        &up_to_date,
+        None,
+        None,
+        None,
+        Some(&quarantined_fa),
+        false,
+        false,
+    );
+    assert_eq!(
+        s.update.apply_error.as_deref(),
+        Some("v0.2.0 crashed on launch; rolled back"),
+        "scheduled quarantined UpToDate must preserve rollback explanation instead of wiping it after 15s"
+    );
+    assert_eq!(
+        s.update.apply_error_version.as_deref(),
+        Some("0.2.0"),
+        "failed_apply must populate apply_error_version even at startup"
+    );
+    match &s.update.check {
+        crate::state::UpdateCheckPhase::UpToDate { detail } => {
+            assert!(
+                !detail.starts_with("You are up to date"),
+                "quarantined rollback must not falsely say 'You are up to date', got: {detail}"
+            );
+            assert!(detail.contains("0.2.0"));
+        }
+        other => panic!("expected UpToDate detail with rollback notice, got {other:?}"),
+    }
+
+    // (a) Manual check returning UpToDate clears rollback notice AND stays cleared on next scheduled check.
+    s.update.sync_from_service(
+        &up_to_date,
+        None,
+        None,
+        None,
+        Some(&quarantined_fa),
+        true,
+        false,
+    );
+    assert_eq!(
+        s.update.apply_error, None,
+        "manual check returning UpToDate must clear rollback banner"
+    );
+    s.update.sync_from_service(
+        &up_to_date,
+        None,
+        None,
+        None,
+        Some(&quarantined_fa),
+        false,
+        false,
+    );
+    assert_eq!(
+        s.update.apply_error, None,
+        "subsequent scheduled check must not resurrect an acknowledged rollback banner"
+    );
+
+    // (b) 0.2.0-beta.1 crash on Beta must NOT stick after switching to Stable while running 0.1.0.
+    let mut beta_to_stable = AppState::default_for_scene();
+    let beta_crash_fa = rune_update::store::FailedApply {
+        version: "0.2.0-beta.1".into(),
+        digest: Some("cafebabe".into()),
+        count: 1,
+        kind: rune_update::store::ApplyFailureKind::ReplacementCrashed,
+    };
+    let stable_010 = UpdaterSnapshot {
+        state: UpdaterView::UpToDate,
+        progress: None,
+        staging: None,
+        version: "0.1.0".into(),
+        channel: "stable".into(),
+    };
+    beta_to_stable.update.sync_from_service(
+        &stable_010,
+        None,
+        None,
+        None,
+        Some(&beta_crash_fa),
+        false,
+        false,
+    );
+    assert_eq!(
+        beta_to_stable.update.apply_error, None,
+        "prerelease Beta crash must not stick on post-0.1.0 Stable channel"
+    );
+
+    // (c) 0.2.0 crash must NOT stick after user manually installs 0.3.0 (> 0.2.0).
+    let mut upgraded = AppState::default_for_scene();
+    let running_030 = UpdaterSnapshot {
+        state: UpdaterView::UpToDate,
+        progress: None,
+        staging: None,
+        version: "0.3.0".into(),
+        channel: "stable".into(),
+    };
+    upgraded.update.sync_from_service(
+        &running_030,
+        None,
+        None,
+        None,
+        Some(&quarantined_fa),
+        false,
+        false,
+    );
+    assert_eq!(
+        upgraded.update.apply_error, None,
+        "older crashed 0.2.0 must not trigger rollback banner when running newer 0.3.0"
+    );
+    assert!(matches!(
+        &upgraded.update.check,
+        crate::state::UpdateCheckPhase::UpToDate { detail } if detail.starts_with("You are up to date (v0.3.0")
+    ));
+
+    // (d) MechanismBlocked (never started / never rolled back) must NOT claim "rolled back".
+    let mut mech = AppState::default_for_scene();
+    let mech_fa = rune_update::store::FailedApply {
+        version: "0.2.0".into(),
+        digest: Some("1234abcd".into()),
+        count: 1,
+        kind: rune_update::store::ApplyFailureKind::MechanismBlocked,
+    };
+    mech.update.sync_from_service(
+        &up_to_date,
+        None,
+        None,
+        None,
+        Some(&mech_fa),
+        false,
+        false,
+    );
+    assert_eq!(
+        mech.update.apply_error, None,
+        "MechanismBlocked must never fabricate a 'failed to start and was rolled back' message"
+    );
+
+    // (e) Staging a newer version (0.2.1 != 0.2.0) clears the prior version's rollback error.
+    s.update.apply_error = Some("v0.2.0 crashed on launch; rolled back".into());
+    s.update.apply_error_version = Some("0.2.0".into());
+    let newer_ready = UpdaterSnapshot {
+        state: UpdaterView::Ready("0.2.1".into()),
+        progress: None,
+        staging: None,
+        version: "0.1.0-alpha.5".into(),
+        channel: "stable".into(),
+    };
+    s.update.sync_from_service(
+        &newer_ready,
+        None,
+        None,
+        Some("0.2.1"),
+        Some(&quarantined_fa),
+        false,
+        false,
+    );
+    assert_eq!(
+        s.update.apply_error, None,
+        "staging a newer version must clear prior version's apply error"
+    );
+
+    // Genuine UpToDate (no quarantined FailedApply) clears stale apply_error.
+    s.update.apply_error = Some("rollback triggered".into());
+    s.update.apply_error_version = Some("0.2.1".into());
+    s.update
+        .sync_from_service(&up_to_date, None, None, None, None, false, false);
+    assert_eq!(
+        s.update.apply_error, None,
+        "non-quarantined UpToDate must clear stale apply_error"
+    );
+
+    // 3b. Linux swap-aware relaunch path resolution against a real swapped directory.
+    {
+        use crate::state::resolve_linux_relaunch_exe;
+        let tmp = std::env::temp_dir().join(format!(
+            "sciget-relaunch-swap-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let root = tmp.join("root");
+        let staged = tmp.join("staged");
+        let old = tmp.join("old");
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        std::fs::create_dir_all(staged.join("bin")).unwrap();
+        let startup_bin = root.join("bin/sciget-app-v2");
+        std::fs::write(&startup_bin, b"v1-binary").unwrap();
+        std::fs::write(staged.join("bin/sciget-app-v2"), b"v2-binary").unwrap();
+
+        // Simulate atomic directory swap + deletion of old directory:
+        // `/proc/self/exe` now points at `<old>/bin/sciget-app-v2 (deleted)` while
+        // `startup_bin` (`<root>/bin/sciget-app-v2`) points at the NEW v2 binary!
+        std::fs::rename(&root, &old).unwrap();
+        std::fs::rename(&staged, &root).unwrap();
+        std::fs::remove_dir_all(&old).unwrap();
+        let deleted_proc_exe = old.join("bin/sciget-app-v2 (deleted)");
+
+        let resolved = resolve_linux_relaunch_exe(Some(&startup_bin), Some(&deleted_proc_exe))
+            .expect("must resolve swapped startup_bin");
+        assert_eq!(resolved, startup_bin);
+        assert_eq!(
+            std::fs::read(&resolved).unwrap(),
+            b"v2-binary",
+            "resolved Linux relaunch path must point to the swapped v2 binary"
+        );
+        assert!(
+            resolve_linux_relaunch_exe(None, Some(&deleted_proc_exe)).is_err(),
+            "deleted /proc/self/exe path without valid startup_exe must fail cleanly"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    // 4. Installed state does not enter stuck Installing on Restart click.
+    s.update.in_place = UpdateInPlacePhase::Installed {
+        version: "0.2.0".into(),
+    };
+    s.trigger_update_apply();
+    assert_eq!(
+        s.update.in_place,
+        UpdateInPlacePhase::Installed {
+            version: "0.2.0".into()
+        },
+        "Installed state must handle relaunch directly instead of sticking on Installing"
+    );
+
+    // 5. Real UpdaterService install rejection surfaces through pending_install_ticket (never silent).
+    let cfg = rune_update::config::UpdaterConfig::new("Sciget", "0.1.0-alpha.5");
+    let fail_flag = Arc::new(AtomicBool::new(true));
+    let svc = UpdaterService::start(
+        &cfg,
+        Box::new(move || {
+            Some(Arc::new(RejectingPlatform {
+                fail_install: fail_flag,
+            }))
+        }),
+        None,
+        None,
+        Some(Arc::new(|_attempt, respond| {
+            respond(rune_update::service::QuitDecision::Approved);
+        })),
+        None,
+    );
+    let mut live_s = AppState::default_for_scene();
+    live_s.updater_service = Some(Rc::new(RefCell::new(svc)));
+    live_s.trigger_update_check();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut tx = Tx::default();
+    while std::time::Instant::now() < deadline {
+        live_s.poll_updater(&mut tx);
+        if matches!(live_s.update.in_place, UpdateInPlacePhase::Ready { .. }) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        live_s.update.in_place,
+        UpdateInPlacePhase::Ready {
+            version: "0.2.0".into()
+        }
+    );
+    live_s.trigger_update_apply_with_tx(&mut tx);
+    let deadline2 = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline2 {
+        live_s.poll_updater(&mut tx);
+        if live_s.update.apply_error.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        live_s
+            .update
+            .apply_error
+            .as_deref()
+            .is_some_and(|m| m.contains("helper spawn denied")),
+        "install failure must surface via ticket answer into update.apply_error, got: {:?}",
+        live_s.update.apply_error
+    );
+    assert_eq!(
+        live_s.update.in_place,
+        UpdateInPlacePhase::Ready {
+            version: "0.2.0".into()
+        },
+        "failed install must recover back to Ready rather than sticking in Installing"
+    );
+
+    // 6. Disabled UpdaterService manual check resolves immediately without sticking on Checking.
+    let disabled_svc = UpdaterService::start(&cfg, Box::new(|| None), None, None, None, None);
+    let mut dis_s = AppState::default_for_scene();
+    dis_s.updater_service = Some(Rc::new(RefCell::new(disabled_svc)));
+    let deadline3 = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline3 {
+        dis_s.poll_updater(&mut tx);
+        if dis_s
+            .updater_service
+            .as_ref()
+            .unwrap()
+            .borrow()
+            .snapshot()
+            .state
+            == UpdaterView::Disabled
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    dis_s.trigger_update_check();
+    assert!(
+        !dis_s.update.is_checking(),
+        "manual check on disabled UpdaterService must not stick on Checking"
+    );
 }
 
 #[test]

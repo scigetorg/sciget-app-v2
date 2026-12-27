@@ -7,7 +7,7 @@ license.workspace = true
 [dependencies]
 base64.workspace = true
 log.workspace = true
-rune-update = { workspace = true, default-features = false, features = ["runtime", "ed25519"] }
+rune-update = { workspace = true, default-features = false, features = ["runtime", "in-app", "tar-zst", "ed25519"] }
 sciget-core.workspace = true
 sciget-ndappx.workspace = true
 sciget-webview.workspace = true
@@ -20,8 +20,12 @@ ureq.workspace = true
 url.workspace = true
 uuid.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+rune-core.workspace = true
+rune-update = { workspace = true, default-features = false, features = ["runtime", "in-app", "tar-zst", "ed25519", "win-install", "authenticode"] }
+
 [dev-dependencies]
-rune-update = { workspace = true, default-features = false, features = ["runtime", "manifest-sign"] }
+rune-update = { workspace = true, default-features = false, features = ["runtime", "in-app", "tar-zst", "manifest-sign"] }
 
 [lints]
 workspace = true

@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -110,6 +111,16 @@ pub enum ShutdownOutcome {
 struct LiveSupervisor {
     supervisor: Option<NdappxSupervisor>,
     info: Option<InfoResponse>,
+    last_log_file_path: Option<PathBuf>,
+    last_stderr_tail: Vec<String>,
+}
+
+struct TeardownGuard<'a>(&'a AtomicUsize);
+
+impl Drop for TeardownGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// Thread-safe controller owning at most one live `NeurodeskAppX --headless` child process.
@@ -117,6 +128,7 @@ struct LiveSupervisor {
 pub struct BuiltinVmAdapter {
     config: BuiltinVmConfig,
     live: Mutex<LiveSupervisor>,
+    active_teardowns: AtomicUsize,
     cached_binary: OnceLock<Result<PathBuf, String>>,
 }
 
@@ -131,6 +143,7 @@ impl BuiltinVmAdapter {
         Self {
             config,
             live: Mutex::new(LiveSupervisor::default()),
+            active_teardowns: AtomicUsize::new(0),
             cached_binary: OnceLock::new(),
         }
     }
@@ -154,7 +167,12 @@ impl BuiltinVmAdapter {
     }
 
     /// Non-blocking check safe to call on the UI thread (uses `try_lock`).
+    /// Returns `true` both while a supervisor is live AND while an out-of-lock teardown is
+    /// waiting for the OS child process to exit (preventing Windows install-dir lock races).
     pub fn has_active_supervisor(&self) -> bool {
+        if self.active_teardowns.load(Ordering::Acquire) > 0 {
+            return true;
+        }
         self.live
             .try_lock()
             .map(|g| g.supervisor.is_some())
@@ -178,8 +196,8 @@ impl BuiltinVmAdapter {
                     BuiltinVmDiagnostics {
                         resolved_binary,
                         supervisor_running: false,
-                        log_file_path: None,
-                        stderr_tail: Vec::new(),
+                        log_file_path: guard.last_log_file_path.clone(),
+                        stderr_tail: guard.last_stderr_tail.clone(),
                     }
                 }
             }
@@ -202,6 +220,18 @@ impl BuiltinVmAdapter {
     pub fn preflight(&self, is_cancelled: impl Fn() -> bool) -> PreflightOutcome {
         if is_cancelled() {
             return PreflightOutcome::Cancelled;
+        }
+        // If an idle failed supervisor is finishing its bounded teardown in the background,
+        // wait briefly for it to exit so a quick Retry never runs two NeurodeskAppX instances
+        // concurrently.
+        let teardown_deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while self.active_teardowns.load(Ordering::Acquire) > 0
+            && std::time::Instant::now() < teardown_deadline
+        {
+            if is_cancelled() {
+                return PreflightOutcome::Cancelled;
+            }
+            std::thread::sleep(Duration::from_millis(20));
         }
         let executable = match self.resolved_executable() {
             Ok(p) => p,
@@ -630,13 +660,26 @@ impl BuiltinVmAdapter {
         }
     }
 
-    /// Best-effort synchronous cleanup when the app is exiting.
+    /// Best-effort synchronous cleanup when the app is exiting or retiring an idle failed sidecar.
     pub fn force_drop_supervisor(&self) {
-        let sup = self.live.lock().ok().and_then(|mut g| {
+        let sup = {
+            let Ok(mut g) = self.live.lock() else {
+                return;
+            };
             g.info = None;
-            g.supervisor.take()
-        });
+            if let Some(s) = g.supervisor.take() {
+                g.last_log_file_path = s.log_file_path();
+                g.last_stderr_tail = s.stderr_tail();
+                // Increment while holding `self.live` so `has_active_supervisor()` has no gap
+                // between removing `g.supervisor` and the child process actually exiting.
+                self.active_teardowns.fetch_add(1, Ordering::AcqRel);
+                Some(s)
+            } else {
+                None
+            }
+        };
         if let Some(s) = sup {
+            let _guard = TeardownGuard(&self.active_teardowns);
             s.finish_after_shutdown_bounded(Duration::from_secs(2));
         }
     }
@@ -716,6 +759,7 @@ pub fn resolve_ndappx_executable() -> Result<PathBuf, String> {
         let candidates = [
             dir.join(bin_name),
             dir.join("../Helpers").join(bin_name),
+            dir.join("../share/sciget").join(bin_name),
             dir.join("../libexec/sciget").join(bin_name),
             dir.join("../libexec").join(bin_name),
         ];

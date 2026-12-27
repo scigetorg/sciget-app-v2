@@ -2186,10 +2186,12 @@ name = "rune-update"
 version = "0.0.1"
 source = "git+https://github.com/anomalyco/rune?rev=eb14bfae9493861ab40c76f392642a5830d41011#eb14bfae9493861ab40c76f392642a5830d41011"
 dependencies = [
+ "libc",
  "rune-base64",
  "rune-core",
  "rune-deflate",
  "rune-json",
+ "rune-objc",
  "rune-rand",
  "rune-sha",
  "rune-win32",
@@ -2370,6 +2372,7 @@ version = "0.1.0-alpha.7"
 dependencies = [
  "base64 0.22.1",
  "log",
+ "rune-core",
  "rune-update",
  "sciget-core",
  "sciget-ndappx",
@@ -2392,6 +2395,7 @@ dependencies = [
  "rune",
  "rune-kit",
  "rune-notify",
+ "rune-update",
  "sciget-adapters",
  "sciget-core",
  "sciget-ndappx",

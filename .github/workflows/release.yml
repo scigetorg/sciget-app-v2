@@ -123,6 +123,7 @@ jobs:
         env:
           SCIGET_UPDATE_PUBKEY: ${{ vars.SCIGET_UPDATE_PUBKEY }}
           SCIGET_UPDATE_PUBKEY_NEXT: ${{ vars.SCIGET_UPDATE_PUBKEY_NEXT }}
+          SCIGET_APPLE_TEAM_ID: ${{ vars.SCIGET_APPLE_TEAM_ID }}
         run: cargo build --release -p sciget-app-v2
       - name: Checkout pinned NeurodeskAppX source (macOS ARM64)
         if: matrix.bundle_ndappx && vars.NDAPPX_MACOS_ARM64_URL == ''
@@ -252,21 +253,23 @@ jobs:
               packaging/macos/ndappx.entitlements.plist \
               "$APPLE_SIGNING_IDENTITY"
 
-            if [ -n "$APPLE_NOTARY_APPLE_ID" ]; then
-              # Store credentials in keychain profile instead of passing password in argv.
-              printf '%s\n' "$APPLE_NOTARY_PASSWORD" | xcrun notarytool store-credentials "sciget-notary" \
-                --apple-id "$APPLE_NOTARY_APPLE_ID" \
-                --team-id "$APPLE_NOTARY_TEAM_ID" \
-                --keychain "$RUNNER_TEMP/sciget-signing.keychain-db"
-
-              ditto -c -k --keepParent dist/Sciget.app dist/Sciget-notary.zip
-              xcrun notarytool submit dist/Sciget-notary.zip \
-                --keychain-profile "sciget-notary" \
-                --keychain "$RUNNER_TEMP/sciget-signing.keychain-db" \
-                --wait
-              xcrun stapler staple dist/Sciget.app
-              rm -f dist/Sciget-notary.zip
+            if [ -z "$APPLE_NOTARY_APPLE_ID" ] || [ -z "$APPLE_NOTARY_TEAM_ID" ] || [ -z "$APPLE_NOTARY_PASSWORD" ]; then
+              echo "ERROR: signed macOS releases require APPLE_NOTARY_APPLE_ID, APPLE_NOTARY_TEAM_ID, and APPLE_NOTARY_PASSWORD so Gatekeeper passes during in-place self-updates." >&2
+              exit 1
             fi
+            # Store credentials in keychain profile instead of passing password in argv.
+            printf '%s\n' "$APPLE_NOTARY_PASSWORD" | xcrun notarytool store-credentials "sciget-notary" \
+              --apple-id "$APPLE_NOTARY_APPLE_ID" \
+              --team-id "$APPLE_NOTARY_TEAM_ID" \
+              --keychain "$RUNNER_TEMP/sciget-signing.keychain-db"
+
+            ditto -c -k --keepParent dist/Sciget.app dist/Sciget-notary.zip
+            xcrun notarytool submit dist/Sciget-notary.zip \
+              --keychain-profile "sciget-notary" \
+              --keychain "$RUNNER_TEMP/sciget-signing.keychain-db" \
+              --wait
+            xcrun stapler staple dist/Sciget.app
+            rm -f dist/Sciget-notary.zip
           elif [ -f dist/Sciget.app/Contents/Helpers/NeurodeskAppX ]; then
             # Ad-hoc sign with com.apple.security.hypervisor so Hypervisor.framework works on
             # Apple Silicon even on unsigned alpha/beta builds.
@@ -279,13 +282,11 @@ jobs:
 
           if [ "$SIGN_ENABLED" = "true" ]; then
             codesign --force --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$DMG_PATH"
-            if [ -n "$APPLE_NOTARY_APPLE_ID" ]; then
-              xcrun notarytool submit "$DMG_PATH" \
-                --keychain-profile "sciget-notary" \
-                --keychain "$RUNNER_TEMP/sciget-signing.keychain-db" \
-                --wait
-              xcrun stapler staple "$DMG_PATH"
-            fi
+            xcrun notarytool submit "$DMG_PATH" \
+              --keychain-profile "sciget-notary" \
+              --keychain "$RUNNER_TEMP/sciget-signing.keychain-db" \
+              --wait
+            xcrun stapler staple "$DMG_PATH"
           fi
 
           # Suppress macOS AppleDouble (`._*`) entries so tarballs preserve the bundle seal.
@@ -293,7 +294,6 @@ jobs:
       - name: Smoke-test packaged macOS DMG & .tar.zst update archive
         env:
           VERSION: ${{ needs.resolve-metadata.outputs.version }}
-          IS_PRERELEASE: ${{ needs.resolve-metadata.outputs.is_prerelease }}
           ARCH_LABEL: ${{ matrix.arch_label }}
           TARGET_KEY: ${{ matrix.target_key }}
           BUNDLE_NDAPPX: ${{ matrix.bundle_ndappx }}
@@ -301,7 +301,6 @@ jobs:
         run: |
           set -euo pipefail
           CHANNEL="stable"
-          if [ "$IS_PRERELEASE" = "true" ]; then CHANNEL="beta"; fi
           EXPECTED_BANNER="sciget-app-v2 ${VERSION} (${CHANNEL})"
 
           # 1. Mount shipped DMG and verify binary boots (--version, RUNE_STAGE_WARM, Info.plist, helper).
@@ -379,6 +378,7 @@ jobs:
         env:
           SCIGET_UPDATE_PUBKEY: ${{ vars.SCIGET_UPDATE_PUBKEY }}
           SCIGET_UPDATE_PUBKEY_NEXT: ${{ vars.SCIGET_UPDATE_PUBKEY_NEXT }}
+          SCIGET_WINDOWS_PUBLISHER: ${{ vars.SCIGET_WINDOWS_PUBLISHER }}
         run: cargo build --release -p sciget-app-v2
       - name: Checkout pinned NeurodeskAppX source (Windows x64)
         if: vars.NDAPPX_WINDOWS_X64_URL == ''
@@ -489,16 +489,24 @@ jobs:
               if ($LASTEXITCODE -ne 0) { throw "signtool failed for installer $outExe" }
             }
 
-            Compress-Archive -Path $zipFiles -DestinationPath "out\Sciget-windows-x86_64.zip" -Force
+            $zipStage = Join-Path $env:RUNNER_TEMP "sciget-win-zip-stage"
+            if (Test-Path $zipStage) { Remove-Item -Recurse -Force $zipStage }
+            New-Item -ItemType Directory -Force -Path $zipStage | Out-Null
+            Copy-Item -Path $appBin -Destination (Join-Path $zipStage "sciget-app-v2.exe") -Force
+            Copy-Item -Path $ndappxAbs -Destination (Join-Path $zipStage "NeurodeskAppX.exe") -Force
+            Copy-Item -Path $iconFile -Destination (Join-Path $zipStage "sciget.ico") -Force
+            Compress-Archive -Path (Join-Path $zipStage "*") -DestinationPath "out\Sciget-windows-x86_64.zip" -Force
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $zipStage
 
             # Round-trip unpack & verify shipped Windows .zip using `rune-update`'s own ZIP extractor.
-            $channel = if ($env:IS_PRERELEASE -eq "true") { "beta" } else { "stable" }
+            $channel = "stable"
             & cargo run -p xtask -- verify-archive `
               --archive "out\Sciget-windows-x86_64.zip" `
               --binary "sciget-app-v2.exe" `
               --expected-version $ver `
               --channel $channel `
               --require-file "NeurodeskAppX.exe" `
+              --require-file "sciget.ico" `
               --check-help "NeurodeskAppX.exe" `
               --check-warm-banner
             if ($LASTEXITCODE -ne 0) {
@@ -673,19 +681,33 @@ jobs:
           done
 
           tar --zstd -cf "out/Sciget-${TARGET_KEY}.tar.zst" -C dist-linux .
-      - name: Smoke-test packaged Linux .tar.zst & .deb artifacts
+
+          # Build rune-update managed unpacked layout (`bin/sciget-app-v2` + `share/sciget/NeurodeskAppX`
+          # + desktop entry + hicolor icon) for `linux-<arch>-zst` transactional in-place self-updates.
+          rm -rf dist-linux-unpacked
+          install -d -m 0755 \
+            dist-linux-unpacked/bin \
+            dist-linux-unpacked/share/sciget \
+            dist-linux-unpacked/share/applications \
+            dist-linux-unpacked/share/icons/hicolor/512x512/apps
+          install -m 0755 target/release/sciget-app-v2 dist-linux-unpacked/bin/sciget-app-v2
+          install -m 0755 "$NDAPPX_PATH" dist-linux-unpacked/share/sciget/NeurodeskAppX
+          install -m 0644 packaging/linux/org.sciget.desktop.desktop \
+            dist-linux-unpacked/share/applications/org.sciget.desktop.desktop
+          install -m 0644 assets/icons/icon.png \
+            dist-linux-unpacked/share/icons/hicolor/512x512/apps/sciget-app-v2.png
+          tar --zstd -cf "out/Sciget-${TARGET_KEY}-unpacked.tar.zst" -C dist-linux-unpacked .
+      - name: Smoke-test packaged Linux .tar.zst, unpacked --install-linux & .deb artifacts
         env:
           VERSION: ${{ needs.resolve-metadata.outputs.version }}
-          IS_PRERELEASE: ${{ needs.resolve-metadata.outputs.is_prerelease }}
           DEB_ARCH: ${{ matrix.deb_arch }}
           TARGET_KEY: ${{ matrix.target_key }}
         run: |
           set -euo pipefail
           CHANNEL="stable"
-          if [ "$IS_PRERELEASE" = "true" ]; then CHANNEL="beta"; fi
           EXPECTED_BANNER="sciget-app-v2 ${VERSION} (${CHANNEL})"
 
-          # 1. Round-trip unpack & verify shipped Linux .tar.zst using `rune-update`'s own extractor.
+          # 1. Round-trip unpack & verify shipped legacy flat Linux .tar.zst using `rune-update`'s own extractor.
           cargo run -p xtask -- verify-archive \
             --archive "out/Sciget-${TARGET_KEY}.tar.zst" \
             --binary "sciget-app-v2" \
@@ -695,7 +717,33 @@ jobs:
             --check-help "NeurodeskAppX=Usage of NeurodeskAppX" \
             --check-warm-banner
 
-          # 2. Verify extracted .deb package contains both working binaries.
+          # 2. Round-trip unpack & verify rune-update unpacked .tar.zst archive with `rune-update`'s
+          #    own extractor, then test the --install-linux / --uninstall-linux lifecycle.
+          cargo run -p xtask -- verify-archive \
+            --archive "out/Sciget-${TARGET_KEY}-unpacked.tar.zst" \
+            --binary "bin/sciget-app-v2" \
+            --expected-version "$VERSION" \
+            --channel "$CHANNEL" \
+            --require-file "share/sciget/NeurodeskAppX" \
+            --check-help "share/sciget/NeurodeskAppX=Usage of NeurodeskAppX" \
+            --check-warm-banner
+
+          UNPACKED_SMOKE_DIR="$RUNNER_TEMP/sciget-linux-unpacked-smoke"
+          INSTALL_PREFIX_DIR="$RUNNER_TEMP/sciget-linux-managed-prefix"
+          rm -rf "$UNPACKED_SMOKE_DIR" "$INSTALL_PREFIX_DIR"
+          mkdir -p "$UNPACKED_SMOKE_DIR"
+          tar --zstd -xf "out/Sciget-${TARGET_KEY}-unpacked.tar.zst" -C "$UNPACKED_SMOKE_DIR"
+          test "$("$UNPACKED_SMOKE_DIR/bin/sciget-app-v2" --version)" = "$EXPECTED_BANNER"
+          test "$(RUNE_STAGE_WARM=1 "$UNPACKED_SMOKE_DIR/bin/sciget-app-v2" --version)" = "$EXPECTED_BANNER"
+          "$UNPACKED_SMOKE_DIR/share/sciget/NeurodeskAppX" --help 2>&1 | grep -F "Usage of NeurodeskAppX"
+          "$UNPACKED_SMOKE_DIR/bin/sciget-app-v2" --install-linux --prefix "$INSTALL_PREFIX_DIR" --no-xdg
+          test -f "$INSTALL_PREFIX_DIR/install.json"
+          test "$("$INSTALL_PREFIX_DIR/bin/sciget-app-v2" --version)" = "$EXPECTED_BANNER"
+          "$INSTALL_PREFIX_DIR/share/sciget/NeurodeskAppX" --help 2>&1 | grep -F "Usage of NeurodeskAppX"
+          "$INSTALL_PREFIX_DIR/bin/sciget-app-v2" --uninstall-linux --prefix "$INSTALL_PREFIX_DIR"
+          test ! -e "$INSTALL_PREFIX_DIR"
+
+          # 3. Verify extracted .deb package contains both working binaries.
           DEB_SMOKE_DIR="$RUNNER_TEMP/sciget-deb-smoke"
           rm -rf "$DEB_SMOKE_DIR" && mkdir -p "$DEB_SMOKE_DIR"
           dpkg-deb -x "out/sciget-app-v2_${VERSION}_${DEB_ARCH}.deb" "$DEB_SMOKE_DIR"
@@ -754,7 +802,9 @@ jobs:
             "darwin-x86_64:Sciget-darwin-x86_64.tar.zst" \
             "windows-x86_64:Sciget-windows-x86_64.zip" \
             "linux-x86_64:Sciget-linux-x86_64.tar.zst" \
-            "linux-aarch64:Sciget-linux-aarch64.tar.zst"; do
+            "linux-aarch64:Sciget-linux-aarch64.tar.zst" \
+            "linux-x86_64-zst:Sciget-linux-x86_64-unpacked.tar.zst" \
+            "linux-aarch64-zst:Sciget-linux-aarch64-unpacked.tar.zst"; do
             KEY="${pair%%:*}"
             FILE="release-bundle/${pair##*:}"
             if [ -f "$FILE" ]; then
@@ -777,7 +827,7 @@ jobs:
               --version "$VERSION" \
               --channel stable \
               --sequence "$SEQUENCE" \
-              --require-targets "darwin-aarch64,darwin-x86_64,windows-x86_64,linux-x86_64,linux-aarch64" \
+              --require-targets "darwin-aarch64,darwin-x86_64,windows-x86_64,linux-x86_64,linux-aarch64,linux-x86_64-zst,linux-aarch64-zst" \
               --out release-bundle/latest.json \
               "${EXTRA_ARGS[@]}" \
               "${TARGET_ARGS[@]}"
@@ -788,7 +838,7 @@ jobs:
               --version "$VERSION" \
               --channel beta \
               --sequence "$SEQUENCE" \
-              --require-targets "darwin-aarch64,darwin-x86_64,windows-x86_64,linux-x86_64,linux-aarch64" \
+              --require-targets "darwin-aarch64,darwin-x86_64,windows-x86_64,linux-x86_64,linux-aarch64,linux-x86_64-zst,linux-aarch64-zst" \
               --out release-bundle/latest-beta.json \
               "${EXTRA_ARGS[@]}" \
               "${TARGET_ARGS[@]}"

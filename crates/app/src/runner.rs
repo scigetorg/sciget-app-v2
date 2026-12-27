@@ -12,10 +12,8 @@ use std::time::Duration;
 
 use rune::AppHandle;
 use sciget_adapters::{
-    BuiltinVmAdapter, BuiltinVmDiagnostics, CatalogStore, ContainerError, PersistedUpdateSequence,
-    PreflightOutcome, PullOutcome, ShutdownOutcome, StartOutcome, UpdateChannel, UpdateCheckError,
-    UpdateCheckOutcome, check_for_updates, configured_update_feed_url_for_channel,
-    configured_update_pubkeys, current_target_key, detect_macos_rosetta, detect_nfs_on_linux,
+    BuiltinVmAdapter, BuiltinVmDiagnostics, CatalogStore, ContainerError, PreflightOutcome,
+    PullOutcome, ShutdownOutcome, StartOutcome, detect_macos_rosetta, detect_nfs_on_linux,
     detect_shared_host, download_and_verify_update_with_progress, expand_storage_dir,
     fetch_release_tags, private_update_download_dir, probe_container_engine, pull_container_image,
     start_container, stop_owned_container, wait_for_jupyter_ready,
@@ -29,7 +27,7 @@ use sciget_core::{
 use sciget_ndappx::TcpGlassClient;
 use semver::Version;
 
-use crate::state::{AppState, BackendStatus, UpdateCheckRequest, VerifiedUpdateOffer};
+use crate::state::{AppState, BackendStatus, VerifiedUpdateOffer};
 
 /// Destination for events and connected Glass streams emitted by background `EffectRunner` workers.
 pub trait EventSink: Send + Sync + 'static {
@@ -135,6 +133,17 @@ impl EffectRunner {
         {
             let _ = stop_owned_container(c.engine, &c.session_id, 10);
         }
+    }
+
+    /// Retires an idle `NeurodeskAppX` supervisor after a launch failure or dismissed failure
+    /// ONLY if no different launch attempt is currently active, without touching any container
+    /// session.
+    pub fn force_drop_idle_vm_supervisor(&self, expected_attempt: u64) {
+        let active = self.active_attempt.load(Ordering::Acquire);
+        if active != 0 && active != expected_attempt {
+            return;
+        }
+        self.vm.force_drop_supervisor();
     }
 
     /// Executes all background-thread `Effect`s in `effects`.
@@ -833,157 +842,15 @@ pub fn fetch_release_tags_async(handle: AppHandle<AppState>, domain_id: String, 
     });
 }
 
-const AUTO_UPDATE_STARTUP_DELAY: Duration = Duration::from_secs(15);
-const AUTO_UPDATE_RETRY_DELAY: Duration = Duration::from_secs(120);
-const AUTO_UPDATE_POLL_INTERVAL: Duration = Duration::from_secs(3600);
-
-/// Runs delayed startup update checks (15 s warm-up), one retry after 2 min on transient network
-/// errors, and hourly background polls off the UI thread.
-pub fn start_update_poller(handle: AppHandle<AppState>) {
-    if configured_update_pubkeys().is_empty() {
-        return;
-    }
-    spawn_worker("sciget-update-poller", move || {
-        thread::sleep(AUTO_UPDATE_STARTUP_DELAY);
-        loop {
-            let retriable_failure = run_scheduled_update_check(&handle);
-            if retriable_failure {
-                thread::sleep(AUTO_UPDATE_RETRY_DELAY);
-                let _ = run_scheduled_update_check(&handle);
-            }
-            thread::sleep(AUTO_UPDATE_POLL_INTERVAL);
-        }
-    });
-}
-
-fn run_scheduled_update_check(handle: &AppHandle<AppState>) -> bool {
-    let (tx, rx) = std::sync::mpsc::channel::<Option<UpdateCheckRequest>>();
-    handle.update(move |state, _| {
-        if !state.settings.auto_check_updates {
-            let _ = tx.send(None);
-            return;
-        }
-        let _ = tx.send(state.prepare_update_check());
-    });
-    let Ok(Some(req)) = rx.recv() else {
-        return false;
-    };
-    let (done_tx, done_rx) = std::sync::mpsc::channel::<bool>();
-    check_for_updates_async(
-        handle.clone(),
-        req.req_id,
-        req.channel,
-        req.previous_sequence,
-        Some(done_tx),
-    );
-    done_rx.recv().unwrap_or(false)
-}
-
-/// Resolves the signed update feed URL used by [`check_for_updates_async`] for `channel`.
-pub fn update_check_feed_url(channel: UpdateChannel) -> String {
-    configured_update_feed_url_for_channel(channel)
-}
-
-/// Fetches and cryptographically verifies a signed `rune-update` `latest.json` manifest for
-/// `channel`. When `network_err_tx` is provided, sends `true` iff the check failed with a
-/// transient network error (used by `start_update_poller` to schedule a single retry).
-pub fn check_for_updates_async(
-    handle: AppHandle<AppState>,
-    req_id: u64,
-    channel: UpdateChannel,
-    previous_sequence: Option<PersistedUpdateSequence>,
-    network_err_tx: Option<std::sync::mpsc::Sender<bool>>,
-) {
-    spawn_worker("sciget-check-updates", move || {
-        let feed_url = update_check_feed_url(channel);
-        let pubkeys = configured_update_pubkeys();
-
-        if pubkeys.is_empty() {
-            handle.update(move |state, _| {
-                state.apply_update_check_unconfigured(req_id, channel);
-            });
-            if let Some(tx) = network_err_tx {
-                let _ = tx.send(false);
-            }
-            return;
-        }
-
-        let key_refs: Vec<&str> = pubkeys.iter().map(String::as_str).collect();
-        let target = current_target_key();
-        let prev_seq_state = previous_sequence
-            .as_ref()
-            .filter(|s| s.channel == channel.as_str())
-            .map(PersistedUpdateSequence::to_sequence_state);
-        match check_for_updates(
-            &feed_url,
-            &key_refs,
-            channel,
-            env!("CARGO_PKG_VERSION"),
-            target,
-            prev_seq_state.as_ref(),
-        ) {
-            Ok((UpdateCheckOutcome::UpToDate { current_version }, next_seq)) => {
-                let persisted = next_seq
-                    .as_ref()
-                    .map(|s| PersistedUpdateSequence::for_channel(channel, s));
-                handle.update(move |state, _| {
-                    state.apply_update_check_up_to_date(
-                        req_id,
-                        channel,
-                        &current_version,
-                        persisted,
-                    );
-                });
-                if let Some(tx) = network_err_tx {
-                    let _ = tx.send(false);
-                }
-            }
-            Ok((
-                UpdateCheckOutcome::Available {
-                    version,
-                    release_page_url,
-                    download_url,
-                    sha256_hex,
-                    size,
-                    ..
-                },
-                next_seq,
-            )) => {
-                let persisted = next_seq
-                    .as_ref()
-                    .map(|s| PersistedUpdateSequence::for_channel(channel, s));
-                let offer = VerifiedUpdateOffer {
-                    channel,
-                    version,
-                    release_page_url,
-                    download_url,
-                    sha256_hex,
-                    size,
-                };
-                handle.update(move |state, _| {
-                    state.apply_update_check_available(req_id, offer, persisted);
-                });
-                if let Some(tx) = network_err_tx {
-                    let _ = tx.send(false);
-                }
-            }
-            Err(err) => {
-                let is_network = matches!(err, UpdateCheckError::Network(_));
-                let msg = err.to_string();
-                handle.update(move |state, _| {
-                    state.apply_update_check_error(req_id, channel, msg);
-                });
-                if let Some(tx) = network_err_tx {
-                    let _ = tx.send(is_network);
-                }
-            }
-        }
-    });
+/// Resolves the signed update feed URL for `channel`.
+#[cfg(test)]
+pub fn update_check_feed_url(channel: sciget_adapters::UpdateChannel) -> String {
+    sciget_adapters::configured_update_feed_url_for_channel(channel)
 }
 
 /// Downloads a signed update archive off the UI thread, streams throttled progress updates,
 /// verifies its exact byte size and SHA-256 digest against the Ed25519-signed manifest metadata,
-/// and reports the verified private path.
+/// and reports the verified private path (used for manual fallback installs).
 pub fn download_verified_update_async(
     handle: AppHandle<AppState>,
     req_id: u64,

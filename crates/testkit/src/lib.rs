@@ -30,6 +30,7 @@ pub enum FakeScenario {
     Ok,
     VirtualizationDenied,
     Shutdown504Once,
+    Shutdown504Always,
     PullFailed,
     GpuFallback,
     SlowPull,
@@ -44,6 +45,7 @@ impl FakeScenario {
         match name {
             "virtualization_denied" => Self::VirtualizationDenied,
             "shutdown_504_once" => Self::Shutdown504Once,
+            "shutdown_504_always" => Self::Shutdown504Always,
             "pull_failed" => Self::PullFailed,
             "gpu_fallback" => Self::GpuFallback,
             "slow_pull" => Self::SlowPull,
@@ -640,7 +642,9 @@ fn dispatch_post(path: &str, body: &str, state: &ServerState) -> (u16, Option<St
         ),
         "/v1/shutdown" => {
             let n = state.shutdown_attempts.fetch_add(1, Ordering::Relaxed);
-            if state.scenario == FakeScenario::Shutdown504Once && n == 0 {
+            if state.scenario == FakeScenario::Shutdown504Always
+                || (state.scenario == FakeScenario::Shutdown504Once && n == 0)
+            {
                 return (
                     504,
                     None,

@@ -117,10 +117,15 @@ pub fn configured_update_feed_url() -> String {
     configured_update_feed_url_for_channel(UpdateChannel::Stable)
 }
 
-/// Returns the build-channel label (`"beta"` for SemVer prereleases, `"stable"` otherwise)
-/// matching `rune-update`'s channel-qualified `--version` banner contract.
-pub fn build_channel_label(version: &str) -> &'static str {
-    UpdateChannel::for_version(version).as_str()
+/// Returns the constant build-channel label (`"stable"`) matching `rune-update`'s
+/// channel-qualified `--version` banner & Linux `install.json` receipt contract.
+///
+/// Keeping one constant build channel across prerelease (`0.1.0-alpha.N`) and stable (`0.2.0`)
+/// binaries guarantees managed Linux (`--install-linux`) and Windows/macOS installations can
+/// switch between `Stable` and `Beta` feed channels and upgrade from prerelease to stable
+/// seamlessly without channel-mismatch rejections.
+pub fn build_channel_label(_version: &str) -> &'static str {
+    UPDATE_CHANNEL
 }
 
 /// Formats the canonical `rune-update`-compatible version banner:
@@ -492,7 +497,7 @@ fn validate_feed_url(raw: &str) -> Result<bool, UpdateCheckError> {
 
 /// Ensures `target.url` cannot be hijacked to an arbitrary origin or mismatched tag, since
 /// `rune-update`'s Ed25519 signature covers `version` + `sha256` + `size` rather than `url`.
-fn validate_pinned_download_url(raw: &str, signed_version: &str) -> Result<(), UpdateCheckError> {
+pub fn validate_pinned_download_url(raw: &str, signed_version: &str) -> Result<(), UpdateCheckError> {
     let parsed = Url::parse(raw).map_err(|_| UpdateCheckError::InvalidUrl(raw.to_owned()))?;
     if parsed.scheme() != "https" || parsed.query().is_some() || parsed.fragment().is_some() {
         return Err(UpdateCheckError::InvalidUrl(raw.to_owned()));
@@ -510,7 +515,7 @@ fn validate_pinned_download_url(raw: &str, signed_version: &str) -> Result<(), U
     Ok(())
 }
 
-fn is_safe_archive_filename(filename: &str) -> bool {
+pub(crate) fn is_safe_archive_filename(filename: &str) -> bool {
     !filename.is_empty()
         && !filename.contains('/')
         && !filename.contains('\\')
@@ -1358,7 +1363,7 @@ mod tests {
     fn version_banner_and_linux_install_kind_match_contracts() {
         assert_eq!(
             format_version_banner("0.1.0-alpha.3"),
-            "sciget-app-v2 0.1.0-alpha.3 (beta)"
+            "sciget-app-v2 0.1.0-alpha.3 (stable)"
         );
         assert_eq!(format_version_banner("1.2.0"), "sciget-app-v2 1.2.0 (stable)");
         assert_eq!(

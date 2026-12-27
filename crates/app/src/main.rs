@@ -11,11 +11,13 @@ mod view;
 use std::sync::Arc;
 use std::time::Duration;
 
-use rune::{App, AppSpec, CloseResponse, QuitCleanup, QuitResponse, Tx};
-use sciget_adapters::{BuiltinVmAdapter, format_version_banner, init_app_logging};
+use rune::{App, AppSpec, CloseResponse, QuitCleanup, QuitReason, QuitResponse, Tx};
+use sciget_adapters::{
+    BuiltinVmAdapter, build_apply_host_config, format_version_banner, init_app_logging,
+};
 use sciget_core::{Event, Session, StopReason};
 
-use crate::runner::{AppHandleSink, EffectRunner, probe_backends_async, start_update_poller};
+use crate::runner::{AppHandleSink, EffectRunner, probe_backends_async};
 use crate::shell::{install_notifications, post_tray_background_notification};
 use crate::state::{APP_ID, APP_NAME, AppState, Overlay, SCENES};
 
@@ -62,9 +64,27 @@ fn on_quit_request(s: &mut AppState, _tx: &mut Tx) -> QuitResponse {
     }
 }
 
+fn on_quit_request_with_reason(s: &mut AppState, reason: QuitReason, tx: &mut Tx) -> QuitResponse {
+    if reason == QuitReason::Update {
+        if s.update_apply_blocked() {
+            s.status_notice = Some(
+                "Stop the active session and wait for the backend to exit before applying the update."
+                    .into(),
+            );
+            tx.cancel_quit();
+            return QuitResponse::Defer;
+        }
+        s.jupyter_host.close();
+        s.glass_host.close();
+        return QuitResponse::Quit;
+    }
+    on_quit_request(s, tx)
+}
+
 fn on_quit_cleanup(s: &mut AppState, cleanup: QuitCleanup, tx: &mut Tx) {
     s.jupyter_host.close();
     s.glass_host.close();
+    s.shutdown_updater_service();
 
     if s.session.is_active() {
         *s.pending_quit_cleanup.borrow_mut() = Some(cleanup);
@@ -99,6 +119,15 @@ fn main() {
     rune::handoff::Handoff::new()
         .stage_warm_banner(&version_banner)
         .init();
+
+    // Intercept `--apply-update` (and Linux `--install-linux` / `--uninstall-linux`) early with
+    // Sciget's compiled-in host config defaults so `v1 -> v2` handoffs work without relying on
+    // process environment variables.
+    rune_update::apply::run_if_asked_with(build_apply_host_config(env!("CARGO_PKG_VERSION")));
+
+    // Record the pre-swap executable path at startup so Linux "Restart to Finish" can launch the
+    // swapped replacement at `<root>/bin/sciget-app-v2` even if `/proc/self/exe` becomes deleted.
+    state::record_startup_exe();
 
     // Match argv[1] == "--version" cleanly before single_instance/GPU init so `rune-update`
     // staging verification and release smoke checks get the channel-qualified banner and exit 0.
@@ -135,7 +164,7 @@ fn main() {
     let app = App::new(spec)
         .keep_running()
         .on_close_request(on_close_request)
-        .on_quit_request(on_quit_request)
+        .on_quit_request_with_reason(on_quit_request_with_reason)
         .on_reopen(|s: &mut AppState, _has_visible, _| {
             if let Some(ref handle) = s.app_handle {
                 handle.show();
@@ -164,15 +193,14 @@ fn main() {
         let runner = Arc::new(EffectRunner::new(Arc::clone(&vm), sink));
         let attach_handle = handle.clone();
         let tray_handle = handle.clone();
-        let poller_handle = handle.clone();
         handle.update(move |state, tx| {
             state.attach_logging(logging);
             state.attach_runtime(runner, Some(attach_handle));
             state.initialize_live_persistence(tx);
+            state.initialize_updater_service();
             state.tray_host.install(tray_handle);
         });
         probe_backends_async(handle, vm);
-        start_update_poller(poller_handle);
     }
 
     app.run();
