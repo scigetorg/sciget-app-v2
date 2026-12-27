@@ -35,13 +35,15 @@ pub use prefs::{
 pub use releases::{fetch_release_tags, parse_release_tags};
 pub use telemetry::{TelemetryEvent, build_telemetry_event};
 pub use updater::{
-    DEFAULT_UPDATE_FEED_URL, LinuxInstallKind, MAX_UPDATE_ARCHIVE_BYTES, PersistedUpdateSequence,
-    RELEASE_DOWNLOAD_BASE_URL, RELEASE_TAG_BASE_URL, UPDATE_APP_ID, UPDATE_ARTIFACT_ID,
-    UPDATE_CHANNEL, UpdateCheckError, UpdateCheckOutcome, build_channel_label, check_for_updates,
-    configured_update_feed_url, configured_update_pubkeys, current_target_key,
-    default_update_download_dir, detect_macos_rosetta, download_and_verify_update,
-    download_and_verify_update_with_progress, format_version_banner, is_system_packaged_linux,
-    linux_install_kind_for_exe, private_update_download_dir, verify_signed_manifest,
+    DEFAULT_BETA_UPDATE_FEED_URL, DEFAULT_UPDATE_FEED_URL, LinuxInstallKind,
+    MAX_UPDATE_ARCHIVE_BYTES, PersistedUpdateSequence, RELEASE_DOWNLOAD_BASE_URL,
+    RELEASE_TAG_BASE_URL, UPDATE_APP_ID, UPDATE_ARTIFACT_ID, UPDATE_CHANNEL, UPDATE_CHANNEL_BETA,
+    UpdateChannel, UpdateCheckError, UpdateCheckOutcome, build_channel_label, check_for_updates,
+    configured_update_feed_url, configured_update_feed_url_for_channel, configured_update_pubkeys,
+    current_target_key, default_update_download_dir, detect_macos_rosetta,
+    download_and_verify_update, download_and_verify_update_with_progress, feed_url_for_channel,
+    format_version_banner, is_system_packaged_linux, linux_install_kind_for_exe,
+    private_update_download_dir, verify_signed_manifest,
 };
 
 use sciget_core::{Catalog, CatalogError};
