@@ -9,9 +9,9 @@ use rune::prefs::Prefs;
 use rune::{AppHandle, ColorScheme, QuitCleanup, TextEdit, Tx};
 use sciget_adapters::{
     BUNDLED_DOMAINS_JSON, BuiltinVmDiagnostics, CatalogSource, CatalogStore,
-    PersistedUpdateSequence, RotatingLogWriter, TelemetryEvent, UPDATE_CHANNEL,
-    build_telemetry_event, default_logs_dir, default_ndappx_cache_dir,
-    import_legacy_electron_settings, load_bundled_catalog, resolve_ndappx_executable,
+    PersistedUpdateSequence, RotatingLogWriter, TelemetryEvent, build_telemetry_event,
+    default_logs_dir, default_ndappx_cache_dir, import_legacy_electron_settings,
+    load_bundled_catalog, resolve_ndappx_executable,
 };
 pub use sciget_adapters::redact_secrets;
 use sciget_core::catalog::is_valid_tag;
@@ -20,7 +20,7 @@ use sciget_core::{
     BootPhase, Catalog, CatalogEntry, CvmfsMode, DesktopSurfaceState, Effect, Event, GpuChoice,
     GpuOutcome, HomeMode, JupyterEndpoint, JupyterWindowState, LaunchSpec, PullProgress, Resources,
     RunningSession, SecretToken, Session, SessionError, SessionStage, Settings, SettingsTab,
-    StopReason, TelemetryConsent, ThemeMode, step,
+    StopReason, TelemetryConsent, ThemeMode, UpdateChannel, step,
 };
 use sciget_ndappx::TcpGlassClient;
 use sciget_webview::{sanitize_url_for_recents, strip_url_for_display};
@@ -39,12 +39,22 @@ pub const APP_NAME: &str = "Sciget";
 const MAX_LOG_LINES: usize = 200;
 const PREFS_SETTINGS_KEY: &str = "settings_v1";
 const PREFS_TELEMETRY_ID_KEY: &str = "anon_telemetry_id";
-const PREFS_UPDATE_SEQ_KEY: &str = "update_sequence_v1";
+/// Preserved key for Stable channel so existing pre-dual-channel rollback watermarks carry over.
+const PREFS_UPDATE_SEQ_STABLE_KEY: &str = "update_sequence_v1";
+const PREFS_UPDATE_SEQ_BETA_KEY: &str = "update_sequence_beta_v1";
+
+fn prefs_update_seq_key(channel: UpdateChannel) -> &'static str {
+    match channel {
+        UpdateChannel::Stable => PREFS_UPDATE_SEQ_STABLE_KEY,
+        UpdateChannel::Beta => PREFS_UPDATE_SEQ_BETA_KEY,
+    }
+}
 
 /// Cryptographically verified update offer retained independently of transient check status so
 /// an offline background re-check can never wipe a known available or downloaded release.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedUpdateOffer {
+    pub channel: UpdateChannel,
     pub version: String,
     /// Trusted GitHub release page URL derived strictly from the signed version.
     pub release_page_url: String,
@@ -135,14 +145,24 @@ impl UpdateState {
         }
     }
 
-    /// Returns `true` iff `self.offer` still matches the exact verified `(version, sha256_hex, size)`
-    /// of a download request (preventing a superseded download from hiding a newer offer).
+    /// Returns `true` iff `self.offer` still matches the exact verified
+    /// `(channel, version, sha256_hex, size)` of a download request (preventing a superseded or
+    /// cross-channel download from hiding a newer offer).
     pub fn matches_offer(&self, expected: &VerifiedUpdateOffer) -> bool {
         self.offer.as_ref().is_some_and(|cur| {
-            cur.version == expected.version
+            cur.channel == expected.channel
+                && cur.version == expected.version
                 && cur.sha256_hex == expected.sha256_hex
                 && cur.size == expected.size
         })
+    }
+
+    /// Clears any stale check status, verified offer, and staged download state when switching
+    /// release channels.
+    pub fn reset_for_channel_switch(&mut self) {
+        self.check = UpdateCheckPhase::Idle;
+        self.offer = None;
+        self.download = UpdateDownloadPhase::Idle;
     }
 
     /// Applies a verified `UpToDate` check outcome, retiring any stale offer/download.
@@ -272,7 +292,7 @@ pub struct AppState {
     pub tray_notified: bool,
     pub running_under_rosetta: bool,
     pub update: UpdateState,
-    pub update_sequence: Option<PersistedUpdateSequence>,
+    pub update_sequences: BTreeMap<UpdateChannel, PersistedUpdateSequence>,
     pub update_check_req_id: u64,
     pub update_download_req_id: u64,
     pub log_writer: Option<RotatingLogWriter>,
@@ -330,7 +350,7 @@ impl AppState {
             tray_notified: false,
             running_under_rosetta: false,
             update: UpdateState::default(),
-            update_sequence: None,
+            update_sequences: BTreeMap::new(),
             update_check_req_id: 0,
             update_download_req_id: 0,
             log_writer: None,
@@ -361,11 +381,13 @@ impl AppState {
             let _ = prefs.set(PREFS_TELEMETRY_ID_KEY, &fresh);
             fresh
         };
-        if let Some(raw_seq) = prefs.get::<String>(PREFS_UPDATE_SEQ_KEY)
-            && let Ok(seq) = serde_json::from_str::<PersistedUpdateSequence>(&raw_seq)
-            && seq.channel == UPDATE_CHANNEL
-        {
-            self.update_sequence = Some(seq);
+        for channel in UpdateChannel::ALL {
+            if let Some(raw_seq) = prefs.get::<String>(prefs_update_seq_key(channel))
+                && let Ok(seq) = serde_json::from_str::<PersistedUpdateSequence>(&raw_seq)
+                && seq.channel == channel.as_str()
+            {
+                self.update_sequences.insert(channel, seq);
+            }
         }
         self.telemetry_distinct_id = distinct_id;
         *self.prefs.borrow_mut() = prefs;
@@ -398,37 +420,56 @@ impl AppState {
         }
     }
 
-    /// Persists the monotonic update sequence for `UPDATE_CHANNEL`, never allowing rollback to a
-    /// lower sequence number even if overlapping checks race.
+    /// Returns the persisted anti-rollback sequence watermark for `channel`, if any.
+    pub fn update_sequence_for(&self, channel: UpdateChannel) -> Option<&PersistedUpdateSequence> {
+        self.update_sequences.get(&channel)
+    }
+
+    /// Persists the monotonic update sequence for `channel`, never allowing rollback to a lower
+    /// sequence number or equivocation at the same sequence even if overlapping checks race.
     ///
     /// Always retains the highest verified sequence in memory so a persistence failure can never
     /// allow a subsequent check in this process to accept an older sequence. Returns `Err` if
     /// durable persistence fails so callers fail closed on unpersisted anti-rollback state.
-    pub fn save_update_sequence(&mut self, seq: PersistedUpdateSequence) -> Result<(), String> {
-        if seq.channel != UPDATE_CHANNEL {
+    pub fn save_update_sequence(
+        &mut self,
+        channel: UpdateChannel,
+        seq: PersistedUpdateSequence,
+    ) -> Result<(), String> {
+        if seq.channel != channel.as_str() {
             return Err(format!(
-                "refusing to persist sequence for unexpected channel '{}'",
-                seq.channel
+                "refusing to persist sequence for unexpected channel '{}' (expected '{}')",
+                seq.channel,
+                channel.as_str()
             ));
         }
-        if let Some(ref cur) = self.update_sequence
-            && cur.channel == seq.channel
-            && seq.last_sequence < cur.last_sequence
-        {
-            return Err(format!(
-                "refusing to regress sequence {} below {}",
-                seq.last_sequence, cur.last_sequence
-            ));
+        if let Some(cur) = self.update_sequences.get(&channel) {
+            if seq.last_sequence < cur.last_sequence {
+                return Err(format!(
+                    "refusing to regress {} sequence {} below {}",
+                    channel.as_str(),
+                    seq.last_sequence,
+                    cur.last_sequence
+                ));
+            }
+            if seq.last_sequence == cur.last_sequence && seq.last_digest != cur.last_digest {
+                return Err(format!(
+                    "refusing to replace {} sequence {} digest (equivocation)",
+                    channel.as_str(),
+                    seq.last_sequence
+                ));
+            }
         }
         let raw = serde_json::to_string(&seq)
             .map_err(|e| format!("failed to encode update sequence: {e}"))?;
         // Advance the in-memory watermark immediately so even if durable storage is unavailable or
         // fails, this process never regresses below an already-verified sequence.
-        self.update_sequence = Some(seq);
+        self.update_sequences.insert(channel, seq);
+        let key = prefs_update_seq_key(channel);
         let (is_persistent, persist_res, saved_ok) = {
             let mut prefs = self.prefs.borrow_mut();
             let before_persistent = prefs.is_persistent();
-            let res = prefs.set(PREFS_UPDATE_SEQ_KEY, &raw);
+            let res = prefs.set(key, &raw);
             let after_persistent = prefs.is_persistent();
             let ok = prefs.last_save_ok();
             (before_persistent && after_persistent, res, ok)
@@ -448,20 +489,43 @@ impl AppState {
         Ok(())
     }
 
+    /// Switches the active release channel, persists settings, retires any stale offer/download
+    /// and in-flight requests from the previous channel, and triggers a fresh check.
+    pub fn set_update_channel(&mut self, channel: UpdateChannel) {
+        if self.settings.update_channel == channel {
+            return;
+        }
+        self.settings.update_channel = channel;
+        self.save_settings();
+        self.update_check_req_id = self.update_check_req_id.wrapping_add(1);
+        self.update_download_req_id = self.update_download_req_id.wrapping_add(1);
+        self.update.reset_for_channel_switch();
+        self.push_log(format!("Switched update channel to {}", channel.label()));
+        self.trigger_update_check();
+    }
+
     pub fn trigger_update_check(&mut self) {
         if self.update.is_checking() {
             return;
         }
+        let channel = self.settings.update_channel;
         if let Some(ref handle) = self.app_handle {
             self.update_check_req_id = self.update_check_req_id.wrapping_add(1);
             let req_id = self.update_check_req_id;
             self.update.check = UpdateCheckPhase::Checking;
-            check_for_updates_async(handle.clone(), req_id, self.update_sequence.clone(), None);
+            check_for_updates_async(
+                handle.clone(),
+                req_id,
+                channel,
+                self.update_sequence_for(channel).cloned(),
+                None,
+            );
         } else {
             self.update.check = UpdateCheckPhase::UpToDate {
                 detail: format!(
-                    "v{} (update verification requires a live signed release build)",
-                    env!("CARGO_PKG_VERSION")
+                    "v{} ({} channel — update verification requires a live signed release build)",
+                    env!("CARGO_PKG_VERSION"),
+                    channel.label()
                 ),
             };
         }
@@ -976,9 +1040,15 @@ impl AppState {
 
     pub fn reset_settings(&mut self) {
         let favorites = self.settings.favorites.clone();
+        let prev_channel = self.settings.update_channel;
         self.settings = Settings::default();
         self.settings.favorites = favorites;
         self.save_settings();
+        if self.settings.update_channel != prev_channel {
+            self.update_check_req_id = self.update_check_req_id.wrapping_add(1);
+            self.update_download_req_id = self.update_download_req_id.wrapping_add(1);
+            self.update.reset_for_channel_switch();
+        }
         self.status_notice = Some("Settings reset to defaults".into());
     }
 
@@ -1016,6 +1086,7 @@ impl AppState {
         let (gw, gh) = self.glass_host.surface_size();
         let mut lines = vec![
             format!("Sciget App v2 {}", env!("CARGO_PKG_VERSION")),
+            format!("Update channel: {}", self.settings.update_channel.label()),
             format!("App logs dir: {}", self.logs_dir().display()),
             format!("Default backend: {}", self.settings.default_backend.label()),
             format!(
@@ -1147,6 +1218,7 @@ pub const SCENES: &[SceneEntry] = &[
     }),
     ("catalog-update-available", |s| {
         s.update.offer = Some(VerifiedUpdateOffer {
+            channel: s.settings.update_channel,
             version: "0.2.0".into(),
             release_page_url: "https://github.com/scigetorg/sciget-app-v2/releases/tag/v0.2.0"
                 .into(),
@@ -1293,6 +1365,7 @@ pub const SCENES: &[SceneEntry] = &[
     ("settings-updates-available", |s| {
         s.overlay = Overlay::Settings(SettingsTab::Updates);
         s.update.offer = Some(VerifiedUpdateOffer {
+            channel: s.settings.update_channel,
             version: "0.2.0".into(),
             release_page_url: "https://github.com/scigetorg/sciget-app-v2/releases/tag/v0.2.0"
                 .into(),
@@ -1305,6 +1378,7 @@ pub const SCENES: &[SceneEntry] = &[
     ("settings-updates-downloading", |s| {
         s.overlay = Overlay::Settings(SettingsTab::Updates);
         s.update.offer = Some(VerifiedUpdateOffer {
+            channel: s.settings.update_channel,
             version: "0.2.0".into(),
             release_page_url: "https://github.com/scigetorg/sciget-app-v2/releases/tag/v0.2.0"
                 .into(),
@@ -1322,6 +1396,7 @@ pub const SCENES: &[SceneEntry] = &[
     ("settings-updates-downloaded", |s| {
         s.overlay = Overlay::Settings(SettingsTab::Updates);
         s.update.offer = Some(VerifiedUpdateOffer {
+            channel: s.settings.update_channel,
             version: "0.2.0".into(),
             release_page_url: "https://github.com/scigetorg/sciget-app-v2/releases/tag/v0.2.0"
                 .into(),

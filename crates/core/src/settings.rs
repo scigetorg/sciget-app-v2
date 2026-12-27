@@ -63,6 +63,52 @@ pub enum TelemetryConsent {
     Off,
 }
 
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, Default,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum UpdateChannel {
+    #[default]
+    Stable,
+    Beta,
+}
+
+impl UpdateChannel {
+    pub const ALL: [Self; 2] = [Self::Stable, Self::Beta];
+
+    /// Returns the signed manifest wire identifier (`"stable"` or `"beta"`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Stable => "stable",
+            Self::Beta => "beta",
+        }
+    }
+
+    /// Returns the human-readable UI label (`"Stable"` or `"Beta"`).
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Stable => "Stable",
+            Self::Beta => "Beta",
+        }
+    }
+
+    /// Returns the default channel for a SemVer version string: prereleases (containing `-`)
+    /// default to [`UpdateChannel::Beta`], while non-prereleases default to
+    /// [`UpdateChannel::Stable`].
+    pub fn for_version(version: &str) -> Self {
+        if version.contains('-') {
+            Self::Beta
+        } else {
+            Self::Stable
+        }
+    }
+
+    /// Returns the default channel matching this binary's compile-time package version.
+    pub fn default_for_build() -> Self {
+        Self::for_version(env!("CARGO_PKG_VERSION"))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
     General,
@@ -136,6 +182,8 @@ pub struct Settings {
     pub cvmfs_cache_limit_bytes: u64,
     pub telemetry_consent: TelemetryConsent,
     pub auto_check_updates: bool,
+    #[serde(default = "UpdateChannel::default_for_build")]
+    pub update_channel: UpdateChannel,
     pub custom_env: BTreeMap<String, String>,
     pub favorites: Vec<String>,
     pub recent_remote_urls: Vec<String>,
@@ -155,9 +203,56 @@ impl Default for Settings {
             cvmfs_cache_limit_bytes: 5 * 1024 * 1024 * 1024,
             telemetry_consent: TelemetryConsent::Unset,
             auto_check_updates: true,
+            update_channel: UpdateChannel::default_for_build(),
             custom_env: BTreeMap::new(),
             favorites: Vec::new(),
             recent_remote_urls: Vec::new(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn update_channel_defaults_match_semver_prerelease_contract() {
+        assert_eq!(UpdateChannel::for_version("0.1.0-alpha.5"), UpdateChannel::Beta);
+        assert_eq!(UpdateChannel::for_version("0.2.0-beta.1"), UpdateChannel::Beta);
+        assert_eq!(UpdateChannel::for_version("0.1.0"), UpdateChannel::Stable);
+        assert_eq!(UpdateChannel::for_version("1.0.0"), UpdateChannel::Stable);
+        assert_eq!(UpdateChannel::Stable.as_str(), "stable");
+        assert_eq!(UpdateChannel::Beta.as_str(), "beta");
+    }
+
+    #[test]
+    fn legacy_settings_without_update_channel_deserialize_with_build_default() {
+        let legacy_json = r#"{
+            "default_backend": "docker",
+            "theme": "dark",
+            "keep_running_in_tray": false,
+            "resources": {
+                "cpus": 6,
+                "memory_mib": 12288,
+                "display_width": 1440,
+                "display_height": 900,
+                "gpu": "off"
+            },
+            "storage_directory": "/data/neuro",
+            "extra_shares": [],
+            "home_mode": "ephemeral",
+            "cvmfs_mode": "download",
+            "cvmfs_cache_limit_bytes": 1073741824,
+            "telemetry_consent": "off",
+            "auto_check_updates": true,
+            "custom_env": {},
+            "favorites": ["neuroimaging"],
+            "recent_remote_urls": []
+        }"#;
+        let parsed: Settings = serde_json::from_str(legacy_json).expect("migrate legacy settings");
+        assert_eq!(parsed.default_backend, BackendKind::Docker);
+        assert_eq!(parsed.theme, ThemeMode::Dark);
+        assert_eq!(parsed.update_channel, UpdateChannel::default_for_build());
+        assert_eq!(parsed.favorites, vec!["neuroimaging"]);
     }
 }
