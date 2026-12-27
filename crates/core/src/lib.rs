@@ -21,5 +21,5 @@ pub use session::{
 };
 pub use settings::{
     BackendKind, CvmfsMode, GpuChoice, HomeMode, Resources, Settings, SettingsTab, ShareMount,
-    TelemetryConsent, ThemeMode,
+    TelemetryConsent, ThemeMode, UpdateChannel,
 };

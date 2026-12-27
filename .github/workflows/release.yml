@@ -36,17 +36,21 @@ jobs:
       sequence: ${{ steps.meta.outputs.sequence }}
       is_tag: ${{ steps.meta.outputs.is_tag }}
       is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      alpha_bridge: ${{ steps.meta.outputs.alpha_bridge }}
+      publish_stable: ${{ steps.meta.outputs.publish_stable }}
+      publish_beta: ${{ steps.meta.outputs.publish_beta }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 1
-      - name: Validate release version, workspace match, and monotonic sequence
+      - name: Validate release version, workspace match, monotonic sequence, and channel plan
         id: meta
         env:
           EVENT_NAME: ${{ github.event_name }}
           REF_NAME: ${{ github.ref_name }}
           INPUT_VERSION: ${{ inputs.version }}
           INPUT_SEQUENCE: ${{ inputs.sequence }}
+          DISABLE_ALPHA_BRIDGE: ${{ vars.SCIGET_DISABLE_ALPHA_BRIDGE }}
         run: |
           set -euo pipefail
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
@@ -75,15 +79,13 @@ jobs:
             exit 1
           fi
 
-          IS_PRERELEASE="false"
-          if printf '%s' "$VERSION" | grep -q '-'; then
-            IS_PRERELEASE="true"
-          fi
-
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "sequence=$SEQUENCE" >> "$GITHUB_OUTPUT"
           echo "is_tag=$IS_TAG" >> "$GITHUB_OUTPUT"
-          echo "is_prerelease=$IS_PRERELEASE" >> "$GITHUB_OUTPUT"
+          python3 scripts/release_feed_guard.py plan \
+            --version "$VERSION" \
+            --disable-alpha-bridge "${DISABLE_ALPHA_BRIDGE:-false}" \
+            --github-output "$GITHUB_OUTPUT"
 
   package-macos:
     needs: [resolve-metadata]
@@ -657,6 +659,8 @@ jobs:
             "$NDAPPX_PATH"
 
           # RPM supports `~` pre-release sorting since RPM 4.10 (0.1.0~alpha.1 < 0.1.0).
+          # Normalize `~` -> `.` in the copied filename so GitHub Releases asset names match
+          # `SHA256SUMS.txt` identically (GitHub rewrites `~` to `.` on release asset upload).
           RPM_VER="${VERSION//-/\~}"
           rpmbuild -bb packaging/linux/sciget-app-v2.spec \
             --define "_topdir $PWD/rpmbuild" \
@@ -665,7 +669,11 @@ jobs:
             --define "_desktop_file $PWD/packaging/linux/org.sciget.desktop.desktop" \
             --define "_icon_file $PWD/assets/icons/icon.png" \
             "${RPM_NDAPPX_ARGS[@]}"
-          cp rpmbuild/RPMS/*/*.rpm out/
+          for rpm_file in rpmbuild/RPMS/*/*.rpm; do
+            rpm_base="$(basename "$rpm_file")"
+            rpm_safe="${rpm_base//\~/.}"
+            cp "$rpm_file" "out/${rpm_safe}"
+          done
 
           tar --zstd -cf "out/Sciget-${TARGET_KEY}.tar.zst" -C dist-linux .
 
@@ -756,11 +764,13 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: dist-artifacts
-      - name: Generate & self-verify Ed25519-signed latest.json manifest & SHA256SUMS
+      - name: Generate & self-verify Ed25519-signed channel manifests & SHA256SUMS
         env:
           VERSION: ${{ needs.resolve-metadata.outputs.version }}
           SEQUENCE: ${{ needs.resolve-metadata.outputs.sequence }}
           IS_TAG: ${{ needs.resolve-metadata.outputs.is_tag }}
+          PUBLISH_STABLE: ${{ needs.resolve-metadata.outputs.publish_stable }}
+          PUBLISH_BETA: ${{ needs.resolve-metadata.outputs.publish_beta }}
           REPO: ${{ github.repository }}
           SCIGET_UPDATE_SIGNING_KEY: ${{ secrets.SCIGET_UPDATE_SIGNING_KEY }}
           SCIGET_UPDATE_PUBKEY: ${{ vars.SCIGET_UPDATE_PUBKEY }}
@@ -768,6 +778,7 @@ jobs:
           set -euo pipefail
           mkdir -p release-bundle
           find dist-artifacts -type f -exec cp {} release-bundle/ \;
+          rm -f release-bundle/SHA256SUMS.txt release-bundle/latest.json release-bundle/latest-beta.json
           BASE_URL="https://github.com/${REPO}/releases/download/v${VERSION}"
 
           TARGET_ARGS=()
@@ -794,13 +805,29 @@ jobs:
             EXTRA_ARGS+=(--allow-unsigned)
           fi
 
-          cargo run -p xtask -- sign-manifest \
-            --version "$VERSION" \
-            --sequence "$SEQUENCE" \
-            --require-targets "darwin-aarch64,darwin-x86_64,windows-x86_64,linux-x86_64,linux-aarch64,linux-x86_64-zst,linux-aarch64-zst" \
-            --out release-bundle/latest.json \
-            "${EXTRA_ARGS[@]}" \
-            "${TARGET_ARGS[@]}"
+          # Channel is covered by the Ed25519 signature, so each target feed gets its own
+          # independently signed and self-verified manifest (never copied across channels).
+          if [ "$PUBLISH_STABLE" = "true" ]; then
+            cargo run -p xtask -- sign-manifest \
+              --version "$VERSION" \
+              --channel stable \
+              --sequence "$SEQUENCE" \
+              --require-targets "darwin-aarch64,darwin-x86_64,windows-x86_64,linux-x86_64,linux-aarch64,linux-x86_64-zst,linux-aarch64-zst" \
+              --out release-bundle/latest.json \
+              "${EXTRA_ARGS[@]}" \
+              "${TARGET_ARGS[@]}"
+          fi
+
+          if [ "$PUBLISH_BETA" = "true" ]; then
+            cargo run -p xtask -- sign-manifest \
+              --version "$VERSION" \
+              --channel beta \
+              --sequence "$SEQUENCE" \
+              --require-targets "darwin-aarch64,darwin-x86_64,windows-x86_64,linux-x86_64,linux-aarch64,linux-x86_64-zst,linux-aarch64-zst" \
+              --out release-bundle/latest-beta.json \
+              "${EXTRA_ARGS[@]}" \
+              "${TARGET_ARGS[@]}"
+          fi
 
           ARM_DMG="release-bundle/Sciget-${VERSION}-macos-arm64.dmg"
           X64_DMG="release-bundle/Sciget-${VERSION}-macos-x64.dmg"
@@ -835,70 +862,28 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           name: release-bundle
           path: release-bundle
-      - name: Publish versioned GitHub Release and update rolling update-feed
+      - name: Publish versioned GitHub Release and update rolling signed feeds
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           VERSION: ${{ needs.resolve-metadata.outputs.version }}
-          SEQUENCE: ${{ needs.resolve-metadata.outputs.sequence }}
           IS_PRERELEASE: ${{ needs.resolve-metadata.outputs.is_prerelease }}
+          PUBLISH_STABLE: ${{ needs.resolve-metadata.outputs.publish_stable }}
+          PUBLISH_BETA: ${{ needs.resolve-metadata.outputs.publish_beta }}
         run: |
           set -euo pipefail
-          TAG="v${VERSION}"
-          PRERELEASE_FLAG=()
-          if [ "$IS_PRERELEASE" = "true" ]; then
-            PRERELEASE_FLAG=(--prerelease)
-          fi
-
-          # Guard rolling `update-feed` against sequence regression or equivocation (re-running a
-          # tag with a new binary digest at the same sequence would fail clients that already saw it).
-          # Fail closed on API/network/permission/asset errors; allow bootstrap ONLY on HTTP 404.
-          FEED_STATUS="$(curl -sS -o /tmp/update-feed-meta.json -w '%{http_code}' \
-            -H "Authorization: Bearer ${GH_TOKEN}" \
-            -H "Accept: application/vnd.github+json" \
-            "https://api.github.com/repos/${REPO}/releases/tags/update-feed")"
-          if [ "$FEED_STATUS" = "200" ]; then
-            FEED_EXISTS="true"
-            rm -f /tmp/prev-latest.json
-            gh release download update-feed --repo "$REPO" --pattern latest.json --output /tmp/prev-latest.json
-            python3 - /tmp/prev-latest.json release-bundle/latest.json <<'PY'
-          import json, sys
-          prev = json.load(open(sys.argv[1]))
-          curr = json.load(open(sys.argv[2]))
-          pseq, cseq = int(prev["sequence"]), int(curr["sequence"])
-          if cseq < pseq:
-              sys.exit(f"Refusing to regress update-feed sequence from {pseq} to {cseq}")
-          if cseq == pseq and prev != curr:
-              sys.exit(f"Refusing to publish different manifest content at existing sequence {cseq}")
-          PY
-          elif [ "$FEED_STATUS" = "404" ]; then
-            FEED_EXISTS="false"
-            echo "No existing update-feed release (HTTP 404); bootstrapping initial signed feed."
-          else
-            echo "::error::Failed to query existing update-feed release (HTTP ${FEED_STATUS}); refusing to fail open."
-            cat /tmp/update-feed-meta.json || true
-            exit 1
-          fi
-
-          gh release create "$TAG" release-bundle/* \
+          python3 scripts/release_feed_guard.py publish \
             --repo "$REPO" \
-            --title "Sciget ${TAG}" \
-            --generate-notes \
-            --verify-tag \
-            "${PRERELEASE_FLAG[@]}"
-
-          # Maintain rolling `update-feed` release so `latest.json` resolves even for prereleases.
-          if [ "$FEED_EXISTS" = "true" ]; then
-            gh release upload update-feed release-bundle/latest.json release-bundle/SHA256SUMS.txt \
-              --repo "$REPO" --clobber
-          else
-            gh release create update-feed release-bundle/latest.json release-bundle/SHA256SUMS.txt \
-              --repo "$REPO" \
-              --title "Sciget Signed Update Feed" \
-              --notes "Rolling Ed25519-signed update manifest for Sciget App v2." \
-              --prerelease
-          fi
+            --version "$VERSION" \
+            --is-prerelease "$IS_PRERELEASE" \
+            --publish-stable "$PUBLISH_STABLE" \
+            --publish-beta "$PUBLISH_BETA" \
+            --bundle-dir release-bundle

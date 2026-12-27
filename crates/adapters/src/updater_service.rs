@@ -34,9 +34,9 @@ use crate::logging::{RotatingLogWriter, private_app_data_dir, redact_secrets};
 use crate::updater::{LinuxInstallKind, linux_install_kind_for_exe};
 use crate::updater::{
     PersistedUpdateSequence, RELEASE_DOWNLOAD_BASE_URL, RELEASE_TAG_BASE_URL, UPDATE_APP_ID,
-    UPDATE_ARTIFACT_ID, UPDATE_CHANNEL, UpdateCheckError, build_channel_label, current_target_key,
-    decode_ed25519_public_keys, is_safe_archive_filename, private_update_download_dir,
-    validate_pinned_download_url,
+    UPDATE_ARTIFACT_ID, UPDATE_CHANNEL, UpdateChannel, UpdateCheckError, build_channel_label,
+    configured_update_feed_url_for_channel, current_target_key, decode_ed25519_public_keys,
+    is_safe_archive_filename, private_update_download_dir, validate_pinned_download_url,
 };
 
 /// Reverse-DNS bundle / application identifier shared across macOS, Windows, and Linux.
@@ -69,6 +69,7 @@ pub enum InstallDeliveryMode {
 /// installations retain verified SHA-256 archive downloads alongside `UpdaterService`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManualUpdateOffer {
+    pub channel: UpdateChannel,
     pub version: String,
     pub sequence: u64,
     pub release_page_url: String,
@@ -187,14 +188,25 @@ impl PinnedFeed {
         }
     }
 
-    /// Builds a pinned `StaticJsonFeed` for `manifest_url` locked to `sciget-app-v2 / desktop / stable`.
-    pub fn for_manifest_url(manifest_url: &str) -> Self {
+    /// Builds a pinned `StaticJsonFeed` for `manifest_url` locked to `sciget-app-v2 / desktop / <channel>`.
+    pub fn for_manifest_url_and_channel(manifest_url: &str, channel: UpdateChannel) -> Self {
         let static_feed = StaticJsonFeed::new(manifest_url)
             .with_id("sciget-pinned-static-json")
             .with_version_policy(VersionPolicy::SemverNewer)
-            .with_expected_identity(UPDATE_APP_ID, UPDATE_ARTIFACT_ID, UPDATE_CHANNEL);
+            .with_expected_identity(UPDATE_APP_ID, UPDATE_ARTIFACT_ID, channel.as_str());
         let allow_loopback = cfg!(debug_assertions) && is_loopback_http(manifest_url);
         Self::wrap(Arc::new(static_feed), allow_loopback)
+    }
+
+    /// Builds a pinned `StaticJsonFeed` for the canonical signed feed of `channel`.
+    pub fn for_channel(channel: UpdateChannel) -> Self {
+        let url = configured_update_feed_url_for_channel(channel);
+        Self::for_manifest_url_and_channel(&url, channel)
+    }
+
+    /// Builds a pinned `StaticJsonFeed` for `manifest_url` locked to `sciget-app-v2 / desktop / stable`.
+    pub fn for_manifest_url(manifest_url: &str) -> Self {
+        Self::for_manifest_url_and_channel(manifest_url, UpdateChannel::Stable)
     }
 
     fn validate_url_for_version(&self, url: &str, version: &str) -> Result<(), UpdateError> {
@@ -260,6 +272,21 @@ impl Feed for PinnedFeed {
         channel: &str,
         version_policy: VersionPolicy,
     ) -> Option<Arc<dyn Feed>> {
+        let target_channel = match channel {
+            "stable" => Some(UpdateChannel::Stable),
+            "beta" => Some(UpdateChannel::Beta),
+            _ => None,
+        };
+        if let Some(ch) = target_channel {
+            let url = configured_update_feed_url_for_channel(ch);
+            let static_feed = StaticJsonFeed::new(&url)
+                .with_id("sciget-pinned-static-json")
+                .with_version_policy(version_policy)
+                .with_expected_identity(UPDATE_APP_ID, UPDATE_ARTIFACT_ID, ch.as_str());
+            let allow_loopback =
+                self.allow_loopback_http || (cfg!(debug_assertions) && is_loopback_http(&url));
+            return Some(Arc::new(Self::wrap(Arc::new(static_feed), allow_loopback)));
+        }
         let next = self.inner.with_channel(channel, version_policy)?;
         Some(Arc::new(Self::wrap(next, self.allow_loopback_http)))
     }
@@ -365,14 +392,15 @@ pub fn seed_update_store_sequence(
     Ok(())
 }
 
-/// Opens Sciget's durable [`FileUpdateStore`] inside `updates_dir` and seeds it from `legacy_seq`.
+/// Opens Sciget's durable [`FileUpdateStore`] inside `updates_dir` and seeds it from any
+/// legacy per-channel sequence watermarks (`update_sequence_v1`, `update_sequence_beta_v1`).
 ///
 /// Fails closed whenever `prefs_persistent` is `false`, `updates_dir` is unavailable or not a
 /// private regular directory, or reading/writing `updater-store.json` fails.
 pub fn open_persistent_update_store(
     prefs_persistent: bool,
     updates_dir: Option<&Path>,
-    legacy_seq: Option<&PersistedUpdateSequence>,
+    legacy_sequences: &[PersistedUpdateSequence],
 ) -> Result<Arc<FileUpdateStore>, UpdateCheckError> {
     if !prefs_persistent {
         return Err(UpdateCheckError::Io(
@@ -385,12 +413,15 @@ pub fn open_persistent_update_store(
     };
     ensure_private_dir_strict(&dir)?;
     let store = Arc::new(FileUpdateStore::new(dir.join("updater-store.json")));
-    // Verify store readability/writability and seed rollback watermark immediately.
+    // Verify store readability/writability and seed rollback watermarks for every channel.
     let _ = store
         .load()
         .map_err(|e| UpdateCheckError::Io(e.to_string()))?;
-    seed_update_store_sequence(store.as_ref(), legacy_seq, UPDATE_CHANNEL)
-        .map_err(|e| UpdateCheckError::Io(e.to_string()))?;
+    for ch in UpdateChannel::ALL {
+        let matching = legacy_sequences.iter().find(|s| s.channel == ch.as_str());
+        seed_update_store_sequence(store.as_ref(), matching, ch.as_str())
+            .map_err(|e| UpdateCheckError::Io(e.to_string()))?;
+    }
     Ok(store)
 }
 
@@ -487,6 +518,7 @@ pub fn build_updater_config(
     current_version: &str,
     updates_dir: PathBuf,
     trusted_pubkeys_b64: &[&str],
+    feed_channel: UpdateChannel,
     auto_check: bool,
 ) -> Result<UpdaterConfig, UpdateCheckError> {
     let pubkeys = decode_ed25519_public_keys(trusted_pubkeys_b64)?;
@@ -505,7 +537,7 @@ pub fn build_updater_config(
         .unwrap_or(WindowsPublisherPolicy::Disabled);
 
     let mut cfg = UpdaterConfig::new("Sciget", current_version)
-        .with_channels(build_channel, UPDATE_CHANNEL)
+        .with_channels(build_channel, feed_channel.as_str())
         .with_updates_dir(updates_dir)
         .with_user_agent(format!("{UPDATE_APP_ID}/{current_version}"))
         .with_manifest_timeout(Duration::from_secs(15))
@@ -1000,7 +1032,13 @@ impl Platform for ManualFallbackPlatform {
                 if let Some(ref payload) = cand.offer.payload
                     && let Ok(mut slot) = self.manual_offer.lock()
                 {
+                    let channel = if cand.channel == "beta" {
+                        UpdateChannel::Beta
+                    } else {
+                        UpdateChannel::Stable
+                    };
                     *slot = Some(ManualUpdateOffer {
+                        channel,
                         version: version.clone(),
                         sequence: cand.offer.sequence.unwrap_or(0),
                         release_page_url: release_page_url.clone(),
@@ -1054,6 +1092,34 @@ impl Platform for ManualFallbackPlatform {
 
     fn cancel_in_flight(&self) {
         self.engine.cancel_in_flight();
+    }
+
+    fn resolve_feed_channel(
+        &self,
+        channel: &str,
+        switch: ChannelSwitch,
+        feed: Option<&Arc<dyn Feed>>,
+    ) -> Option<Result<Arc<dyn Feed>, String>> {
+        Some(
+            self.engine
+                .resolve_feed_channel(channel, switch, feed)
+                .map_err(|e| e.to_string()),
+        )
+    }
+
+    fn set_feed_channel(
+        &self,
+        channel: &str,
+        switch: ChannelSwitch,
+        feed: Option<Arc<dyn Feed>>,
+    ) -> Result<(), String> {
+        self.engine
+            .set_feed_channel(channel, switch, feed)
+            .map_err(|e| e.to_string())?;
+        if let Ok(mut slot) = self.manual_offer.lock() {
+            *slot = None;
+        }
+        Ok(())
     }
 }
 
@@ -1661,12 +1727,12 @@ mod tests {
         };
 
         // Fail closed when prefs are memory-only.
-        let err = open_persistent_update_store(false, Some(&tmp), Some(&legacy))
+        let err = open_persistent_update_store(false, Some(&tmp), std::slice::from_ref(&legacy))
             .expect_err("memory-only prefs must fail closed");
         assert!(err.to_string().contains("memory-only"));
 
         // Durable store seeds legacy sequence on first run.
-        let store = open_persistent_update_store(true, Some(&tmp), Some(&legacy))
+        let store = open_persistent_update_store(true, Some(&tmp), std::slice::from_ref(&legacy))
             .expect("open durable store");
         let loaded = store.load().unwrap();
         assert_eq!(
@@ -1738,8 +1804,14 @@ mod tests {
         });
 
         let pub_b64 = kp.public_key_base64();
-        let cfg = build_updater_config("0.1.0-alpha.5", tmp.clone(), &[pub_b64.as_str()], true)
-            .expect("build config");
+        let cfg = build_updater_config(
+            "0.1.0-alpha.5",
+            tmp.clone(),
+            &[pub_b64.as_str()],
+            UpdateChannel::Stable,
+            true,
+        )
+        .expect("build config");
         let feed = Arc::new(PinnedFeed::for_manifest_url(&format!(
             "http://{addr}/latest.json"
         )));
@@ -1776,13 +1848,19 @@ mod tests {
         let kp = generate_keypair().unwrap();
         let pub_b64 = kp.public_key_base64();
         let updates_dir = std::env::temp_dir().join("sciget-cfg-invariants");
-        let cfg = build_updater_config("0.1.0-alpha.6", updates_dir, &[pub_b64.as_str()], true)
-            .expect("valid config");
+        let cfg = build_updater_config(
+            "0.1.0-alpha.6",
+            updates_dir,
+            &[pub_b64.as_str()],
+            UpdateChannel::Beta,
+            true,
+        )
+        .expect("valid config");
         assert_eq!(cfg.app_name, "Sciget");
         assert_eq!(cfg.app_slug, "sciget-app-v2");
         assert_eq!(cfg.bundle_id, "org.sciget.desktop");
         assert_eq!(cfg.build_channel, BuildChannel::Stable);
-        assert_eq!(cfg.feed_channel, "stable");
+        assert_eq!(cfg.feed_channel, "beta");
         assert_eq!(cfg.trust.signature_mode, SignatureMode::Required);
         assert!(cfg.trust.enforce_monotonic_sequence);
         assert!(
@@ -1792,10 +1870,16 @@ mod tests {
         );
         assert_eq!(MACOS_VERSION_KEY, "ScigetFullVersion");
 
-        let stable_cfg =
-            build_updater_config("0.2.0", std::env::temp_dir(), &[pub_b64.as_str()], false)
-                .expect("valid stable config");
+        let stable_cfg = build_updater_config(
+            "0.2.0",
+            std::env::temp_dir(),
+            &[pub_b64.as_str()],
+            UpdateChannel::Stable,
+            false,
+        )
+        .expect("valid stable config");
         assert_eq!(stable_cfg.build_channel, BuildChannel::Stable);
+        assert_eq!(stable_cfg.feed_channel, "stable");
         assert!(!stable_cfg.auto_check);
 
         let win_spec = build_windows_product_spec("0.1.0-alpha.6");
@@ -2020,8 +2104,14 @@ mod tests {
         });
 
         let pub_b64 = kp.public_key_base64();
-        let cfg = build_updater_config("0.1.0-alpha.5", std::env::temp_dir(), &[pub_b64.as_str()], true)
-            .unwrap();
+        let cfg = build_updater_config(
+            "0.1.0-alpha.5",
+            std::env::temp_dir(),
+            &[pub_b64.as_str()],
+            UpdateChannel::Stable,
+            true,
+        )
+        .unwrap();
         let feed = Arc::new(PinnedFeed::for_manifest_url(&format!(
             "http://{addr}/latest.json"
         )));

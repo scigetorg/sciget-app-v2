@@ -27,7 +27,7 @@ use sciget_core::{
 use sciget_ndappx::TcpGlassClient;
 use semver::Version;
 
-use crate::state::{AppState, BackendStatus, UpdateDownloadPhase, VerifiedUpdateOffer};
+use crate::state::{AppState, BackendStatus, VerifiedUpdateOffer};
 
 /// Destination for events and connected Glass streams emitted by background `EffectRunner` workers.
 pub trait EventSink: Send + Sync + 'static {
@@ -840,6 +840,12 @@ pub fn fetch_release_tags_async(handle: AppHandle<AppState>, domain_id: String, 
     });
 }
 
+/// Resolves the signed update feed URL for `channel`.
+#[cfg(test)]
+pub fn update_check_feed_url(channel: sciget_adapters::UpdateChannel) -> String {
+    sciget_adapters::configured_update_feed_url_for_channel(channel)
+}
+
 /// Downloads a signed update archive off the UI thread, streams throttled progress updates,
 /// verifies its exact byte size and SHA-256 digest against the Ed25519-signed manifest metadata,
 /// and reports the verified private path (used for manual fallback installs).
@@ -854,16 +860,12 @@ pub fn download_verified_update_async(
             Err(err) => {
                 let msg = err.to_string();
                 handle.update(move |state, _| {
-                    if state.update_download_req_id != req_id
-                        || !state.update.matches_offer(&offer)
-                    {
-                        return;
-                    }
-                    state.push_log(format!("Verified update download refused: {msg}"));
-                    state.update.download = UpdateDownloadPhase::Error {
-                        version: offer.version,
-                        message: msg,
-                    };
+                    state.apply_update_download_error(
+                        req_id,
+                        &offer,
+                        "Verified update download refused",
+                        msg,
+                    );
                 });
                 return;
             }
@@ -879,46 +881,30 @@ pub fn download_verified_update_async(
             move |downloaded_bytes, total_bytes| {
                 let expected = progress_offer.clone();
                 progress_handle.update(move |state, _| {
-                    if state.update_download_req_id != req_id
-                        || !state.update.matches_offer(&expected)
-                    {
-                        return;
-                    }
-                    state.update.download = UpdateDownloadPhase::Downloading {
-                        version: expected.version,
+                    state.apply_update_download_progress(
+                        req_id,
+                        &expected,
                         downloaded_bytes,
                         total_bytes,
-                    };
+                    );
                 });
             },
         ) {
             Ok(saved_path) => {
                 let display_path = saved_path.display().to_string();
                 handle.update(move |state, _| {
-                    if state.update_download_req_id != req_id {
-                        return;
-                    }
-                    if state.update.apply_download_complete(&offer, display_path.clone()) {
-                        state.push_log(format!(
-                            "Verified update v{} (SHA-256 matched) saved to {display_path}",
-                            offer.version
-                        ));
-                    }
+                    state.apply_update_download_complete_guarded(req_id, &offer, display_path);
                 });
             }
             Err(err) => {
                 let msg = err.to_string();
                 handle.update(move |state, _| {
-                    if state.update_download_req_id != req_id
-                        || !state.update.matches_offer(&offer)
-                    {
-                        return;
-                    }
-                    state.push_log(format!("Verified update download failed: {msg}"));
-                    state.update.download = UpdateDownloadPhase::Error {
-                        version: offer.version,
-                        message: msg,
-                    };
+                    state.apply_update_download_error(
+                        req_id,
+                        &offer,
+                        "Verified update download failed",
+                        msg,
+                    );
                 });
             }
         }
