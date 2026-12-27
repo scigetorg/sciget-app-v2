@@ -10,6 +10,7 @@ pub mod prefs;
 pub mod releases;
 pub mod telemetry;
 pub mod updater;
+pub mod updater_service;
 
 pub use builtin_vm::{
     BuiltinVmAdapter, BuiltinVmConfig, BuiltinVmDiagnostics, NDAPPX_BIN_ENV, NDAPPX_CACHE_DIR_ENV,
@@ -41,8 +42,21 @@ pub use updater::{
     configured_update_feed_url, configured_update_pubkeys, current_target_key,
     default_update_download_dir, detect_macos_rosetta, download_and_verify_update,
     download_and_verify_update_with_progress, format_version_banner, is_system_packaged_linux,
-    linux_install_kind_for_exe, private_update_download_dir, verify_signed_manifest,
+    linux_install_kind_for_exe, private_update_download_dir, validate_pinned_download_url,
+    verify_signed_manifest,
 };
+pub use updater_service::{
+    APP_BUNDLE_ID, InstallDeliveryMode, LINUX_BUNDLED_NDAPPX_REL, MACOS_VERSION_KEY,
+    ManualFallbackPlatform, ManualUpdateOffer, PinnedFeed, ScigetUpdateHooks, SharedManualOffer,
+    UreqUpdateTransport, WINDOWS_NSIS_PRESERVE_FILES, build_apply_host_config,
+    build_platform_backend, build_updater_config, build_windows_product_spec,
+    carry_windows_nsis_files, detect_install_delivery_mode, is_allowed_external_release_url,
+    is_pinned_release_asset_url, open_persistent_update_store, seed_update_store_sequence,
+};
+#[cfg(target_os = "linux")]
+pub use updater_service::{build_linux_update_config, detect_linux_delivery_mode};
+#[cfg(target_os = "macos")]
+pub use updater_service::{build_macos_supervisor_options, build_macos_update_config};
 
 use sciget_core::{Catalog, CatalogError};
 use semver::Version;

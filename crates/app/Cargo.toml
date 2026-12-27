@@ -9,6 +9,7 @@ log.workspace = true
 rune = { workspace = true, default-features = true, features = ["native-file-dialog"] }
 rune-kit.workspace = true
 rune-notify.workspace = true
+rune-update = { workspace = true, default-features = false, features = ["runtime", "in-app", "tar-zst", "ed25519"] }
 sciget-adapters.workspace = true
 sciget-core.workspace = true
 sciget-ndappx.workspace = true
@@ -16,6 +17,9 @@ sciget-webview.workspace = true
 semver.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+rune-update = { workspace = true, default-features = false, features = ["runtime", "in-app", "tar-zst", "ed25519", "win-install", "authenticode"] }
 
 [dev-dependencies]
 sciget-testkit.workspace = true

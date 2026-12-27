@@ -452,7 +452,7 @@ fn validate_feed_url(raw: &str) -> Result<bool, UpdateCheckError> {
 
 /// Ensures `target.url` cannot be hijacked to an arbitrary origin or mismatched tag, since
 /// `rune-update`'s Ed25519 signature covers `version` + `sha256` + `size` rather than `url`.
-fn validate_pinned_download_url(raw: &str, signed_version: &str) -> Result<(), UpdateCheckError> {
+pub fn validate_pinned_download_url(raw: &str, signed_version: &str) -> Result<(), UpdateCheckError> {
     let parsed = Url::parse(raw).map_err(|_| UpdateCheckError::InvalidUrl(raw.to_owned()))?;
     if parsed.scheme() != "https" || parsed.query().is_some() || parsed.fragment().is_some() {
         return Err(UpdateCheckError::InvalidUrl(raw.to_owned()));
@@ -470,7 +470,7 @@ fn validate_pinned_download_url(raw: &str, signed_version: &str) -> Result<(), U
     Ok(())
 }
 
-fn is_safe_archive_filename(filename: &str) -> bool {
+pub(crate) fn is_safe_archive_filename(filename: &str) -> bool {
     !filename.is_empty()
         && !filename.contains('/')
         && !filename.contains('\\')

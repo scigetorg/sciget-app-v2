@@ -17,7 +17,7 @@ use crate::glass_host::physical_key_to_evdev;
 use crate::runner::{EffectRunner, EventSink};
 use crate::state::{AppState, Overlay, SCENES, redact_secrets};
 use crate::view::{glass_window_view, jupyter_window_view, view};
-use crate::{on_close_request, on_quit_request};
+use crate::{on_close_request, on_quit_request, on_quit_request_with_reason};
 
 struct TempDirGuard(PathBuf);
 
@@ -1148,6 +1148,18 @@ fn control_coverage_ledger_every_keyed_interactive_control_is_exercised() {
             exercise_click(&mut drt, "btn-settings-open-update-url", 0.2);
         }
 
+        let mut rs = AppState::default_for_scene();
+        SCENES
+            .iter()
+            .find(|&&(n, _)| n == "settings-updates-ready")
+            .unwrap()
+            .1(&mut rs);
+        let mut rrt = Runtime::new(rs, view, (980.0, 680.0), Env::new(false, 1.0));
+        rrt.frame(0.0);
+        if rrt.find("btn-settings-apply-update").is_some() {
+            exercise_click(&mut rrt, "btn-settings-apply-update", 0.1);
+        }
+
         // Top-bar update pill opens Settings -> Updates directly.
         let mut ps = AppState::default_for_scene();
         SCENES
@@ -1512,4 +1524,186 @@ fn t2_update_sequence_persists_non_regressing_and_separates_download_from_instal
     assert!(tab_rt.state.update.offer.is_none());
     assert_eq!(tab_rt.state.update.download, UpdateDownloadPhase::Idle);
     assert_eq!(tab_rt.state.update.top_bar_badge_label(), None);
+}
+
+#[test]
+fn t2_apply_gate_blocks_active_session_and_live_supervisor_while_allowing_background_staging() {
+    use rune::QuitReason;
+    use rune_update::machine::View as UpdaterView;
+    use rune_update::platform::StageStep;
+    use rune_update::service::{Progress as UpdaterProgress, Snapshot as UpdaterSnapshot};
+    use sciget_adapters::InstallDeliveryMode;
+
+    use crate::state::UpdateInPlacePhase;
+
+    // 1. In-place Ready state enables Restart & Apply when Idle and no supervisor is running.
+    let mut s = AppState::default_for_scene();
+    s.overlay = Overlay::Settings(SettingsTab::Updates);
+    s.update.delivery_mode = InstallDeliveryMode::InPlaceManaged;
+    let ready_snap = UpdaterSnapshot {
+        state: UpdaterView::Ready("0.2.0".into()),
+        progress: None,
+        staging: None,
+        version: "0.1.0-alpha.5".into(),
+        channel: "stable".into(),
+    };
+    assert!(s.update.sync_from_service(&ready_snap, None, None));
+    assert_eq!(
+        s.update.in_place,
+        UpdateInPlacePhase::Ready {
+            version: "0.2.0".into()
+        }
+    );
+    assert_eq!(
+        s.update.top_bar_badge_label().as_deref(),
+        Some("Update v0.2.0 Ready")
+    );
+    assert!(!s.update_apply_blocked());
+
+    let mut idle_rt = Runtime::new(s.clone(), view, (980.0, 680.0), Env::new(false, 1.0));
+    idle_rt.frame(0.0);
+    let apply_btn = idle_rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("btn-settings-apply-update"))
+        .expect("Restart & Apply button rendered when Ready");
+    assert!(!apply_btn.disabled, "Restart & Apply must be enabled when Idle");
+
+    let mut tx = Tx::default();
+    assert_eq!(
+        on_quit_request_with_reason(&mut s, QuitReason::Update, &mut tx),
+        QuitResponse::Quit
+    );
+
+    // 2. Background staging progress renders cleanly even while a session is active.
+    let mut staging_state = AppState::default_for_scene();
+    SCENES
+        .iter()
+        .find(|&&(n, _)| n == "running-vm")
+        .unwrap()
+        .1(&mut staging_state);
+    staging_state.overlay = Overlay::Settings(SettingsTab::Updates);
+    staging_state.update.delivery_mode = InstallDeliveryMode::InPlaceManaged;
+    let dl_snap = UpdaterSnapshot {
+        state: UpdaterView::Downloading("0.2.0".into()),
+        progress: Some(UpdaterProgress {
+            step: StageStep::Downloading { delta: false },
+            downloaded: 25_000_000,
+            total: 50_000_000,
+        }),
+        staging: Some("0.2.0".into()),
+        version: "0.1.0-alpha.5".into(),
+        channel: "stable".into(),
+    };
+    assert!(staging_state.update.sync_from_service(&dl_snap, None, None));
+    assert_eq!(
+        staging_state.update.top_bar_badge_label().as_deref(),
+        Some("Updating 50%")
+    );
+
+    // 3. Active session blocks Restart & Apply in UI, action handler, and QuitReason::Update hook.
+    assert!(staging_state.update.sync_from_service(&ready_snap, None, None));
+    assert!(staging_state.update_apply_blocked());
+    let mut active_rt = Runtime::new(
+        staging_state.clone(),
+        view,
+        (980.0, 680.0),
+        Env::new(false, 1.0),
+    );
+    active_rt.frame(0.0);
+    let disabled_btn = active_rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("btn-settings-apply-update"))
+        .expect("Restart & Apply button present when Running");
+    assert!(
+        disabled_btn.disabled,
+        "Restart & Apply must be disabled while a session is active"
+    );
+    staging_state.trigger_update_apply();
+    assert_eq!(
+        staging_state.update.in_place,
+        UpdateInPlacePhase::Ready {
+            version: "0.2.0".into()
+        },
+        "trigger_update_apply must refuse to enter Installing while session is active"
+    );
+    let mut tx_active = Tx::default();
+    assert_eq!(
+        on_quit_request_with_reason(&mut staging_state, QuitReason::Update, &mut tx_active),
+        QuitResponse::Defer,
+        "QuitReason::Update must defer/cancel while session is active"
+    );
+
+    // 4. Even when `session` is Idle, a live `NeurodeskAppX` supervisor (`has_active_supervisor`)
+    // MUST still block Restart & Apply so Windows install dir locks cannot break swaps!
+    let (mut sup_state, runner, rx, _guard) = setup_t4_state("ok");
+    sup_state.launch_entry("neuroimaging");
+    let _ = pump_until(&mut sup_state, &rx, Duration::from_secs(10), |st, _| {
+        matches!(st.session, Session::Running { .. })
+    });
+    assert!(runner.has_active_supervisor());
+    // Simulate a lingering supervisor even if session state returned to Idle.
+    sup_state.session = Session::Idle;
+    sup_state.overlay = Overlay::Settings(SettingsTab::Updates);
+    sup_state.update.delivery_mode = InstallDeliveryMode::InPlaceManaged;
+    sup_state.update.in_place = UpdateInPlacePhase::Ready {
+        version: "0.2.0".into(),
+    };
+    assert!(
+        sup_state.has_active_supervisor(),
+        "live supervisor must be detected"
+    );
+    assert!(
+        sup_state.update_apply_blocked(),
+        "live supervisor alone must block Restart & Apply even when Session::Idle"
+    );
+    sup_state.trigger_update_apply();
+    assert_eq!(
+        sup_state.update.in_place,
+        UpdateInPlacePhase::Ready {
+            version: "0.2.0".into()
+        },
+        "trigger_update_apply must stay Ready while supervisor is alive"
+    );
+    let mut tx_sup = Tx::default();
+    assert_eq!(
+        on_quit_request_with_reason(&mut sup_state, QuitReason::Update, &mut tx_sup),
+        QuitResponse::Defer,
+        "QuitReason::Update must refuse while supervisor is alive"
+    );
+
+    // After tearing down the supervisor cleanly, apply is unblocked.
+    runner.force_drop_supervisor();
+    assert!(!sup_state.has_active_supervisor());
+    assert!(!sup_state.update_apply_blocked());
+    let mut tx_clean = Tx::default();
+    assert_eq!(
+        on_quit_request_with_reason(&mut sup_state, QuitReason::Update, &mut tx_clean),
+        QuitResponse::Quit
+    );
+
+    // 5. A transient check error must NOT clobber an already-staged Ready bundle.
+    let err_snap = UpdaterSnapshot {
+        state: UpdaterView::Error("offline".into()),
+        progress: None,
+        staging: None,
+        version: "0.1.0-alpha.5".into(),
+        channel: "stable".into(),
+    };
+    sup_state.update.sync_from_service(
+        &err_snap,
+        Some("previous swap rolled back".into()),
+        None,
+    );
+    assert_eq!(
+        sup_state.update.in_place,
+        UpdateInPlacePhase::Ready {
+            version: "0.2.0".into()
+        }
+    );
+    assert_eq!(
+        sup_state.update.apply_error.as_deref(),
+        Some("previous swap rolled back")
+    );
 }

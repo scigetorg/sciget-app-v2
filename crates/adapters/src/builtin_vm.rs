@@ -716,6 +716,7 @@ pub fn resolve_ndappx_executable() -> Result<PathBuf, String> {
         let candidates = [
             dir.join(bin_name),
             dir.join("../Helpers").join(bin_name),
+            dir.join("../share/sciget").join(bin_name),
             dir.join("../libexec/sciget").join(bin_name),
             dir.join("../libexec").join(bin_name),
         ];

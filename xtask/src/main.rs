@@ -35,6 +35,7 @@ const SCENES: &[&str] = &[
     "settings-updates-checking",
     "settings-updates-available",
     "settings-updates-downloading",
+    "settings-updates-ready",
     "settings-updates-downloaded",
     "settings-updates-error",
     "settings-advanced",
