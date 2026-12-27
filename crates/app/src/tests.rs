@@ -1691,14 +1691,12 @@ fn t2_diagnostics_and_settings_handle_enabled_and_disabled_disk_logging() {
     let mut refused_state = AppState::default_for_scene();
     refused_state.attach_logging(init_app_logging_in(Some(bad_path)));
     assert!(refused_state.logs_dir().is_none());
-    assert!(
-        refused_state
-            .logs_disabled_reason()
-            .contains("refusing to use non-directory or symlink")
-    );
-    refused_state.overlay = Overlay::Settings(SettingsTab::Advanced);
+    let refused_reason = refused_state.logs_disabled_reason().to_owned();
+    assert!(refused_reason.contains("refusing to use non-directory or symlink"));
+    let mut refused_settings = refused_state.clone();
+    refused_settings.overlay = Overlay::Settings(SettingsTab::Advanced);
     let mut refused_rt = Runtime::new(
-        refused_state,
+        refused_settings,
         view,
         (980.0, 680.0),
         Env::new(false, 1.0),
@@ -1717,10 +1715,55 @@ fn t2_diagnostics_and_settings_handle_enabled_and_disabled_disk_logging() {
     assert!(
         refused_status.rect[0] >= refused_dialog.rect[0] - 1.0
             && refused_status.rect[0] + refused_status.rect[2]
-                <= refused_dialog.rect[0] + refused_dialog.rect[2] + 1.0,
-        "long refused reason {:?} must wrap inside Settings dialog {:?}",
+                <= refused_dialog.rect[0] + refused_dialog.rect[2] + 1.0
+            && refused_status.rect[3] > 30.0,
+        "long refused reason {:?} must wrap onto multiple lines inside Settings dialog {:?}",
         refused_status.rect,
         refused_dialog.rect
+    );
+
+    // Session Diagnostics drawer also wraps long refused reasons onto multiple lines.
+    let mut refused_running = refused_state;
+    refused_running.overlay = Overlay::None;
+    SCENES
+        .iter()
+        .find(|&&(n, _)| n == "running-vm")
+        .unwrap()
+        .1(&mut refused_running);
+    refused_running.diagnostics_open = true;
+    let mut refused_diag_rt = Runtime::new(
+        refused_running,
+        view,
+        (720.0, 520.0),
+        Env::new(true, 1.0),
+    );
+    refused_diag_rt.frame(0.0);
+    let refused_diag_status = refused_diag_rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("diagnostics-logs-status"))
+        .expect("diagnostics-logs-status for refused path");
+    let refused_drawer = refused_diag_rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("diagnostics-drawer"))
+        .expect("diagnostics-drawer for refused path");
+    assert!(
+        refused_diag_status
+            .text
+            .as_deref()
+            .is_some_and(|t| t.contains("Disabled") && t.contains(&refused_reason)),
+        "diagnostics-logs-status text mismatch: {:?}",
+        refused_diag_status.text
+    );
+    assert!(
+        refused_diag_status.rect[0] >= refused_drawer.rect[0] - 1.0
+            && refused_diag_status.rect[0] + refused_diag_status.rect[2]
+                <= refused_drawer.rect[0] + refused_drawer.rect[2] + 1.0
+            && refused_diag_status.rect[3] > 30.0,
+        "long refused reason {:?} must wrap onto multiple lines inside diagnostics drawer {:?}",
+        refused_diag_status.rect,
+        refused_drawer.rect
     );
 
     // 3. Enabled state (real private directory): log_dir is Some, report shows dir, actions work.

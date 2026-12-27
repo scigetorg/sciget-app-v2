@@ -157,7 +157,7 @@ fn main() {
         install_notifications(handle.clone());
         let logging = init_app_logging();
         if let Some(ref reason) = logging.disabled_reason {
-            log::warn!("{reason}");
+            log::warn!("Disk logging disabled: {reason}");
         }
         let vm = Arc::new(BuiltinVmAdapter::default());
         let sink = Arc::new(AppHandleSink::new(handle.clone()));
