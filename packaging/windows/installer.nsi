@@ -34,6 +34,15 @@ Unicode True
 !insertmacro MUI_LANGUAGE "English"
 
 Section "Sciget Desktop" SecMain
+  ; Refuse to overwrite binaries while a running Sciget instance holds file handles.
+  ClearErrors
+  IfFileExists "$INSTDIR\sciget-app-v2.exe" 0 +5
+    FileOpen $0 "$INSTDIR\sciget-app-v2.exe" a
+    IfErrors 0 +3
+      MessageBox MB_OK|MB_ICONEXCLAMATION "Sciget is currently running. Please stop any active session and quit Sciget before upgrading."
+      Abort
+    FileClose $0
+
   SetOutPath "$INSTDIR"
   File "/oname=sciget-app-v2.exe" "${APP_BIN}"
 !ifdef ICON_FILE
@@ -54,6 +63,7 @@ Section "Sciget Desktop" SecMain
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\org.sciget.desktop" "DisplayName" "Sciget"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\org.sciget.desktop" "DisplayVersion" "${VERSION}"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\org.sciget.desktop" "Publisher" "SciGet"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\org.sciget.desktop" "InstallLocation" "$INSTDIR"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\org.sciget.desktop" "UninstallString" '"$INSTDIR\Uninstall.exe"'
 !ifdef ICON_FILE
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\org.sciget.desktop" "DisplayIcon" "$INSTDIR\sciget.ico"

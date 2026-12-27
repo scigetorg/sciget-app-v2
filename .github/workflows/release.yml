@@ -286,7 +286,52 @@ jobs:
             fi
           fi
 
-          tar --zstd -cf "out/Sciget-${TARGET_KEY}.tar.zst" -C dist Sciget.app
+          # Suppress macOS AppleDouble (`._*`) entries so tarballs preserve the bundle seal.
+          COPYFILE_DISABLE=1 tar --no-xattrs --zstd -cf "out/Sciget-${TARGET_KEY}.tar.zst" -C dist Sciget.app
+      - name: Smoke-test packaged macOS DMG & .tar.zst update archive
+        env:
+          VERSION: ${{ needs.resolve-metadata.outputs.version }}
+          IS_PRERELEASE: ${{ needs.resolve-metadata.outputs.is_prerelease }}
+          ARCH_LABEL: ${{ matrix.arch_label }}
+          TARGET_KEY: ${{ matrix.target_key }}
+          BUNDLE_NDAPPX: ${{ matrix.bundle_ndappx }}
+          SIGN_ENABLED: ${{ steps.apple_sign_cfg.outputs.enabled }}
+        run: |
+          set -euo pipefail
+          CHANNEL="stable"
+          if [ "$IS_PRERELEASE" = "true" ]; then CHANNEL="beta"; fi
+          EXPECTED_BANNER="sciget-app-v2 ${VERSION} (${CHANNEL})"
+
+          # 1. Mount shipped DMG and verify binary boots (--version and headless snapshot).
+          DMG_PATH="out/Sciget-${VERSION}-macos-${ARCH_LABEL}.dmg"
+          MOUNT_DIR="$RUNNER_TEMP/sciget-dmg-mount"
+          mkdir -p "$MOUNT_DIR"
+          hdiutil attach -nobrowse -readonly -mountpoint "$MOUNT_DIR" "$DMG_PATH"
+          trap 'hdiutil detach "$MOUNT_DIR" -force >/dev/null 2>&1 || true' EXIT
+          ACTUAL_DMG_BANNER="$("$MOUNT_DIR/Sciget.app/Contents/MacOS/sciget-app-v2" --version)"
+          test "$ACTUAL_DMG_BANNER" = "$EXPECTED_BANNER"
+          "$MOUNT_DIR/Sciget.app/Contents/MacOS/sciget-app-v2" --scene catalog --snap "$RUNNER_TEMP/dmg-catalog.png" --settle
+          test -s "$RUNNER_TEMP/dmg-catalog.png"
+          hdiutil detach "$MOUNT_DIR" -force
+          trap - EXIT
+
+          # 2. Extract shipped .tar.zst update archive, verify no AppleDouble files, version banner,
+          #    and (when signed) strict codesign + ARM64 helper hypervisor entitlement.
+          TAR_CHECK="$RUNNER_TEMP/sciget-tar-check"
+          rm -rf "$TAR_CHECK" && mkdir -p "$TAR_CHECK"
+          tar --zstd -xf "out/Sciget-${TARGET_KEY}.tar.zst" -C "$TAR_CHECK"
+          if find "$TAR_CHECK" -name '._*' | grep -q .; then
+            echo "::error::Found AppleDouble ._* metadata entries inside Sciget-${TARGET_KEY}.tar.zst"
+            exit 1
+          fi
+          ACTUAL_TAR_BANNER="$("$TAR_CHECK/Sciget.app/Contents/MacOS/sciget-app-v2" --version)"
+          test "$ACTUAL_TAR_BANNER" = "$EXPECTED_BANNER"
+          if [ "$SIGN_ENABLED" = "true" ]; then
+            codesign --verify --deep --strict --verbose=2 "$TAR_CHECK/Sciget.app"
+            if [ "$BUNDLE_NDAPPX" = "true" ]; then
+              codesign -d --entitlements - "$TAR_CHECK/Sciget.app/Contents/Helpers/NeurodeskAppX" 2>&1 | grep -F "com.apple.security.hypervisor"
+            fi
+          fi
       - name: Clean up temporary Apple signing keychain
         if: always() && steps.apple_sign_cfg.outputs.enabled == 'true'
         run: |
@@ -428,6 +473,40 @@ jobs:
             }
 
             Compress-Archive -Path $zipFiles -DestinationPath "out\Sciget-windows-x86_64.zip" -Force
+
+            # Smoke-test the extracted release ZIP (not just the build dir) and check exit code.
+            $smokeDir = Join-Path $env:RUNNER_TEMP "sciget-win-zip-smoke"
+            if (Test-Path $smokeDir) { Remove-Item -Recurse -Force $smokeDir }
+            Expand-Archive -Path "out\Sciget-windows-x86_64.zip" -DestinationPath $smokeDir -Force
+            $extractedApp = Join-Path $smokeDir "sciget-app-v2.exe"
+            $extractedNdappx = Join-Path $smokeDir "NeurodeskAppX.exe"
+            if (-not (Test-Path $extractedApp)) { throw "Missing sciget-app-v2.exe inside release ZIP" }
+            if (-not (Test-Path $extractedNdappx)) { throw "Missing NeurodeskAppX.exe inside release ZIP" }
+
+            $channel = if ($env:IS_PRERELEASE -eq "true") { "beta" } else { "stable" }
+            $expectedBanner = "sciget-app-v2 $ver ($channel)"
+            $actualBanner = (& $extractedApp --version | Out-String).Trim()
+            if ($LASTEXITCODE -ne 0) {
+              throw "Extracted sciget-app-v2.exe --version exited with code $LASTEXITCODE"
+            }
+            if ($actualBanner -ne $expectedBanner) {
+              throw "Windows --version banner mismatch: expected '$expectedBanner', got '$actualBanner'"
+            }
+
+            # When Authenticode signing is enabled, audit every extracted ZIP executable and the installer.
+            if ($signEnabled) {
+              $auditTargets = @($extractedApp, $extractedNdappx, $outExe)
+              $publisher = [Security.Cryptography.X509Certificates.X509Certificate]::CreateFromSignedFile($extractedApp).Subject
+              foreach ($target in $auditTargets) {
+                $sig = Get-AuthenticodeSignature -LiteralPath $target
+                $signer = [Security.Cryptography.X509Certificates.X509Certificate]::CreateFromSignedFile($target).Subject
+                if ($sig.Status -ne "Valid" -or -not $sig.TimeStamperCertificate -or $signer -ne $publisher) {
+                  throw "Authenticode audit failed for ${target}: status=$($sig.Status), signer=$signer, expected=$publisher"
+                }
+              }
+              Write-Host "Verified valid timestamped Authenticode signatures on $($auditTargets.Count) packaged binaries ($publisher)."
+            }
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $smokeDir
           } finally {
             Remove-Item -Force -ErrorAction SilentlyContinue $pfxPath
           }
@@ -571,6 +650,24 @@ jobs:
           cp rpmbuild/RPMS/*/*.rpm out/
 
           tar --zstd -cf "out/Sciget-${TARGET_KEY}.tar.zst" -C dist-linux .
+      - name: Smoke-test packaged Linux .tar.zst artifact
+        env:
+          VERSION: ${{ needs.resolve-metadata.outputs.version }}
+          IS_PRERELEASE: ${{ needs.resolve-metadata.outputs.is_prerelease }}
+          TARGET_KEY: ${{ matrix.target_key }}
+        run: |
+          set -euo pipefail
+          CHANNEL="stable"
+          if [ "$IS_PRERELEASE" = "true" ]; then CHANNEL="beta"; fi
+          EXPECTED_BANNER="sciget-app-v2 ${VERSION} (${CHANNEL})"
+          SMOKE_DIR="$RUNNER_TEMP/sciget-linux-smoke"
+          rm -rf "$SMOKE_DIR" && mkdir -p "$SMOKE_DIR"
+          tar --zstd -xf "out/Sciget-${TARGET_KEY}.tar.zst" -C "$SMOKE_DIR"
+          ACTUAL_BANNER="$("$SMOKE_DIR/sciget-app-v2" --version)"
+          test "$ACTUAL_BANNER" = "$EXPECTED_BANNER"
+          "$SMOKE_DIR/sciget-app-v2" --scene catalog --snap "$RUNNER_TEMP/linux-catalog.png" --settle
+          test -s "$RUNNER_TEMP/linux-catalog.png"
+          "$SMOKE_DIR/NeurodeskAppX" --help 2>&1 | grep -F "Usage of NeurodeskAppX"
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.target_key }}
@@ -639,6 +736,7 @@ jobs:
           cargo run -p xtask -- sign-manifest \
             --version "$VERSION" \
             --sequence "$SEQUENCE" \
+            --require-targets "darwin-aarch64,darwin-x86_64,windows-x86_64,linux-x86_64,linux-aarch64" \
             --out release-bundle/latest.json \
             "${EXTRA_ARGS[@]}" \
             "${TARGET_ARGS[@]}"
@@ -669,6 +767,9 @@ jobs:
     if: needs.resolve-metadata.outputs.is_tag == 'true'
     runs-on: ubuntu-latest
     environment: release
+    concurrency:
+      group: release-publish-feed
+      cancel-in-progress: false
     timeout-minutes: 15
     permissions:
       contents: write
@@ -682,6 +783,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           VERSION: ${{ needs.resolve-metadata.outputs.version }}
+          SEQUENCE: ${{ needs.resolve-metadata.outputs.sequence }}
           IS_PRERELEASE: ${{ needs.resolve-metadata.outputs.is_prerelease }}
         run: |
           set -euo pipefail
@@ -689,6 +791,36 @@ jobs:
           PRERELEASE_FLAG=()
           if [ "$IS_PRERELEASE" = "true" ]; then
             PRERELEASE_FLAG=(--prerelease)
+          fi
+
+          # Guard rolling `update-feed` against sequence regression or equivocation (re-running a
+          # tag with a new binary digest at the same sequence would fail clients that already saw it).
+          # Fail closed on API/network/permission/asset errors; allow bootstrap ONLY on HTTP 404.
+          FEED_STATUS="$(curl -sS -o /tmp/update-feed-meta.json -w '%{http_code}' \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${REPO}/releases/tags/update-feed")"
+          if [ "$FEED_STATUS" = "200" ]; then
+            FEED_EXISTS="true"
+            rm -f /tmp/prev-latest.json
+            gh release download update-feed --repo "$REPO" --pattern latest.json --output /tmp/prev-latest.json
+            python3 - /tmp/prev-latest.json release-bundle/latest.json <<'PY'
+          import json, sys
+          prev = json.load(open(sys.argv[1]))
+          curr = json.load(open(sys.argv[2]))
+          pseq, cseq = int(prev["sequence"]), int(curr["sequence"])
+          if cseq < pseq:
+              sys.exit(f"Refusing to regress update-feed sequence from {pseq} to {cseq}")
+          if cseq == pseq and prev != curr:
+              sys.exit(f"Refusing to publish different manifest content at existing sequence {cseq}")
+          PY
+          elif [ "$FEED_STATUS" = "404" ]; then
+            FEED_EXISTS="false"
+            echo "No existing update-feed release (HTTP 404); bootstrapping initial signed feed."
+          else
+            echo "::error::Failed to query existing update-feed release (HTTP ${FEED_STATUS}); refusing to fail open."
+            cat /tmp/update-feed-meta.json || true
+            exit 1
           fi
 
           gh release create "$TAG" release-bundle/* \
@@ -699,7 +831,7 @@ jobs:
             "${PRERELEASE_FLAG[@]}"
 
           # Maintain rolling `update-feed` release so `latest.json` resolves even for prereleases.
-          if gh release view update-feed --repo "$REPO" >/dev/null 2>&1; then
+          if [ "$FEED_EXISTS" = "true" ]; then
             gh release upload update-feed release-bundle/latest.json release-bundle/SHA256SUMS.txt \
               --repo "$REPO" --clobber
           else

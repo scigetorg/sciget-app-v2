@@ -9,10 +9,11 @@ use rune::prefs::Prefs;
 use rune::{AppHandle, ColorScheme, QuitCleanup, TextEdit, Tx};
 use sciget_adapters::{
     BUNDLED_DOMAINS_JSON, BuiltinVmDiagnostics, CatalogSource, CatalogStore,
-    PersistedUpdateSequence, TelemetryEvent, UPDATE_CHANNEL, build_telemetry_event,
-    configured_update_pubkeys, default_ndappx_cache_dir, import_legacy_electron_settings,
-    load_bundled_catalog, resolve_ndappx_executable,
+    PersistedUpdateSequence, RotatingLogWriter, TelemetryEvent, UPDATE_CHANNEL,
+    build_telemetry_event, default_logs_dir, default_ndappx_cache_dir,
+    import_legacy_electron_settings, load_bundled_catalog, resolve_ndappx_executable,
 };
+pub use sciget_adapters::redact_secrets;
 use sciget_core::catalog::is_valid_tag;
 use sciget_core::{
     ArtifactProgress, AttemptId, Availability, BackendCapabilities, BackendKind, BlockCode,
@@ -40,36 +41,157 @@ const PREFS_SETTINGS_KEY: &str = "settings_v1";
 const PREFS_TELEMETRY_ID_KEY: &str = "anon_telemetry_id";
 const PREFS_UPDATE_SEQ_KEY: &str = "update_sequence_v1";
 
+/// Cryptographically verified update offer retained independently of transient check status so
+/// an offline background re-check can never wipe a known available or downloaded release.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedUpdateOffer {
+    pub version: String,
+    /// Trusted GitHub release page URL derived strictly from the signed version.
+    pub release_page_url: String,
+    /// Pinned HTTPS release archive URL verified against `v{version}`.
+    pub download_url: String,
+    /// Lowercase SHA-256 hex digest covered by the Ed25519 manifest signature.
+    pub sha256_hex: String,
+    /// Exact archive byte length covered by the Ed25519 manifest signature.
+    pub size: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub enum UpdateUiStatus {
+pub enum UpdateCheckPhase {
     #[default]
     Idle,
     Checking,
     UpToDate {
         detail: String,
     },
-    Available {
-        version: String,
-        /// Trusted GitHub release page URL derived from the signed version.
-        url: String,
-        /// Pinned HTTPS release archive URL verified against `v{version}`.
-        download_url: String,
-        /// Lowercase SHA-256 hex digest covered by the Ed25519 manifest signature.
-        sha256_hex: String,
-        /// Exact archive byte length covered by the Ed25519 manifest signature.
-        size: u64,
-    },
+    Error(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum UpdateDownloadPhase {
+    #[default]
+    Idle,
     Downloading {
         version: String,
+        downloaded_bytes: u64,
+        total_bytes: u64,
     },
     Downloaded {
         version: String,
-        /// Local filesystem path where the SHA-256 verified archive was saved.
+        /// Private local path where the SHA-256 verified archive was saved.
         path: String,
         /// Trusted GitHub release page URL derived from the signed version.
-        url: String,
+        release_page_url: String,
     },
-    Error(String),
+    Error {
+        version: String,
+        message: String,
+    },
+}
+
+/// Decoupled update state: transient check activity cannot overwrite a verified offer or staged
+/// download, and check/download requests track separate request IDs.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct UpdateState {
+    pub check: UpdateCheckPhase,
+    pub offer: Option<VerifiedUpdateOffer>,
+    pub download: UpdateDownloadPhase,
+}
+
+impl UpdateState {
+    pub fn is_checking(&self) -> bool {
+        matches!(self.check, UpdateCheckPhase::Checking)
+    }
+
+    pub fn is_downloading(&self) -> bool {
+        matches!(self.download, UpdateDownloadPhase::Downloading { .. })
+    }
+
+    /// Returns a compact label for the main top-bar update pill when an update is offered,
+    /// downloading, or verified on disk.
+    pub fn top_bar_badge_label(&self) -> Option<String> {
+        match &self.download {
+            UpdateDownloadPhase::Downloading {
+                downloaded_bytes,
+                total_bytes,
+                ..
+            } => {
+                let pct = if *total_bytes > 0 {
+                    ((*downloaded_bytes as f64 / *total_bytes as f64) * 100.0)
+                        .clamp(0.0, 100.0)
+                        .round() as u32
+                } else {
+                    0
+                };
+                Some(format!("Updating {pct}%"))
+            }
+            UpdateDownloadPhase::Downloaded { version, .. } => {
+                Some(format!("Update v{version} Ready"))
+            }
+            UpdateDownloadPhase::Idle | UpdateDownloadPhase::Error { .. } => self
+                .offer
+                .as_ref()
+                .map(|o| format!("Update v{}", o.version)),
+        }
+    }
+
+    /// Returns `true` iff `self.offer` still matches the exact verified `(version, sha256_hex, size)`
+    /// of a download request (preventing a superseded download from hiding a newer offer).
+    pub fn matches_offer(&self, expected: &VerifiedUpdateOffer) -> bool {
+        self.offer.as_ref().is_some_and(|cur| {
+            cur.version == expected.version
+                && cur.sha256_hex == expected.sha256_hex
+                && cur.size == expected.size
+        })
+    }
+
+    /// Applies a verified `UpToDate` check outcome, retiring any stale offer/download.
+    pub fn apply_up_to_date(&mut self, detail: String) {
+        self.offer = None;
+        self.download = UpdateDownloadPhase::Idle;
+        self.check = UpdateCheckPhase::UpToDate { detail };
+    }
+
+    /// Applies a newly verified `Available` offer, preserving a matching verified download for the
+    /// exact same artifact identity and retiring any stale download for a different version/digest.
+    pub fn apply_offer(&mut self, offer: VerifiedUpdateOffer) {
+        let same_artifact = self.matches_offer(&offer);
+        if !same_artifact {
+            self.download = UpdateDownloadPhase::Idle;
+        }
+        self.offer = Some(offer);
+        self.check = UpdateCheckPhase::Idle;
+    }
+
+    /// Applies a verified download completion only if `self.offer` still matches the exact signed
+    /// artifact identity `(version, sha256_hex, size)` that was downloaded.
+    pub fn apply_download_complete(
+        &mut self,
+        expected: &VerifiedUpdateOffer,
+        saved_path: String,
+    ) -> bool {
+        if !self.matches_offer(expected) {
+            return false;
+        }
+        self.download = UpdateDownloadPhase::Downloaded {
+            version: expected.version.clone(),
+            path: saved_path,
+            release_page_url: expected.release_page_url.clone(),
+        };
+        true
+    }
+
+    /// If a previously verified download file was deleted by the user or an OS cache cleaner,
+    /// fall back cleanly so the user can re-download.
+    pub fn reconcile_downloaded_file_exists(&mut self) -> bool {
+        if let UpdateDownloadPhase::Downloaded { path, .. } = &self.download
+            && !Path::new(path).is_file()
+        {
+            self.download = UpdateDownloadPhase::Idle;
+            return true;
+        }
+        false
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,9 +270,13 @@ pub struct AppState {
     pub glass_host: GlassHost,
     pub tray_host: TrayHost,
     pub tray_notified: bool,
-    pub update_status: UpdateUiStatus,
+    pub running_under_rosetta: bool,
+    pub update: UpdateState,
     pub update_sequence: Option<PersistedUpdateSequence>,
     pub update_check_req_id: u64,
+    pub update_download_req_id: u64,
+    pub log_writer: Option<RotatingLogWriter>,
+    pub last_failure_snapshot: Option<String>,
     pub runner: Option<Arc<EffectRunner>>,
     pub app_handle: Option<AppHandle<AppState>>,
     pub pending_quit_cleanup: Rc<RefCell<Option<QuitCleanup>>>,
@@ -202,9 +328,13 @@ impl AppState {
             glass_host: GlassHost::default(),
             tray_host: TrayHost::default(),
             tray_notified: false,
-            update_status: UpdateUiStatus::Idle,
+            running_under_rosetta: false,
+            update: UpdateState::default(),
             update_sequence: None,
             update_check_req_id: 0,
+            update_download_req_id: 0,
+            log_writer: None,
+            last_failure_snapshot: None,
             runner: None,
             app_handle: None,
             pending_quit_cleanup: Rc::new(RefCell::new(None)),
@@ -252,50 +382,83 @@ impl AppState {
         if needs_refresh && let Some(ref handle) = self.app_handle {
             refresh_catalog_async(handle.clone(), store, app_semver(), loaded.catalog);
         }
+        // Scheduled startup + periodic update checks are driven off-UI by `start_update_poller`
+        // after a 15 s warm-up delay so early launch network/VPN latency doesn't cause noise.
+    }
 
-        if self.settings.auto_check_updates && !configured_update_pubkeys().is_empty() {
-            self.trigger_update_check();
-        }
+    pub fn attach_log_writer(&mut self, writer: Option<RotatingLogWriter>) {
+        self.log_writer = writer;
     }
 
     pub fn save_settings(&self) {
-        if let Ok(raw) = serde_json::to_string(&self.settings) {
-            let _ = self.prefs.borrow_mut().set(PREFS_SETTINGS_KEY, &raw);
+        if let Ok(raw) = serde_json::to_string(&self.settings)
+            && let Err(err) = self.prefs.borrow_mut().set(PREFS_SETTINGS_KEY, &raw)
+        {
+            log::warn!("Failed to persist settings: {err}");
         }
     }
 
     /// Persists the monotonic update sequence for `UPDATE_CHANNEL`, never allowing rollback to a
     /// lower sequence number even if overlapping checks race.
-    pub fn save_update_sequence(&mut self, seq: PersistedUpdateSequence) {
+    ///
+    /// Always retains the highest verified sequence in memory so a persistence failure can never
+    /// allow a subsequent check in this process to accept an older sequence. Returns `Err` if
+    /// durable persistence fails so callers fail closed on unpersisted anti-rollback state.
+    pub fn save_update_sequence(&mut self, seq: PersistedUpdateSequence) -> Result<(), String> {
         if seq.channel != UPDATE_CHANNEL {
-            return;
+            return Err(format!(
+                "refusing to persist sequence for unexpected channel '{}'",
+                seq.channel
+            ));
         }
         if let Some(ref cur) = self.update_sequence
             && cur.channel == seq.channel
             && seq.last_sequence < cur.last_sequence
         {
-            return;
+            return Err(format!(
+                "refusing to regress sequence {} below {}",
+                seq.last_sequence, cur.last_sequence
+            ));
         }
-        if let Ok(raw) = serde_json::to_string(&seq) {
-            let _ = self.prefs.borrow_mut().set(PREFS_UPDATE_SEQ_KEY, &raw);
-        }
+        let raw = serde_json::to_string(&seq)
+            .map_err(|e| format!("failed to encode update sequence: {e}"))?;
+        // Advance the in-memory watermark immediately so even if durable storage is unavailable or
+        // fails, this process never regresses below an already-verified sequence.
         self.update_sequence = Some(seq);
+        let (is_persistent, persist_res, saved_ok) = {
+            let mut prefs = self.prefs.borrow_mut();
+            let before_persistent = prefs.is_persistent();
+            let res = prefs.set(PREFS_UPDATE_SEQ_KEY, &raw);
+            let after_persistent = prefs.is_persistent();
+            let ok = prefs.last_save_ok();
+            (before_persistent && after_persistent, res, ok)
+        };
+        if let Err(err) = persist_res {
+            let msg = format!("failed to persist update sequence state: {err}");
+            log::error!("{msg}");
+            self.push_log(format!("Warning: {msg}"));
+            return Err(msg);
+        }
+        if !is_persistent || !saved_ok {
+            let msg = "durable update sequence storage unavailable (memory-only prefs)".to_owned();
+            log::error!("{msg}");
+            self.push_log(format!("Warning: {msg}"));
+            return Err(msg);
+        }
+        Ok(())
     }
 
     pub fn trigger_update_check(&mut self) {
-        if matches!(
-            self.update_status,
-            UpdateUiStatus::Checking | UpdateUiStatus::Downloading { .. }
-        ) {
+        if self.update.is_checking() {
             return;
         }
         if let Some(ref handle) = self.app_handle {
             self.update_check_req_id = self.update_check_req_id.wrapping_add(1);
             let req_id = self.update_check_req_id;
-            self.update_status = UpdateUiStatus::Checking;
-            check_for_updates_async(handle.clone(), req_id, self.update_sequence.clone());
+            self.update.check = UpdateCheckPhase::Checking;
+            check_for_updates_async(handle.clone(), req_id, self.update_sequence.clone(), None);
         } else {
-            self.update_status = UpdateUiStatus::UpToDate {
+            self.update.check = UpdateCheckPhase::UpToDate {
                 detail: format!(
                     "v{} (update verification requires a live signed release build)",
                     env!("CARGO_PKG_VERSION")
@@ -305,40 +468,32 @@ impl AppState {
     }
 
     pub fn trigger_update_download(&mut self) {
-        if self.session.is_active() {
+        if self.update.is_downloading() {
             return;
         }
-        let UpdateUiStatus::Available {
-            version,
-            url,
-            download_url,
-            sha256_hex,
-            size,
-        } = self.update_status.clone()
-        else {
+        let Some(offer) = self.update.offer.clone() else {
             return;
         };
 
         if let Some(handle) = self.app_handle.clone() {
-            self.update_check_req_id = self.update_check_req_id.wrapping_add(1);
-            let req_id = self.update_check_req_id;
-            self.update_status = UpdateUiStatus::Downloading {
-                version: version.clone(),
+            self.update_download_req_id = self.update_download_req_id.wrapping_add(1);
+            let req_id = self.update_download_req_id;
+            self.update.download = UpdateDownloadPhase::Downloading {
+                version: offer.version.clone(),
+                downloaded_bytes: 0,
+                total_bytes: offer.size,
             };
             self.push_log(format!(
-                "Downloading & verifying SHA-256 for signed update v{version}..."
+                "Downloading & verifying SHA-256 for signed update v{}...",
+                offer.version
             ));
-            download_verified_update_async(
-                handle,
-                req_id,
-                version,
-                url,
-                download_url,
-                sha256_hex,
-                size,
-            );
+            download_verified_update_async(handle, req_id, offer);
         } else {
-            self.update_status = UpdateUiStatus::Downloading { version };
+            self.update.download = UpdateDownloadPhase::Downloading {
+                version: offer.version,
+                downloaded_bytes: 0,
+                total_bytes: offer.size,
+            };
         }
     }
 
@@ -370,10 +525,21 @@ impl AppState {
     }
 
     pub fn push_log(&mut self, line: impl Into<String>) {
+        let scrubbed = redact_secrets(&line.into());
         if self.log_lines.len() >= MAX_LOG_LINES {
             self.log_lines.remove(0);
         }
-        self.log_lines.push(line.into());
+        if let Some(ref writer) = self.log_writer {
+            writer.write_line(&scrubbed);
+        }
+        self.log_lines.push(scrubbed);
+    }
+
+    pub fn logs_dir(&self) -> std::path::PathBuf {
+        self.log_writer
+            .as_ref()
+            .map(|w| w.logs_dir().to_path_buf())
+            .unwrap_or_else(default_logs_dir)
     }
 
     pub fn filtered_entries(&self) -> Vec<&CatalogEntry> {
@@ -532,8 +698,38 @@ impl AppState {
     }
 
     pub fn dispatch_with_tx(&mut self, event: Event, tx: &mut Tx) -> Vec<Effect> {
+        let was_failed = matches!(self.session, Session::Failed { .. });
         let effects = step(&mut self.session, event);
         self.tray_host.sync_session(&self.session);
+        // Only write a failure snapshot when the reducer actually transitions into `Session::Failed`
+        // (ignoring stale/stopping errors and capturing terminal shutdown timeouts), and offload
+        // disk I/O onto the bounded background log writer thread so the UI never blocks.
+        if !was_failed
+            && let Session::Failed { spec, error, .. } = &self.session
+            && let Some(ref writer) = self.log_writer
+        {
+            let diag = self.backend_diagnostics();
+            let app_title = spec.app_title.clone();
+            let summary = format!("[{}] {}", error.code, error.message);
+            let app_logs = self.log_lines.clone();
+            let on_written = self.app_handle.clone().map(|handle| {
+                Box::new(move |path: std::path::PathBuf| {
+                    let path_str = path.display().to_string();
+                    handle.update(move |state, _| {
+                        state.last_failure_snapshot = Some(path_str.clone());
+                        state.push_log(format!("Saved redacted failure snapshot to {path_str}"));
+                    });
+                }) as Box<dyn FnOnce(std::path::PathBuf) + Send>
+            });
+            writer.write_failure_snapshot_async(
+                app_title,
+                summary,
+                app_logs,
+                diag.stderr_tail,
+                diag.log_file_path,
+                on_written,
+            );
+        }
         self.execute_effects(&effects, tx);
         effects
     }
@@ -599,6 +795,9 @@ impl AppState {
                 Effect::FinishAppQuit => {
                     self.jupyter_host.close();
                     self.glass_host.close();
+                    if let Some(writer) = self.log_writer.take() {
+                        writer.shutdown();
+                    }
                     if let Some(cleanup) = self.pending_quit_cleanup.borrow_mut().take() {
                         cleanup.finish();
                     }
@@ -817,6 +1016,7 @@ impl AppState {
         let (gw, gh) = self.glass_host.surface_size();
         let mut lines = vec![
             format!("Sciget App v2 {}", env!("CARGO_PKG_VERSION")),
+            format!("App logs dir: {}", self.logs_dir().display()),
             format!("Default backend: {}", self.settings.default_backend.label()),
             format!(
                 "Resources: {} CPUs, {} MiB RAM, GPU {:?}",
@@ -848,6 +1048,9 @@ impl AppState {
                     .unwrap_or_else(|| "none".into())
             ),
         ];
+        if let Some(ref snap) = self.last_failure_snapshot {
+            lines.push(format!("Last failure snapshot: {snap}"));
+        }
 
         if let Session::Running { spec, running, .. } = &self.session {
             lines.push(format!("Active app: {} ({})", spec.app_title, spec.image));
@@ -878,76 +1081,6 @@ impl AppState {
 
 pub fn app_semver() -> Version {
     Version::new(2, 2, 0)
-}
-
-/// Scrubs `token=<...>`, `Bearer <...>`, and 64-char hex secrets from diagnostic lines so
-/// neither session logs nor raw sidecar stderr can leak credentials when copied.
-pub fn redact_secrets(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while !rest.is_empty() {
-        let lower = rest.to_ascii_lowercase();
-        let next_tok = lower.find("token=");
-        let next_bearer = lower.find("bearer ");
-        match (next_tok, next_bearer) {
-            (Some(ti), Some(bi)) if bi < ti => {
-                out.push_str(&rest[..bi]);
-                out.push_str("Bearer [REDACTED]");
-                let after = &rest[bi + 7..];
-                let end = after
-                    .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';'))
-                    .unwrap_or(after.len());
-                rest = &after[end..];
-            }
-            (Some(ti), _) => {
-                out.push_str(&rest[..ti]);
-                out.push_str("token=[REDACTED]");
-                let after = &rest[ti + 6..];
-                let end = after
-                    .find(|c: char| {
-                        c.is_whitespace() || matches!(c, '&' | '#' | '"' | '\'' | ',' | ';')
-                    })
-                    .unwrap_or(after.len());
-                rest = &after[end..];
-            }
-            (None, Some(bi)) => {
-                out.push_str(&rest[..bi]);
-                out.push_str("Bearer [REDACTED]");
-                let after = &rest[bi + 7..];
-                let end = after
-                    .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';'))
-                    .unwrap_or(after.len());
-                rest = &after[end..];
-            }
-            (None, None) => {
-                out.push_str(rest);
-                break;
-            }
-        }
-    }
-
-    // Also scrub standalone 64-hex-character Jupyter tokens.
-    let mut scrubbed = String::with_capacity(out.len());
-    let bytes = out.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i].is_ascii_hexdigit() {
-            let start = i;
-            while i < bytes.len() && bytes[i].is_ascii_hexdigit() {
-                i += 1;
-            }
-            if i - start == 64 {
-                scrubbed.push_str("[REDACTED_HEX_TOKEN]");
-            } else {
-                scrubbed.push_str(&out[start..i]);
-            }
-        } else {
-            let ch = out[i..].chars().next().unwrap();
-            scrubbed.push(ch);
-            i += ch.len_utf8();
-        }
-    }
-    scrubbed
 }
 
 pub fn sample_spec(backend: BackendKind) -> LaunchSpec {
@@ -1008,6 +1141,20 @@ pub const SCENES: &[SceneEntry] = &[
     ("catalog", |_| {}),
     ("catalog-offline", |s| {
         s.offline_banner = Some("Offline — showing bundled catalog snapshot".into());
+    }),
+    ("catalog-rosetta", |s| {
+        s.running_under_rosetta = true;
+    }),
+    ("catalog-update-available", |s| {
+        s.update.offer = Some(VerifiedUpdateOffer {
+            version: "0.2.0".into(),
+            release_page_url: "https://github.com/scigetorg/sciget-app-v2/releases/tag/v0.2.0"
+                .into(),
+            download_url: "https://github.com/scigetorg/sciget-app-v2/releases/download/v0.2.0/Sciget-linux-x86_64.tar.zst"
+                .into(),
+            sha256_hex: "0".repeat(64),
+            size: 54_000_000,
+        });
     }),
     ("engine-picker", |s| {
         s.overlay = Overlay::EnginePicker;
@@ -1141,35 +1288,59 @@ pub const SCENES: &[SceneEntry] = &[
     }),
     ("settings-updates-checking", |s| {
         s.overlay = Overlay::Settings(SettingsTab::Updates);
-        s.update_status = UpdateUiStatus::Checking;
+        s.update.check = UpdateCheckPhase::Checking;
     }),
     ("settings-updates-available", |s| {
         s.overlay = Overlay::Settings(SettingsTab::Updates);
-        s.update_status = UpdateUiStatus::Available {
+        s.update.offer = Some(VerifiedUpdateOffer {
             version: "0.2.0".into(),
-            url: "https://github.com/scigetorg/sciget-app-v2/releases/tag/v0.2.0".into(),
-            download_url: "https://github.com/scigetorg/sciget-app-v2/releases/download/v0.2.0/Sciget-linux-x86_64.tar.zst".into(),
+            release_page_url: "https://github.com/scigetorg/sciget-app-v2/releases/tag/v0.2.0"
+                .into(),
+            download_url: "https://github.com/scigetorg/sciget-app-v2/releases/download/v0.2.0/Sciget-linux-x86_64.tar.zst"
+                .into(),
             sha256_hex: "0".repeat(64),
             size: 54_000_000,
-        };
+        });
     }),
     ("settings-updates-downloading", |s| {
         s.overlay = Overlay::Settings(SettingsTab::Updates);
-        s.update_status = UpdateUiStatus::Downloading {
+        s.update.offer = Some(VerifiedUpdateOffer {
             version: "0.2.0".into(),
+            release_page_url: "https://github.com/scigetorg/sciget-app-v2/releases/tag/v0.2.0"
+                .into(),
+            download_url: "https://github.com/scigetorg/sciget-app-v2/releases/download/v0.2.0/Sciget-linux-x86_64.tar.zst"
+                .into(),
+            sha256_hex: "0".repeat(64),
+            size: 54_000_000,
+        });
+        s.update.download = UpdateDownloadPhase::Downloading {
+            version: "0.2.0".into(),
+            downloaded_bytes: 24_300_000,
+            total_bytes: 54_000_000,
         };
     }),
     ("settings-updates-downloaded", |s| {
         s.overlay = Overlay::Settings(SettingsTab::Updates);
-        s.update_status = UpdateUiStatus::Downloaded {
+        s.update.offer = Some(VerifiedUpdateOffer {
             version: "0.2.0".into(),
-            path: "/Users/researcher/Downloads/ScigetUpdates/Sciget-darwin-aarch64.tar.zst".into(),
-            url: "https://github.com/scigetorg/sciget-app-v2/releases/tag/v0.2.0".into(),
+            release_page_url: "https://github.com/scigetorg/sciget-app-v2/releases/tag/v0.2.0"
+                .into(),
+            download_url: "https://github.com/scigetorg/sciget-app-v2/releases/download/v0.2.0/Sciget-darwin-aarch64.tar.zst"
+                .into(),
+            sha256_hex: "0".repeat(64),
+            size: 54_000_000,
+        });
+        s.update.download = UpdateDownloadPhase::Downloaded {
+            version: "0.2.0".into(),
+            path: "/Users/researcher/Library/Application Support/org.sciget.desktop/updates/Sciget-darwin-aarch64.tar.zst"
+                .into(),
+            release_page_url: "https://github.com/scigetorg/sciget-app-v2/releases/tag/v0.2.0"
+                .into(),
         };
     }),
     ("settings-updates-error", |s| {
         s.overlay = Overlay::Settings(SettingsTab::Updates);
-        s.update_status = UpdateUiStatus::Error("Offline — unable to reach release feed".into());
+        s.update.check = UpdateCheckPhase::Error("Offline — unable to reach release feed".into());
     }),
     ("settings-advanced", |s| {
         s.overlay = Overlay::Settings(SettingsTab::Advanced);

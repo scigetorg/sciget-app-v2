@@ -4,6 +4,7 @@ pub mod builtin_vm;
 pub mod catalog_store;
 pub mod container;
 pub mod legacy_import;
+pub mod logging;
 pub mod nfs;
 pub mod prefs;
 pub mod releases;
@@ -22,6 +23,11 @@ pub use container::{
     start_container, stop_owned_container, wait_for_jupyter_ready,
 };
 pub use legacy_import::{ImportSummary, import_legacy_electron_settings};
+pub use logging::{
+    DEFAULT_LOG_MAX_BYTES, DEFAULT_LOG_MAX_FILES, MAX_FAILURE_SNAPSHOTS, RotatingLogWriter,
+    default_app_data_dir, default_logs_dir, private_app_data_dir, private_logs_dir, redact_secrets,
+    write_failure_snapshot,
+};
 pub use nfs::{MountEntry, detect_nfs_on_linux, find_mount_for_path, is_nfs_mount, parse_proc_mounts};
 pub use prefs::{
     default_settings_path, load_settings, load_settings_from, save_settings, save_settings_to,
@@ -29,12 +35,13 @@ pub use prefs::{
 pub use releases::{fetch_release_tags, parse_release_tags};
 pub use telemetry::{TelemetryEvent, build_telemetry_event};
 pub use updater::{
-    DEFAULT_UPDATE_FEED_URL, MAX_UPDATE_ARCHIVE_BYTES, PersistedUpdateSequence,
+    DEFAULT_UPDATE_FEED_URL, LinuxInstallKind, MAX_UPDATE_ARCHIVE_BYTES, PersistedUpdateSequence,
     RELEASE_DOWNLOAD_BASE_URL, RELEASE_TAG_BASE_URL, UPDATE_APP_ID, UPDATE_ARTIFACT_ID,
-    UPDATE_CHANNEL, UpdateCheckError, UpdateCheckOutcome, check_for_updates,
+    UPDATE_CHANNEL, UpdateCheckError, UpdateCheckOutcome, build_channel_label, check_for_updates,
     configured_update_feed_url, configured_update_pubkeys, current_target_key,
-    default_update_download_dir, download_and_verify_update, is_system_packaged_linux,
-    verify_signed_manifest,
+    default_update_download_dir, detect_macos_rosetta, download_and_verify_update,
+    download_and_verify_update_with_progress, format_version_banner, is_system_packaged_linux,
+    linux_install_kind_for_exe, private_update_download_dir, verify_signed_manifest,
 };
 
 use sciget_core::{Catalog, CatalogError};

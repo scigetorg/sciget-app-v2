@@ -13,7 +13,7 @@
 //!   never surfaced to the UI.
 
 use std::collections::BTreeMap;
-use std::fs::{self, File};
+use std::fs;
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -85,16 +85,83 @@ pub fn configured_update_feed_url() -> String {
     DEFAULT_UPDATE_FEED_URL.to_owned()
 }
 
-/// Returns `true` when running from a system-managed Linux package (`/usr/bin/sciget-app-v2`),
-/// where updates should be applied via `apt` / `dnf` rather than direct binary download.
+/// Returns the build-channel label (`"beta"` for SemVer prereleases, `"stable"` otherwise)
+/// matching `rune-update`'s channel-qualified `--version` banner contract.
+///
+/// Note: During the M4 single-feed prerelease bridge, the signed manifest feed still uses
+/// [`UPDATE_CHANNEL`] (`"stable"`) so existing `0.1.0-alpha.*` clients continue receiving updates
+/// seamlessly until separate `stable` / `beta` feeds are cut over together.
+pub fn build_channel_label(version: &str) -> &'static str {
+    if version.contains('-') {
+        "beta"
+    } else {
+        "stable"
+    }
+}
+
+/// Formats the canonical `rune-update`-compatible version banner:
+/// `sciget-app-v2 <version> (<channel>)`.
+pub fn format_version_banner(version: &str) -> String {
+    format!("{UPDATE_APP_ID} {version} ({})", build_channel_label(version))
+}
+
+/// Installation ownership classification for Linux builds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinuxInstallKind {
+    /// Installed via system package manager (`.deb` / `.rpm` under `/usr/bin` or `/opt`).
+    SystemPackage,
+    /// Installed in a read-only directory where in-place updates cannot write.
+    ReadOnlyDir,
+    /// User-writable directory (portable tarball / user install).
+    UserWritable,
+}
+
+/// Classifies a Linux executable path without using `unsafe`.
+pub fn linux_install_kind_for_exe(exe: &Path) -> LinuxInstallKind {
+    if exe == Path::new("/usr/bin/sciget-app-v2")
+        || exe.starts_with("/usr/bin/")
+        || exe.starts_with("/usr/local/bin/")
+        || exe.starts_with("/opt/")
+    {
+        return LinuxInstallKind::SystemPackage;
+    }
+    if let Some(parent) = exe.parent()
+        && let Ok(meta) = fs::metadata(parent)
+        && meta.permissions().readonly()
+    {
+        return LinuxInstallKind::ReadOnlyDir;
+    }
+    LinuxInstallKind::UserWritable
+}
+
+/// Returns `true` when running from a system-managed Linux package (`/usr/bin/sciget-app-v2`,
+/// `/usr/local/bin/...`, `/opt/...`), where updates should be applied via `apt` / `dnf`.
 pub fn is_system_packaged_linux() -> bool {
     #[cfg(target_os = "linux")]
     {
         std::env::current_exe()
             .ok()
-            .is_some_and(|p| p == std::path::Path::new("/usr/bin/sciget-app-v2"))
+            .is_some_and(|p| linux_install_kind_for_exe(&p) == LinuxInstallKind::SystemPackage)
     }
     #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Returns `true` when running the Intel (`x86_64`) macOS build under Rosetta 2 on Apple Silicon.
+/// Safe off-UI check (no `unsafe_code`): invokes `sysctl -in sysctl.proc_translated`.
+pub fn detect_macos_rosetta() -> bool {
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    {
+        std::process::Command::new("/usr/sbin/sysctl")
+            .args(["-in", "sysctl.proc_translated"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .is_some_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "1")
+    }
+    #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
     {
         false
     }
@@ -435,23 +502,21 @@ fn validate_download_target(
     Ok((filename, false))
 }
 
-/// Default local directory where verified update archives are saved.
+/// Default private per-user directory where verified update archives are staged.
 pub fn default_update_download_dir() -> PathBuf {
-    #[cfg(target_os = "windows")]
-    if let Ok(home) = std::env::var("USERPROFILE")
-        && !home.trim().is_empty()
-    {
-        return PathBuf::from(home).join("Downloads").join("ScigetUpdates");
-    }
+    crate::logging::default_app_data_dir().join("updates")
+}
 
-    #[cfg(not(target_os = "windows"))]
-    if let Ok(home) = std::env::var("HOME")
-        && !home.trim().is_empty()
-    {
-        return PathBuf::from(home).join("Downloads").join("ScigetUpdates");
-    }
-
-    std::env::temp_dir().join("sciget-updates")
+/// Returns the private per-user update staging directory, failing closed when no private user
+/// data directory is configured instead of falling back to a shared temp path.
+pub fn private_update_download_dir() -> Result<PathBuf, UpdateCheckError> {
+    crate::logging::private_app_data_dir()
+        .map(|d| d.join("updates"))
+        .ok_or_else(|| {
+            UpdateCheckError::Io(
+                "private user data directory unavailable for update staging".into(),
+            )
+        })
 }
 
 struct PartFileGuard {
@@ -487,6 +552,26 @@ pub fn download_and_verify_update(
     expected_size: u64,
     dest_dir: &Path,
 ) -> Result<PathBuf, UpdateCheckError> {
+    download_and_verify_update_with_progress(
+        download_url,
+        signed_version,
+        expected_sha256_hex,
+        expected_size,
+        dest_dir,
+        |_, _| {},
+    )
+}
+
+/// Same as [`download_and_verify_update`], invoking `on_progress(downloaded_bytes, total_bytes)`
+/// at throttled ≥5% progress milestones and on completion.
+pub fn download_and_verify_update_with_progress(
+    download_url: &str,
+    signed_version: &str,
+    expected_sha256_hex: &str,
+    expected_size: u64,
+    dest_dir: &Path,
+    mut on_progress: impl FnMut(u64, u64),
+) -> Result<PathBuf, UpdateCheckError> {
     if expected_size == 0 || expected_size > MAX_UPDATE_ARCHIVE_BYTES {
         return Err(UpdateCheckError::Verification(format!(
             "unexpected update archive size {expected_size} bytes"
@@ -497,9 +582,15 @@ pub fn download_and_verify_update(
     let expected_hex = expected_checksum.to_hex();
 
     let (filename, is_loopback_http) = validate_download_target(download_url, signed_version)?;
-    fs::create_dir_all(dest_dir).map_err(|e| UpdateCheckError::Io(e.to_string()))?;
+    ensure_private_update_dir(dest_dir)?;
 
-    let part_path = dest_dir.join(format!("{filename}.{}.part", Uuid::new_v4()));
+    // Isolate each verified archive inside an immutable `(version, sha256_prefix)` subdirectory
+    // so an out-of-order superseded download can never overwrite a newer verified archive.
+    let artifact_subdir_name = immutable_artifact_dir_name(signed_version, &expected_hex);
+    let artifact_dir = dest_dir.join(artifact_subdir_name);
+    ensure_private_update_dir(&artifact_dir)?;
+
+    let part_path = artifact_dir.join(format!("{filename}.{}.part", Uuid::new_v4()));
     let mut guard = PartFileGuard::new(part_path.clone());
 
     let config = ureq::Agent::config_builder()
@@ -513,12 +604,32 @@ pub fn download_and_verify_update(
         .call()
         .map_err(|e| UpdateCheckError::Network(e.to_string()))?;
 
-    let file = File::create(&part_path).map_err(|e| UpdateCheckError::Io(e.to_string()))?;
+    let file = {
+        let mut opts = fs::OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let f = opts
+            .open(&part_path)
+            .map_err(|e| UpdateCheckError::Io(e.to_string()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|e| UpdateCheckError::Io(e.to_string()))?;
+        }
+        f
+    };
     let mut writer = BufWriter::new(file);
     let mut reader = resp.body_mut().as_reader();
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     let mut written: u64 = 0;
+    let mut last_bucket: u64 = 0;
+    on_progress(0, expected_size);
 
     loop {
         let n = reader
@@ -537,6 +648,12 @@ pub fn download_and_verify_update(
         writer
             .write_all(&buf[..n])
             .map_err(|e| UpdateCheckError::Io(e.to_string()))?;
+
+        let pct_bucket = written.saturating_mul(20) / expected_size;
+        if pct_bucket > last_bucket || written == expected_size {
+            last_bucket = pct_bucket;
+            on_progress(written, expected_size);
+        }
     }
 
     writer
@@ -562,7 +679,7 @@ pub fn download_and_verify_update(
         )));
     }
 
-    let final_path = dest_dir.join(&filename);
+    let final_path = artifact_dir.join(&filename);
     #[cfg(target_os = "windows")]
     if final_path.exists() {
         let _ = fs::remove_file(&final_path);
@@ -570,6 +687,39 @@ pub fn download_and_verify_update(
     fs::rename(&part_path, &final_path).map_err(|e| UpdateCheckError::Io(e.to_string()))?;
     guard.disarm();
     Ok(final_path)
+}
+
+fn ensure_private_update_dir(dir: &Path) -> Result<(), UpdateCheckError> {
+    fs::create_dir_all(dir).map_err(|e| UpdateCheckError::Io(e.to_string()))?;
+    let meta = fs::symlink_metadata(dir).map_err(|e| UpdateCheckError::Io(e.to_string()))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(UpdateCheckError::Io(format!(
+            "refusing to write update archive into non-directory or symlink {}",
+            dir.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+            .map_err(|e| UpdateCheckError::Io(e.to_string()))?;
+    }
+    Ok(())
+}
+
+fn immutable_artifact_dir_name(signed_version: &str, sha256_hex: &str) -> String {
+    let safe_ver: String = signed_version
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let short_digest = &sha256_hex[..sha256_hex.len().min(16)];
+    format!("{safe_ver}-{short_digest}")
 }
 
 #[cfg(test)]
@@ -887,7 +1037,8 @@ mod tests {
         let checksum = sha256_checksum(&payload).to_hex();
         let tmp_dir = std::env::temp_dir().join(format!("sciget-upd-test-{}", Uuid::new_v4()));
 
-        // Happy path: matching SHA-256 and exact byte length promotes atomically.
+        // Happy path: matching SHA-256 and exact byte length promotes atomically into an
+        // immutable digest-qualified directory.
         let (url, srv) = spawn_single_response_server(payload.clone());
         let saved = download_and_verify_update(
             &url,
@@ -898,8 +1049,42 @@ mod tests {
         )
         .expect("verified download should succeed");
         let _ = srv.join();
-        assert_eq!(saved, tmp_dir.join("Sciget-linux-x86_64.tar.zst"));
+        assert_eq!(
+            saved,
+            tmp_dir
+                .join(format!("0.2.0-{}", &checksum[..16]))
+                .join("Sciget-linux-x86_64.tar.zst")
+        );
         assert_eq!(fs::read(&saved).unwrap(), payload);
+
+        // Out-of-order completion: a newer archive (v0.3.0) completes first, then an older
+        // superseded archive (v0.2.0) with the same filename completes later; the newer archive's
+        // path and file contents must remain untouched.
+        let newer_payload = b"newer-v0.3.0-verified-release-archive-bytes-999999".to_vec();
+        let newer_checksum = sha256_checksum(&newer_payload).to_hex();
+        let (newer_url, newer_srv) = spawn_single_response_server(newer_payload.clone());
+        let newer_saved = download_and_verify_update(
+            &newer_url,
+            "0.3.0",
+            &newer_checksum,
+            newer_payload.len() as u64,
+            &tmp_dir,
+        )
+        .expect("newer download succeeds");
+        let _ = newer_srv.join();
+        let (older_url, older_srv) = spawn_single_response_server(payload.clone());
+        let older_saved = download_and_verify_update(
+            &older_url,
+            "0.2.0",
+            &checksum,
+            payload.len() as u64,
+            &tmp_dir,
+        )
+        .expect("older out-of-order download succeeds in its own digest dir");
+        let _ = older_srv.join();
+        assert_ne!(newer_saved, older_saved);
+        assert_eq!(fs::read(&newer_saved).unwrap(), newer_payload);
+        assert_eq!(fs::read(&older_saved).unwrap(), payload);
 
         // Tampered bytes (same length, different content) must fail and leave no .part files.
         let mut tampered = payload.clone();
@@ -916,7 +1101,8 @@ mod tests {
         .unwrap_err();
         let _ = bad_srv.join();
         assert!(matches!(err, UpdateCheckError::Verification(_)));
-        assert_eq!(fs::read_dir(&bad_dir).unwrap().count(), 0);
+        let bad_subdir = bad_dir.join(format!("0.2.0-{}", &checksum[..16]));
+        assert_eq!(fs::read_dir(&bad_subdir).unwrap().count(), 0);
 
         // Truncated/oversized download must fail and leave no .part files.
         let short_dir = tmp_dir.join("short");
@@ -931,8 +1117,51 @@ mod tests {
         .unwrap_err();
         let _ = short_srv.join();
         assert!(matches!(err, UpdateCheckError::Verification(_)));
-        assert_eq!(fs::read_dir(&short_dir).unwrap().count(), 0);
+        let short_subdir = short_dir.join(format!("0.2.0-{}", &checksum[..16]));
+        assert_eq!(fs::read_dir(&short_subdir).unwrap().count(), 0);
+
+        // Progress callback reports monotonic byte counts culminating in exact size.
+        let prog_dir = tmp_dir.join("progress");
+        let (prog_url, prog_srv) = spawn_single_response_server(payload.clone());
+        let mut updates = Vec::new();
+        download_and_verify_update_with_progress(
+            &prog_url,
+            "0.2.0",
+            &checksum,
+            payload.len() as u64,
+            &prog_dir,
+            |done, total| updates.push((done, total)),
+        )
+        .expect("progress download succeeds");
+        let _ = prog_srv.join();
+        assert!(!updates.is_empty());
+        assert_eq!(updates.first().copied(), Some((0, payload.len() as u64)));
+        assert_eq!(
+            updates.last().copied(),
+            Some((payload.len() as u64, payload.len() as u64))
+        );
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn version_banner_and_linux_install_kind_match_contracts() {
+        assert_eq!(
+            format_version_banner("0.1.0-alpha.3"),
+            "sciget-app-v2 0.1.0-alpha.3 (beta)"
+        );
+        assert_eq!(format_version_banner("1.2.0"), "sciget-app-v2 1.2.0 (stable)");
+        assert_eq!(
+            linux_install_kind_for_exe(Path::new("/usr/bin/sciget-app-v2")),
+            LinuxInstallKind::SystemPackage
+        );
+        assert_eq!(
+            linux_install_kind_for_exe(Path::new("/opt/sciget/bin/sciget-app-v2")),
+            LinuxInstallKind::SystemPackage
+        );
+        assert_eq!(
+            linux_install_kind_for_exe(Path::new("/home/user/.local/bin/sciget-app-v2")),
+            LinuxInstallKind::UserWritable
+        );
     }
 }
