@@ -1,22 +1,31 @@
 #!/usr/bin/env python3
-"""Dual-channel signed release feed planner and fail-closed publication guard.
+"""Dual-channel signed release feed planner, fail-closed guard, and resumable publisher.
 
 Used by `.github/workflows/release.yml` to:
 1. Determine which rolling feeds (`update-feed` for `stable`, `update-feed-beta` for `beta`)
    should be signed and published for a given SemVer version, including the documented
    pre-`0.1.0` alpha bridge so existing `v0.1.0-alpha.1`–`alpha.5` clients are never stranded.
 2. Validate candidate manifests and guard both rolling feeds against sequence regression,
-   equivocation, channel mismatch, or transient/permission GitHub API errors before any
-   release is created or mutated (allowing bootstrap ONLY on HTTP 404).
+   SemVer version regression, equivocation, channel mismatch, or transient/permission GitHub
+   API errors before any release is created or mutated (allowing bootstrap ONLY on HTTP 404).
+3. Publish versioned releases resumably (verifying existing assets via `SHA256SUMS.txt` on
+   retry), generate accurate per-feed `SHA256SUMS.txt` files for `update-feed` and
+   `update-feed-beta`, retry transient uploads, and automatically restore the previous
+   `latest.json` if a `--clobber` upload fails.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -24,7 +33,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-SEMVER_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$")
+SEMVER_RE = re.compile(r"^([0-9]+)\.([0-9]+)\.([0-9]+)(?:-([0-9A-Za-z.-]+))?$")
 PRE_0_1_0_BRIDGE_RE = re.compile(r"^0\.1\.0-[0-9A-Za-z.-]+$")
 
 EXPECTED_APP_ID = "sciget-app-v2"
@@ -33,11 +42,79 @@ FEED_TAG_TO_CHANNEL = {
     "update-feed": "stable",
     "update-feed-beta": "beta",
 }
+FEED_TITLES = {
+    "update-feed": (
+        "Sciget Signed Update Feed (Stable)",
+        "Rolling Ed25519-signed stable update manifest for Sciget App v2.",
+    ),
+    "update-feed-beta": (
+        "Sciget Signed Update Feed (Beta)",
+        "Rolling Ed25519-signed beta update manifest for Sciget App v2.",
+    ),
+}
 MAX_FEED_BYTES = 1024 * 1024  # 1 MiB safety ceiling for API / manifest reads
 
 
 class GuardError(RuntimeError):
     """Fail-closed publication guard violation."""
+
+
+@dataclass(frozen=True)
+class SemVer:
+    major: int
+    minor: int
+    patch: int
+    prerelease: tuple[str, ...]
+
+    @property
+    def is_prerelease(self) -> bool:
+        return bool(self.prerelease)
+
+
+def parse_semver(raw: str) -> SemVer:
+    match = SEMVER_RE.match(raw)
+    if not match:
+        raise GuardError(f"Invalid semver release version: {raw}")
+    major, minor, patch = int(match.group(1)), int(match.group(2)), int(match.group(3))
+    pre_raw = match.group(4)
+    if pre_raw is None:
+        pre: tuple[str, ...] = ()
+    else:
+        parts = tuple(pre_raw.split("."))
+        if any(not p for p in parts):
+            raise GuardError(f"Invalid semver prerelease identifiers: {raw}")
+        pre = parts
+    return SemVer(major=major, minor=minor, patch=patch, prerelease=pre)
+
+
+def compare_semver(a: SemVer, b: SemVer) -> int:
+    """SemVer 2.0.0 precedence comparison returning -1, 0, or 1."""
+    core_a = (a.major, a.minor, a.patch)
+    core_b = (b.major, b.minor, b.patch)
+    if core_a != core_b:
+        return -1 if core_a < core_b else 1
+
+    if not a.prerelease and not b.prerelease:
+        return 0
+    if not a.prerelease:
+        return 1  # stable > prerelease
+    if not b.prerelease:
+        return -1
+
+    for id_a, id_b in zip(a.prerelease, b.prerelease):
+        if id_a == id_b:
+            continue
+        a_num = id_a.isdigit()
+        b_num = id_b.isdigit()
+        if a_num and b_num:
+            return -1 if int(id_a) < int(id_b) else 1
+        if a_num != b_num:
+            return -1 if a_num else 1  # numeric < non-numeric per SemVer 2.0.0
+        return -1 if id_a < id_b else 1
+
+    if len(a.prerelease) != len(b.prerelease):
+        return -1 if len(a.prerelease) < len(b.prerelease) else 1
+    return 0
 
 
 @dataclass(frozen=True)
@@ -58,26 +135,36 @@ class ReleasePlan:
         }
 
 
+@dataclass(frozen=True)
+class FeedPreflightResult:
+    feed_tag: str
+    channel: str
+    feed_exists: bool
+    # One of: "create", "upload", "noop", "skip_hotfix_behind"
+    action: str
+    prev_manifest_bytes: bytes | None = None
+    reason: str = ""
+
+
 def compute_release_plan(version: str, disable_alpha_bridge: bool = False) -> ReleasePlan:
-    """Computes which signed update feeds to publish for `version`.
+    """Computes which signed update feeds to target for `version`.
 
     Rules:
     - Stable tags (no `-prerelease` suffix, e.g. `0.1.0`, `0.2.0`):
-      Publish BOTH `stable` (`update-feed`) and `beta` (`update-feed-beta`) so beta users
-      upgrade seamlessly to stable releases and are never stranded.
+      Target BOTH `stable` (`update-feed`) and `beta` (`update-feed-beta`). At publish time,
+      `update-feed-beta` is updated unless it already carries a strictly newer SemVer (e.g.,
+      a maintenance hotfix `0.1.1` when beta is already on `0.2.0-beta.1`).
     - Pre-`0.1.0` prerelease tags (`0.1.0-*`, e.g. `0.1.0-alpha.6`, `0.1.0-beta.1`) while
       `disable_alpha_bridge` is False:
-      Publish BOTH `beta` (`update-feed-beta`) AND `stable` (`update-feed`) as a temporary
-      bridge so legacy `v0.1.0-alpha.1`–`alpha.5` clients (which hardcode `update-feed` +
-      `channel: "stable"`) receive dual-channel builds until `v0.1.0` stable ships.
+      Target BOTH `beta` (`update-feed-beta`) AND `stable` (`update-feed`) as a temporary
+      bridge until `v0.1.0` stable ships (once `v0.1.0` is live on `update-feed`, the SemVer
+      regression guard rejects any pre-`0.1.0` prerelease even if tagged later).
     - Post-`0.1.0` prerelease tags (e.g. `0.1.1-beta.1`, `0.2.0-alpha.1`) or any prerelease
       with `disable_alpha_bridge=True`:
-      Publish ONLY `beta` (`update-feed-beta`), leaving `update-feed` strictly on stable.
+      Target ONLY `beta` (`update-feed-beta`), leaving `update-feed` strictly on stable.
     """
-    if not SEMVER_RE.match(version):
-        raise GuardError(f"Invalid semver release version: {version}")
-
-    is_prerelease = "-" in version
+    parsed = parse_semver(version)
+    is_prerelease = parsed.is_prerelease
     alpha_bridge = bool(
         is_prerelease and PRE_0_1_0_BRIDGE_RE.match(version) and not disable_alpha_bridge
     )
@@ -134,6 +221,7 @@ def validate_candidate_manifest(
         raise GuardError(
             f"Candidate manifest version mismatch: got {release.get('version')!r}, expected {version!r}"
         )
+    parse_semver(version)
 
     targets = release.get("targets")
     if not isinstance(targets, dict) or not targets:
@@ -168,8 +256,16 @@ def compare_against_previous_manifest(
     *,
     feed_tag: str,
     expected_channel: str,
-) -> None:
-    """Enforces monotonic sequence non-regression and anti-equivocation for `feed_tag`."""
+) -> str:
+    """Enforces SemVer monotonicity, monotonic sequence non-regression, and anti-equivocation.
+
+    Returns:
+      - `"noop"` if `prev == curr` (exact idempotent re-run)
+      - `"skip_hotfix_behind"` if publishing a stable maintenance hotfix to `update-feed-beta`
+        while `update-feed-beta` is already at a strictly higher SemVer (e.g. `0.2.0-beta.1`
+        when hotfixing `0.1.1`)
+      - `"upload"` if advancing the feed cleanly
+    """
     if not isinstance(prev, dict):
         raise GuardError(f"Existing {feed_tag}/latest.json is not a JSON object")
 
@@ -187,14 +283,61 @@ def compare_against_previous_manifest(
             f"Invalid sequence numbers on {feed_tag}: prev={prev_seq!r}, curr={curr_seq!r}"
         )
 
+    prev_rel = prev.get("release")
+    curr_rel = curr.get("release")
+    if not isinstance(prev_rel, dict) or not isinstance(prev_rel.get("version"), str):
+        raise GuardError(f"Existing {feed_tag}/latest.json missing release.version")
+    if not isinstance(curr_rel, dict) or not isinstance(curr_rel.get("version"), str):
+        raise GuardError(f"Candidate {feed_tag}/latest.json missing release.version")
+
+    prev_ver = parse_semver(prev_rel["version"])
+    curr_ver = parse_semver(curr_rel["version"])
+    ver_cmp = compare_semver(curr_ver, prev_ver)
+
+    if prev == curr:
+        return "noop"
+
+    # Stable feed (`update-feed`) must never regress in SemVer or revert from a stable release
+    # back to a prerelease (even if someone tags `v0.1.0-rc.9` after `v0.1.0` shipped).
+    if expected_channel == "stable":
+        if not prev_ver.is_prerelease and curr_ver.is_prerelease:
+            raise GuardError(
+                f"Refusing to publish prerelease {curr_rel['version']} to {feed_tag} "
+                f"after stable release {prev_rel['version']}"
+            )
+        if ver_cmp < 0:
+            raise GuardError(
+                f"Refusing to regress {feed_tag} version from {prev_rel['version']} "
+                f"to {curr_rel['version']}"
+            )
+    else:
+        # Beta feed (`update-feed-beta`):
+        # - A stable maintenance hotfix (e.g. `0.1.1`) behind a newer beta (`0.2.0-beta.1`)
+        #   leaves `update-feed-beta` untouched so beta users are not regressed or stripped of
+        #   `0.2.0-beta.1` updates.
+        # - Any prerelease version regression on beta fails closed.
+        if ver_cmp < 0:
+            if not curr_ver.is_prerelease:
+                return "skip_hotfix_behind"
+            raise GuardError(
+                f"Refusing to regress {feed_tag} prerelease version from {prev_rel['version']} "
+                f"to {curr_rel['version']}"
+            )
+
     if curr_seq < prev_seq:
         raise GuardError(
             f"Refusing to regress {feed_tag} sequence from {prev_seq} to {curr_seq}"
         )
-    if curr_seq == prev_seq and prev != curr:
+    if curr_seq == prev_seq:
         raise GuardError(
             f"Refusing to publish different manifest content to {feed_tag} at existing sequence {curr_seq}"
         )
+    if ver_cmp == 0:
+        raise GuardError(
+            f"Refusing to republish different manifest content for existing version "
+            f"{curr_rel['version']} on {feed_tag}"
+        )
+    return "upload"
 
 
 class SafeAuthRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -250,7 +393,7 @@ def _http_get(url: str, *, accept: str, token: str | None, timeout: float = 15.0
         raise GuardError(f"Network error querying {url}: {err.reason}") from err
 
 
-def verify_feed_guard(
+def preflight_feed_guard(
     *,
     repo: str,
     version: str,
@@ -260,13 +403,8 @@ def verify_feed_guard(
     api_base: str = "https://api.github.com",
     token: str | None = None,
     allow_unsigned: bool = False,
-) -> bool:
-    """Checks candidate manifest + live rolling feed state.
-
-    Returns `True` if the rolling feed release already exists (use upload --clobber),
-    or `False` ONLY when the GitHub API explicitly returns HTTP 404 (bootstrap allowed).
-    Raises `GuardError` (fail-closed) on any validation, rollback, equivocation, or API error.
-    """
+) -> FeedPreflightResult:
+    """Checks candidate manifest + live rolling feed state without mutating anything."""
     mapped_channel = FEED_TAG_TO_CHANNEL.get(feed_tag)
     if mapped_channel is None:
         raise GuardError(f"Unsupported feed tag {feed_tag!r}")
@@ -292,7 +430,14 @@ def verify_feed_guard(
     status, body = _http_get(api_url, accept="application/vnd.github+json", token=token)
 
     if status == 404:
-        return False
+        return FeedPreflightResult(
+            feed_tag=feed_tag,
+            channel=expected_channel,
+            feed_exists=False,
+            action="create",
+            prev_manifest_bytes=None,
+            reason="No existing feed release (HTTP 404); bootstrapping initial signed feed.",
+        )
 
     if status != 200:
         snippet = body.decode("utf-8", errors="replace").strip()[:300]
@@ -337,13 +482,349 @@ def verify_feed_guard(
     except Exception as err:
         raise GuardError(f"Existing {feed_tag}/latest.json is not valid JSON: {err}") from err
 
-    compare_against_previous_manifest(
+    action = compare_against_previous_manifest(
         prev,
         curr,
         feed_tag=feed_tag,
         expected_channel=expected_channel,
     )
-    return True
+    reason = ""
+    if action == "noop":
+        reason = f"{feed_tag}/latest.json already matches candidate manifest exactly."
+    elif action == "skip_hotfix_behind":
+        reason = (
+            f"Skipping {feed_tag} because it already serves newer version "
+            f"{prev['release']['version']} > {version} (maintenance hotfix policy)."
+        )
+    return FeedPreflightResult(
+        feed_tag=feed_tag,
+        channel=expected_channel,
+        feed_exists=True,
+        action=action,
+        prev_manifest_bytes=asset_body,
+        reason=reason,
+    )
+
+
+def verify_feed_guard(
+    *,
+    repo: str,
+    version: str,
+    feed_tag: str,
+    expected_channel: str,
+    manifest_path: Path,
+    api_base: str = "https://api.github.com",
+    token: str | None = None,
+    allow_unsigned: bool = False,
+) -> bool:
+    """Backwards-compatible boolean wrapper returning whether the rolling feed already exists."""
+    res = preflight_feed_guard(
+        repo=repo,
+        version=version,
+        feed_tag=feed_tag,
+        expected_channel=expected_channel,
+        manifest_path=manifest_path,
+        api_base=api_base,
+        token=token,
+        allow_unsigned=allow_unsigned,
+    )
+    return res.feed_exists
+
+
+def compute_sha256_line(file_path: Path, display_name: str | None = None) -> str:
+    digest = hashlib.sha256(file_path.read_bytes()).hexdigest()
+    name = display_name or file_path.name
+    return f"{digest}  {name}\n"
+
+
+def _stage_feed_files(stage_dir: Path, manifest_bytes: bytes) -> tuple[Path, Path]:
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    latest_path = stage_dir / "latest.json"
+    sums_path = stage_dir / "SHA256SUMS.txt"
+    latest_path.write_bytes(manifest_bytes)
+    sums_path.write_text(compute_sha256_line(latest_path, "latest.json"), encoding="utf-8")
+    return latest_path, sums_path
+
+
+def _run_gh(gh_bin: str, args: list[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run([gh_bin, *args], capture_output=True, text=True, check=False)
+
+
+def _ensure_versioned_release(
+    *,
+    gh_bin: str,
+    repo: str,
+    version: str,
+    is_prerelease: bool,
+    bundle_dir: Path,
+    api_base: str,
+    token: str | None,
+) -> None:
+    """Creates versioned release `v{version}` or verifies existing release assets on resume."""
+    tag = f"v{version}"
+    bundle_files = sorted(p for p in bundle_dir.iterdir() if p.is_file())
+    if not bundle_files:
+        raise GuardError(f"Release bundle directory {bundle_dir} contains no files")
+
+    local_sums_path = bundle_dir / "SHA256SUMS.txt"
+    if not local_sums_path.is_file():
+        raise GuardError(f"Release bundle directory {bundle_dir} missing SHA256SUMS.txt")
+
+    api_url = f"{api_base.rstrip('/')}/repos/{repo}/releases/tags/{tag}"
+    status, body = _http_get(api_url, accept="application/vnd.github+json", token=token)
+
+    if status == 404:
+        cmd = [
+            "release",
+            "create",
+            tag,
+            *(str(p) for p in bundle_files),
+            "--repo",
+            repo,
+            "--title",
+            f"Sciget {tag}",
+            "--generate-notes",
+            "--verify-tag",
+        ]
+        if is_prerelease:
+            cmd.append("--prerelease")
+        proc = _run_gh(gh_bin, cmd)
+        if proc.returncode != 0:
+            raise GuardError(
+                f"gh release create {tag} failed (exit {proc.returncode}): {proc.stderr.strip()}"
+            )
+        return
+
+    if status != 200:
+        snippet = body.decode("utf-8", errors="replace").strip()[:300]
+        raise GuardError(
+            f"Failed to query versioned release {tag} (HTTP {status}); refusing to fail open: {snippet}"
+        )
+
+    # Resumable Phase 2: release already exists; verify assets & SHA256SUMS.txt match exactly.
+    try:
+        meta = json.loads(body.decode("utf-8"))
+    except Exception as err:
+        raise GuardError(f"Malformed metadata for existing release {tag}: {err}") from err
+
+    remote_assets = {
+        a["name"]: a
+        for a in (meta.get("assets") or [])
+        if isinstance(a, dict) and isinstance(a.get("name"), str)
+    }
+    for local_file in bundle_files:
+        asset = remote_assets.get(local_file.name)
+        if asset is None:
+            raise GuardError(
+                f"Existing release {tag} is missing expected asset {local_file.name!r}; "
+                "refusing to resume with mismatched release assets"
+            )
+        remote_size = asset.get("size")
+        local_size = local_file.stat().st_size
+        if isinstance(remote_size, int) and remote_size != local_size:
+            raise GuardError(
+                f"Existing release {tag} asset {local_file.name!r} size mismatch "
+                f"(remote={remote_size}, local={local_size}); refusing to resume"
+            )
+
+    remote_sums_asset = remote_assets.get("SHA256SUMS.txt")
+    if not remote_sums_asset or not isinstance(remote_sums_asset.get("url"), str):
+        raise GuardError(f"Existing release {tag} missing downloadable SHA256SUMS.txt")
+    sums_status, remote_sums_bytes = _http_get(
+        remote_sums_asset["url"],
+        accept="application/octet-stream",
+        token=token,
+    )
+    if sums_status != 200:
+        raise GuardError(
+            f"Failed to verify existing {tag}/SHA256SUMS.txt (HTTP {sums_status})"
+        )
+    if remote_sums_bytes != local_sums_path.read_bytes():
+        raise GuardError(
+            f"Existing release {tag}/SHA256SUMS.txt differs from local release bundle; "
+            "refusing to resume"
+        )
+    print(f"Versioned release {tag} already exists with identical verified assets; resuming Phase 3.")
+
+
+def _publish_single_feed(
+    *,
+    gh_bin: str,
+    repo: str,
+    preflight: FeedPreflightResult,
+    manifest_bytes: bytes,
+    api_base: str,
+    token: str | None,
+    max_retries: int,
+    retry_delay: float,
+) -> None:
+    if preflight.action in ("noop", "skip_hotfix_behind"):
+        print(preflight.reason or f"Skipping {preflight.feed_tag} ({preflight.action}).")
+        return
+
+    title, notes = FEED_TITLES[preflight.feed_tag]
+    with tempfile.TemporaryDirectory(prefix=f"sciget-{preflight.feed_tag}-") as tmp_dir:
+        tmp_path = Path(tmp_dir)
+        staged_latest, staged_sums = _stage_feed_files(tmp_path / "curr", manifest_bytes)
+        feed_exists = preflight.feed_exists
+        last_err = ""
+
+        for attempt in range(1, max(1, max_retries) + 1):
+            if feed_exists:
+                proc = _run_gh(
+                    gh_bin,
+                    [
+                        "release",
+                        "upload",
+                        preflight.feed_tag,
+                        str(staged_latest),
+                        str(staged_sums),
+                        "--repo",
+                        repo,
+                        "--clobber",
+                    ],
+                )
+            else:
+                proc = _run_gh(
+                    gh_bin,
+                    [
+                        "release",
+                        "create",
+                        preflight.feed_tag,
+                        str(staged_latest),
+                        str(staged_sums),
+                        "--repo",
+                        repo,
+                        "--title",
+                        title,
+                        "--notes",
+                        notes,
+                        "--prerelease",
+                    ],
+                )
+
+            if proc.returncode == 0:
+                print(f"Published signed {preflight.channel} manifest to {preflight.feed_tag}/latest.json")
+                return
+
+            last_err = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+            # If a bootstrap `create` partially created the release before failing asset upload,
+            # switch subsequent retry attempts to `upload --clobber`.
+            if not feed_exists:
+                check_status, _ = _http_get(
+                    f"{api_base.rstrip('/')}/repos/{repo}/releases/tags/{preflight.feed_tag}",
+                    accept="application/vnd.github+json",
+                    token=token,
+                )
+                if check_status == 200:
+                    feed_exists = True
+
+            if attempt < max_retries and retry_delay > 0:
+                time.sleep(retry_delay)
+
+        # All upload attempts failed. If we clobbered an existing feed, restore the prior
+        # `latest.json` + `SHA256SUMS.txt` so the rolling feed is never left without a manifest.
+        if preflight.feed_exists and preflight.prev_manifest_bytes is not None:
+            backup_latest, backup_sums = _stage_feed_files(
+                tmp_path / "restore",
+                preflight.prev_manifest_bytes,
+            )
+            restore_proc = _run_gh(
+                gh_bin,
+                [
+                    "release",
+                    "upload",
+                    preflight.feed_tag,
+                    str(backup_latest),
+                    str(backup_sums),
+                    "--repo",
+                    repo,
+                    "--clobber",
+                ],
+            )
+            if restore_proc.returncode == 0:
+                print(
+                    f"Restored previous {preflight.feed_tag}/latest.json after upload failure.",
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    f"::error::Failed to restore previous {preflight.feed_tag}/latest.json: "
+                    f"{restore_proc.stderr.strip()}",
+                    file=sys.stderr,
+                )
+
+        raise GuardError(
+            f"Failed to publish {preflight.feed_tag} after {max_retries} attempt(s): {last_err}"
+        )
+
+
+def publish_release_and_feeds(
+    *,
+    repo: str,
+    version: str,
+    is_prerelease: bool,
+    publish_stable: bool,
+    publish_beta: bool,
+    bundle_dir: Path,
+    api_base: str = "https://api.github.com",
+    token: str | None = None,
+    gh_bin: str = "gh",
+    allow_unsigned: bool = False,
+    max_retries: int = 3,
+    retry_delay: float = 2.0,
+) -> list[FeedPreflightResult]:
+    """Runs Phase 1 (preflight guards), Phase 2 (resumable release), and Phase 3 (rolling feeds)."""
+    if not publish_stable and not publish_beta:
+        raise GuardError("At least one target channel (stable or beta) must be enabled")
+
+    targets: list[tuple[str, str, Path]] = []
+    if publish_stable:
+        targets.append(("update-feed", "stable", bundle_dir / "latest.json"))
+    if publish_beta:
+        targets.append(("update-feed-beta", "beta", bundle_dir / "latest-beta.json"))
+
+    # Phase 1: Preflight guard ALL target feeds BEFORE creating or mutating any release.
+    preflights: list[tuple[FeedPreflightResult, bytes]] = []
+    for feed_tag, channel, manifest_path in targets:
+        res = preflight_feed_guard(
+            repo=repo,
+            version=version,
+            feed_tag=feed_tag,
+            expected_channel=channel,
+            manifest_path=manifest_path,
+            api_base=api_base,
+            token=token,
+            allow_unsigned=allow_unsigned,
+        )
+        preflights.append((res, manifest_path.read_bytes()))
+
+    # Phase 2: Create versioned GitHub Release (or verify existing assets when resuming).
+    _ensure_versioned_release(
+        gh_bin=gh_bin,
+        repo=repo,
+        version=version,
+        is_prerelease=is_prerelease,
+        bundle_dir=bundle_dir,
+        api_base=api_base,
+        token=token,
+    )
+
+    # Phase 3: Publish rolling signed channel feeds with per-feed SHA256SUMS.txt, retries,
+    # and automatic restore on `--clobber` failure.
+    for preflight, manifest_bytes in preflights:
+        _publish_single_feed(
+            gh_bin=gh_bin,
+            repo=repo,
+            preflight=preflight,
+            manifest_bytes=manifest_bytes,
+            api_base=api_base,
+            token=token,
+            max_retries=max_retries,
+            retry_delay=retry_delay,
+        )
+
+    return [p for p, _ in preflights]
 
 
 def _parse_bool(raw: str) -> bool:
@@ -368,6 +849,20 @@ def main(argv: list[str] | None = None) -> int:
     p_guard.add_argument("--api-base", default="https://api.github.com")
     p_guard.add_argument("--token-env", default="GH_TOKEN")
     p_guard.add_argument("--allow-unsigned", action="store_true")
+
+    p_pub = sub.add_parser("publish", help="Resumably publish versioned release and rolling feeds")
+    p_pub.add_argument("--repo", required=True)
+    p_pub.add_argument("--version", required=True)
+    p_pub.add_argument("--is-prerelease", required=True)
+    p_pub.add_argument("--publish-stable", required=True)
+    p_pub.add_argument("--publish-beta", required=True)
+    p_pub.add_argument("--bundle-dir", required=True)
+    p_pub.add_argument("--api-base", default="https://api.github.com")
+    p_pub.add_argument("--token-env", default="GH_TOKEN")
+    p_pub.add_argument("--gh-bin", default=shutil.which("gh") or "gh")
+    p_pub.add_argument("--allow-unsigned", action="store_true")
+    p_pub.add_argument("--max-retries", type=int, default=3)
+    p_pub.add_argument("--retry-delay", type=float, default=2.0)
 
     args = parser.parse_args(argv)
     try:
@@ -398,6 +893,24 @@ def main(argv: list[str] | None = None) -> int:
                 allow_unsigned=args.allow_unsigned,
             )
             print("true" if feed_exists else "false")
+            return 0
+
+        if args.cmd == "publish":
+            token = os.environ.get(args.token_env) or None
+            publish_release_and_feeds(
+                repo=args.repo,
+                version=args.version,
+                is_prerelease=_parse_bool(args.is_prerelease),
+                publish_stable=_parse_bool(args.publish_stable),
+                publish_beta=_parse_bool(args.publish_beta),
+                bundle_dir=Path(args.bundle_dir),
+                api_base=args.api_base,
+                token=token,
+                gh_bin=args.gh_bin,
+                allow_unsigned=args.allow_unsigned,
+                max_retries=args.max_retries,
+                retry_delay=args.retry_delay,
+            )
             return 0
     except GuardError as err:
         print(f"::error::{err}", file=sys.stderr)

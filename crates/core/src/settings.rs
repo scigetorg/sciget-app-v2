@@ -182,8 +182,10 @@ pub struct Settings {
     pub cvmfs_cache_limit_bytes: u64,
     pub telemetry_consent: TelemetryConsent,
     pub auto_check_updates: bool,
-    #[serde(default = "UpdateChannel::default_for_build")]
-    pub update_channel: UpdateChannel,
+    /// Explicit user release-channel selection, or `None` to follow this build's default channel
+    /// (`Beta` for SemVer prereleases, `Stable` for stable releases).
+    #[serde(default)]
+    pub update_channel: Option<UpdateChannel>,
     pub custom_env: BTreeMap<String, String>,
     pub favorites: Vec<String>,
     pub recent_remote_urls: Vec<String>,
@@ -203,11 +205,20 @@ impl Default for Settings {
             cvmfs_cache_limit_bytes: 5 * 1024 * 1024 * 1024,
             telemetry_consent: TelemetryConsent::Unset,
             auto_check_updates: true,
-            update_channel: UpdateChannel::default_for_build(),
+            update_channel: None,
             custom_env: BTreeMap::new(),
             favorites: Vec::new(),
             recent_remote_urls: Vec::new(),
         }
+    }
+}
+
+impl Settings {
+    /// Returns the effective update channel: the user's explicit selection if set, otherwise
+    /// the running binary's default channel (`Beta` for prereleases, `Stable` for stable builds).
+    pub fn effective_update_channel(&self) -> UpdateChannel {
+        self.update_channel
+            .unwrap_or_else(UpdateChannel::default_for_build)
     }
 }
 
@@ -226,7 +237,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_settings_without_update_channel_deserialize_with_build_default() {
+    fn legacy_settings_without_update_channel_deserialize_unset_and_follow_build_default() {
         let legacy_json = r#"{
             "default_backend": "docker",
             "theme": "dark",
@@ -252,7 +263,18 @@ mod tests {
         let parsed: Settings = serde_json::from_str(legacy_json).expect("migrate legacy settings");
         assert_eq!(parsed.default_backend, BackendKind::Docker);
         assert_eq!(parsed.theme, ThemeMode::Dark);
-        assert_eq!(parsed.update_channel, UpdateChannel::default_for_build());
+        assert_eq!(parsed.update_channel, None);
+        assert_eq!(
+            parsed.effective_update_channel(),
+            UpdateChannel::default_for_build()
+        );
         assert_eq!(parsed.favorites, vec!["neuroimaging"]);
+
+        let mut explicit = parsed;
+        explicit.update_channel = Some(UpdateChannel::Stable);
+        let round_trip: Settings =
+            serde_json::from_str(&serde_json::to_string(&explicit).unwrap()).unwrap();
+        assert_eq!(round_trip.update_channel, Some(UpdateChannel::Stable));
+        assert_eq!(round_trip.effective_update_channel(), UpdateChannel::Stable);
     }
 }

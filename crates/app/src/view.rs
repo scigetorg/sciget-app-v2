@@ -1702,7 +1702,7 @@ fn settings_tab_content(s: &AppState, k: &Kit, tab: SettingsTab) -> El {
             let session_active = s.session.is_active();
             let is_checking = s.update.is_checking();
             let is_downloading = s.update.is_downloading();
-            let active_channel = s.settings.update_channel;
+            let active_channel = s.settings.effective_update_channel();
 
             let status_text = match &s.update.download {
                 UpdateDownloadPhase::Downloading {
@@ -1921,7 +1921,13 @@ fn settings_tab_content(s: &AppState, k: &Kit, tab: SettingsTab) -> El {
                         .child(text("Release channel").font(type_::BODY).color(k.c.text_base))
                         .child(
                             text(match active_channel {
-                                UpdateChannel::Stable => "Stable releases only (recommended)",
+                                UpdateChannel::Stable => {
+                                    if env!("CARGO_PKG_VERSION").starts_with("0.1.0-") {
+                                        "Stable releases (includes pre-0.1.0 bridge updates until v0.1.0)"
+                                    } else {
+                                        "Stable releases only (recommended)"
+                                    }
+                                }
                                 UpdateChannel::Beta => {
                                     "Pre-release alpha/beta builds plus stable releases"
                                 }

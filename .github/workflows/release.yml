@@ -827,77 +827,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           VERSION: ${{ needs.resolve-metadata.outputs.version }}
-          SEQUENCE: ${{ needs.resolve-metadata.outputs.sequence }}
           IS_PRERELEASE: ${{ needs.resolve-metadata.outputs.is_prerelease }}
           PUBLISH_STABLE: ${{ needs.resolve-metadata.outputs.publish_stable }}
           PUBLISH_BETA: ${{ needs.resolve-metadata.outputs.publish_beta }}
         run: |
           set -euo pipefail
-          TAG="v${VERSION}"
-          PRERELEASE_FLAG=()
-          if [ "$IS_PRERELEASE" = "true" ]; then
-            PRERELEASE_FLAG=(--prerelease)
-          fi
-
-          # Phase 1: Run fail-closed preflight guards (HTTP 404-only bootstrap, monotonic
-          # sequence, anti-equivocation, channel match) for ALL target rolling feeds BEFORE
-          # creating the versioned release or mutating any feed.
-          STABLE_FEED_EXISTS="false"
-          if [ "$PUBLISH_STABLE" = "true" ]; then
-            STABLE_FEED_EXISTS="$(python3 scripts/release_feed_guard.py verify-guard \
-              --repo "$REPO" \
-              --version "$VERSION" \
-              --feed-tag update-feed \
-              --expected-channel stable \
-              --manifest release-bundle/latest.json)"
-          fi
-
-          BETA_FEED_EXISTS="false"
-          if [ "$PUBLISH_BETA" = "true" ]; then
-            BETA_FEED_EXISTS="$(python3 scripts/release_feed_guard.py verify-guard \
-              --repo "$REPO" \
-              --version "$VERSION" \
-              --feed-tag update-feed-beta \
-              --expected-channel beta \
-              --manifest release-bundle/latest-beta.json)"
-          fi
-
-          # Phase 2: Create the immutable versioned GitHub Release.
-          gh release create "$TAG" release-bundle/* \
+          python3 scripts/release_feed_guard.py publish \
             --repo "$REPO" \
-            --title "Sciget ${TAG}" \
-            --generate-notes \
-            --verify-tag \
-            "${PRERELEASE_FLAG[@]}"
-
-          # Phase 3: Publish rolling signed channel feeds (`update-feed` and/or `update-feed-beta`).
-          if [ "$PUBLISH_STABLE" = "true" ]; then
-            if [ "$STABLE_FEED_EXISTS" = "true" ]; then
-              gh release upload update-feed release-bundle/latest.json release-bundle/SHA256SUMS.txt \
-                --repo "$REPO" --clobber
-            else
-              gh release create update-feed release-bundle/latest.json release-bundle/SHA256SUMS.txt \
-                --repo "$REPO" \
-                --title "Sciget Signed Update Feed (Stable)" \
-                --notes "Rolling Ed25519-signed stable update manifest for Sciget App v2." \
-                --prerelease
-            fi
-          fi
-
-          if [ "$PUBLISH_BETA" = "true" ]; then
-            # Stage as `latest.json` so the published asset URL is literally
-            # `.../releases/download/update-feed-beta/latest.json`.
-            BETA_STAGE="$RUNNER_TEMP/feed-beta"
-            rm -rf "$BETA_STAGE" && mkdir -p "$BETA_STAGE"
-            cp release-bundle/latest-beta.json "$BETA_STAGE/latest.json"
-            if [ "$BETA_FEED_EXISTS" = "true" ]; then
-              gh release upload update-feed-beta "$BETA_STAGE/latest.json" release-bundle/SHA256SUMS.txt \
-                --repo "$REPO" --clobber
-            else
-              gh release create update-feed-beta "$BETA_STAGE/latest.json" release-bundle/SHA256SUMS.txt \
-                --repo "$REPO" \
-                --title "Sciget Signed Update Feed (Beta)" \
-                --notes "Rolling Ed25519-signed beta update manifest for Sciget App v2." \
-                --prerelease
-            fi
-          fi
+            --version "$VERSION" \
+            --is-prerelease "$IS_PRERELEASE" \
+            --publish-stable "$PUBLISH_STABLE" \
+            --publish-beta "$PUBLISH_BETA" \
+            --bundle-dir release-bundle

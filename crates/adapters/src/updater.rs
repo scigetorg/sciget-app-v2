@@ -1184,7 +1184,8 @@ mod tests {
             Err(UpdateCheckError::TooLarge)
         ));
 
-        // Feed URL mapping strictly separates stable and beta rolling feeds.
+        // Feed URL mapping strictly separates stable and beta rolling feeds, both via the static
+        // mapper and the runtime configured URL resolver.
         assert_eq!(
             feed_url_for_channel(UpdateChannel::Stable),
             DEFAULT_UPDATE_FEED_URL
@@ -1195,6 +1196,24 @@ mod tests {
         );
         assert!(DEFAULT_UPDATE_FEED_URL.ends_with("/update-feed/latest.json"));
         assert!(DEFAULT_BETA_UPDATE_FEED_URL.ends_with("/update-feed-beta/latest.json"));
+        if std::env::var_os("SCIGET_UPDATE_FEED_URL").is_none()
+            && std::env::var_os("SCIGET_UPDATE_FEED_URL_STABLE").is_none()
+            && std::env::var_os("SCIGET_UPDATE_FEED_URL_BETA").is_none()
+        {
+            assert_eq!(
+                configured_update_feed_url_for_channel(UpdateChannel::Stable),
+                DEFAULT_UPDATE_FEED_URL
+            );
+            assert_eq!(
+                configured_update_feed_url_for_channel(UpdateChannel::Beta),
+                DEFAULT_BETA_UPDATE_FEED_URL
+            );
+            assert_ne!(
+                configured_update_feed_url_for_channel(UpdateChannel::Stable),
+                configured_update_feed_url_for_channel(UpdateChannel::Beta),
+                "runtime URL resolver must distinguish stable and beta feeds"
+            );
+        }
     }
 
     fn spawn_single_response_server(body: Vec<u8>) -> (String, std::thread::JoinHandle<()>) {
