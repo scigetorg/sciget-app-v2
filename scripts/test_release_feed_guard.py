@@ -74,6 +74,12 @@ def make_release_bundle(
     archive.write_bytes(archive_bytes)
     archive_sha = hashlib.sha256(archive_bytes).hexdigest()
 
+    # Include a prerelease RPM with `~` in the filename to reproduce GitHub Releases' `~` -> `.`
+    # asset-name rewriting on upload.
+    if "-" in version:
+        rpm_ver = version.replace("-", "~")
+        (bundle / f"sciget-app-v2-{rpm_ver}-1.x86_64.rpm").write_bytes(b"fake-rpm-bytes")
+
     if include_stable:
         m = make_manifest(
             channel="stable",
@@ -303,7 +309,7 @@ sys.exit(int(res["code"]))
                     if fault.get("create_empty_release"):
                         self.releases[tag] = {"prerelease": prerelease, "assets": {}}
                     return 1, f"injected create failure for {tag}"
-                assets = {f.name: f.read_bytes() for f in files}
+                assets = {guard.sanitize_github_asset_name(f.name): f.read_bytes() for f in files}
                 self.releases[tag] = {"prerelease": prerelease, "assets": assets}
                 return 0, ""
 
@@ -312,15 +318,24 @@ sys.exit(int(res["code"]))
                 if rel is None:
                     return 1, f"release not found: {tag}"
                 if fault is not None:
-                    # Mimic real `gh release upload --clobber` which deletes existing assets first!
-                    if clobber and fault.get("delete_first"):
+                    if fault.get("partial_latest_ok"):
+                        # Simulate `latest.json` succeeding while `SHA256SUMS.txt` fails!
                         for f in files:
-                            rel["assets"].pop(f.name, None)
+                            sname = guard.sanitize_github_asset_name(f.name)
+                            if sname == "latest.json":
+                                rel["assets"][sname] = f.read_bytes()
+                            elif clobber and fault.get("delete_first"):
+                                rel["assets"].pop(sname, None)
+                    elif clobber and fault.get("delete_first"):
+                        # Mimic real `gh release upload --clobber` deleting existing assets first!
+                        for f in files:
+                            rel["assets"].pop(guard.sanitize_github_asset_name(f.name), None)
                     return 1, f"injected upload failure for {tag}"
                 for f in files:
-                    if f.name in rel["assets"] and not clobber:
-                        return 1, f"asset already exists: {f.name}"
-                    rel["assets"][f.name] = f.read_bytes()
+                    sname = guard.sanitize_github_asset_name(f.name)
+                    if sname in rel["assets"] and not clobber:
+                        return 1, f"asset already exists: {sname}"
+                    rel["assets"][sname] = f.read_bytes()
                 return 0, ""
 
             return 2, f"unsupported gh release subcommand: {sub}"
@@ -586,8 +601,15 @@ class ReleaseFeedGuardTests(unittest.TestCase):
         )
         self.assertNotIn("update-feed-beta", self.srv.releases)
 
-        # Re-run resumes cleanly: verifies v0.1.0-alpha.6 assets, skips unchanged update-feed,
-        # and bootstraps update-feed-beta!
+        # Verify GitHub's `~` -> `.` sanitization happened on the prerelease RPM asset, AND resume
+        # still verifies it cleanly!
+        self.assertIn(
+            "sciget-app-v2-0.1.0.alpha.6-1.x86_64.rpm",
+            self.srv.releases["v0.1.0-alpha.6"]["assets"],
+        )
+
+        # Re-run resumes cleanly: verifies v0.1.0-alpha.6 assets (including sanitized RPM!),
+        # skips unchanged update-feed, and bootstraps update-feed-beta!
         resumed = guard.publish_release_and_feeds(
             repo=REPO,
             version="0.1.0-alpha.6",
@@ -606,6 +628,28 @@ class ReleaseFeedGuardTests(unittest.TestCase):
             self.srv.releases["update-feed-beta"]["assets"]["SHA256SUMS.txt"],
             self.srv.releases["update-feed-beta"]["assets"],
         )
+
+        # Collision detection: two local files normalizing to the same GitHub asset name fail closed.
+        collide_bundle = make_release_bundle(
+            self.tmp_path / "collide",
+            version="0.1.0-alpha.6",
+            sequence=200,
+            include_stable=True,
+            include_beta=True,
+        )
+        (collide_bundle / "sciget-app-v2-0.1.0.alpha.6-1.x86_64.rpm").write_bytes(b"fake-rpm-bytes")
+        with self.assertRaisesRegex(guard.GuardError, "collide on GitHub asset name"):
+            guard.publish_release_and_feeds(
+                repo=REPO,
+                version="0.1.0-alpha.6",
+                is_prerelease=True,
+                publish_stable=True,
+                publish_beta=True,
+                bundle_dir=collide_bundle,
+                api_base=self.srv.api_base,
+                gh_bin=self.srv.fake_gh_path,
+                retry_delay=0.0,
+            )
 
         # Scenario B: Resuming with a tampered/mismatched release for an existing tag fails closed!
         orig_sums = (b_a6 / "SHA256SUMS.txt").read_bytes()
@@ -642,14 +686,14 @@ class ReleaseFeedGuardTests(unittest.TestCase):
         # Restore valid sums on v0.1.0-alpha.6
         self.srv.releases["v0.1.0-alpha.6"]["assets"]["SHA256SUMS.txt"] = orig_sums
 
-        # Scenario C (P1-1): Beta `--clobber` upload deletes existing asset then fails all retries ->
-        # automatic restore puts previous alpha.6 latest.json + SHA256SUMS.txt back so alpha.7/alpha.8
-        # are NOT blocked by a missing latest.json!
+        # Scenario C (P1-1 + P3-1): Beta `--clobber` upload deletes existing asset then fails both
+        # publish attempts AND the first restore attempt -> second restore attempt succeeds and
+        # puts previous alpha.6 latest.json + SHA256SUMS.txt back!
         b_a7 = make_release_bundle(
             self.tmp_path, version="0.1.0-alpha.7", sequence=300, include_stable=True, include_beta=True
         )
         self.srv.faults.append(
-            {"cmd": "upload", "tag": "update-feed-beta", "remaining": 2, "delete_first": True}
+            {"cmd": "upload", "tag": "update-feed-beta", "remaining": 3, "delete_first": True}
         )
         with self.assertRaisesRegex(guard.GuardError, "Failed to publish update-feed-beta"):
             guard.publish_release_and_feeds(
@@ -664,7 +708,7 @@ class ReleaseFeedGuardTests(unittest.TestCase):
                 max_retries=2,
                 retry_delay=0.0,
             )
-        # Verify previous alpha.6 beta manifest was automatically restored (NOT missing)!
+        # Verify previous alpha.6 beta manifest was restored on retry (NOT missing)!
         restored_assets = self.srv.releases["update-feed-beta"]["assets"]
         self.assertIn("latest.json", restored_assets)
         self.assertEqual(
@@ -673,8 +717,40 @@ class ReleaseFeedGuardTests(unittest.TestCase):
         )
         verify_sha256sums_bytes(restored_assets["SHA256SUMS.txt"], restored_assets)
 
-        # Re-running alpha.7 now succeeds cleanly and advances beta to alpha.7!
-        guard.publish_release_and_feeds(
+        # Scenario C2 (P3-2 + P3-3): If `latest.json` ALREADY updated while `SHA256SUMS.txt` failed,
+        # restore MUST NOT roll back `latest.json` to alpha.6; then re-running repairs ONLY SHA256SUMS.txt!
+        self.srv.faults.append(
+            {
+                "cmd": "upload",
+                "tag": "update-feed-beta",
+                "remaining": 2,
+                "delete_first": True,
+                "partial_latest_ok": True,
+            }
+        )
+        with self.assertRaisesRegex(guard.GuardError, "Failed to publish update-feed-beta"):
+            guard.publish_release_and_feeds(
+                repo=REPO,
+                version="0.1.0-alpha.7",
+                is_prerelease=True,
+                publish_stable=True,
+                publish_beta=True,
+                bundle_dir=b_a7,
+                api_base=self.srv.api_base,
+                gh_bin=self.srv.fake_gh_path,
+                max_retries=2,
+                retry_delay=0.0,
+            )
+        # Live latest.json MUST stay on alpha.7 (never rolled back!), while SHA256SUMS.txt is missing.
+        partial_assets = self.srv.releases["update-feed-beta"]["assets"]
+        self.assertEqual(
+            json.loads(partial_assets["latest.json"])["release"]["version"],
+            "0.1.0-alpha.7",
+        )
+        self.assertNotIn("SHA256SUMS.txt", partial_assets)
+
+        # Re-running alpha.7 detects `repair_checksums` and repairs SHA256SUMS.txt cleanly!
+        repaired = guard.publish_release_and_feeds(
             repo=REPO,
             version="0.1.0-alpha.7",
             is_prerelease=True,
@@ -686,9 +762,10 @@ class ReleaseFeedGuardTests(unittest.TestCase):
             max_retries=2,
             retry_delay=0.0,
         )
-        self.assertEqual(
-            json.loads(self.srv.releases["update-feed-beta"]["assets"]["latest.json"])["release"]["version"],
-            "0.1.0-alpha.7",
+        self.assertEqual([r.action for r in repaired], ["noop", "repair_checksums"])
+        verify_sha256sums_bytes(
+            self.srv.releases["update-feed-beta"]["assets"]["SHA256SUMS.txt"],
+            self.srv.releases["update-feed-beta"]["assets"],
         )
 
         # Scenario D: Transient upload failure on attempt 1 recovers automatically on retry attempt 2!

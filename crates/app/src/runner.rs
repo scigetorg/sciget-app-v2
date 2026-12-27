@@ -879,6 +879,11 @@ fn run_scheduled_update_check(handle: &AppHandle<AppState>) -> bool {
     done_rx.recv().unwrap_or(false)
 }
 
+/// Resolves the signed update feed URL used by [`check_for_updates_async`] for `channel`.
+pub fn update_check_feed_url(channel: UpdateChannel) -> String {
+    configured_update_feed_url_for_channel(channel)
+}
+
 /// Fetches and cryptographically verifies a signed `rune-update` `latest.json` manifest for
 /// `channel`. When `network_err_tx` is provided, sends `true` iff the check failed with a
 /// transient network error (used by `start_update_poller` to schedule a single retry).
@@ -890,7 +895,7 @@ pub fn check_for_updates_async(
     network_err_tx: Option<std::sync::mpsc::Sender<bool>>,
 ) {
     spawn_worker("sciget-check-updates", move || {
-        let feed_url = configured_update_feed_url_for_channel(channel);
+        let feed_url = update_check_feed_url(channel);
         let pubkeys = configured_update_pubkeys();
 
         if pubkeys.is_empty() {

@@ -303,6 +303,7 @@ pub struct AppState {
     pub update_sequences: BTreeMap<UpdateChannel, PersistedUpdateSequence>,
     pub update_check_req_id: u64,
     pub update_download_req_id: u64,
+    pub last_settings_save_ok: bool,
     pub log_writer: Option<RotatingLogWriter>,
     pub last_failure_snapshot: Option<String>,
     pub runner: Option<Arc<EffectRunner>>,
@@ -361,6 +362,7 @@ impl AppState {
             update_sequences: BTreeMap::new(),
             update_check_req_id: 0,
             update_download_req_id: 0,
+            last_settings_save_ok: true,
             log_writer: None,
             last_failure_snapshot: None,
             runner: None,
@@ -428,21 +430,27 @@ impl AppState {
 
     /// Persists `self.settings` to `Prefs`. Returns `true` iff the write succeeded on durable
     /// storage (`is_persistent() && last_save_ok()`).
-    pub fn save_settings(&self) -> bool {
+    pub fn save_settings(&mut self) -> bool {
         let Ok(raw) = serde_json::to_string(&self.settings) else {
             log::warn!("Failed to serialize settings");
+            self.last_settings_save_ok = false;
             return false;
         };
-        let mut prefs = self.prefs.borrow_mut();
-        let before_persistent = prefs.is_persistent();
-        if let Err(err) = prefs.set(PREFS_SETTINGS_KEY, &raw) {
-            log::warn!("Failed to persist settings: {err}");
-            return false;
-        }
-        let durable = before_persistent && prefs.is_persistent() && prefs.last_save_ok();
-        if !durable {
-            log::warn!("Settings saved in memory only (durable prefs storage unavailable)");
-        }
+        let durable = {
+            let mut prefs = self.prefs.borrow_mut();
+            let before_persistent = prefs.is_persistent();
+            if let Err(err) = prefs.set(PREFS_SETTINGS_KEY, &raw) {
+                log::warn!("Failed to persist settings: {err}");
+                false
+            } else {
+                let ok = before_persistent && prefs.is_persistent() && prefs.last_save_ok();
+                if !ok {
+                    log::warn!("Settings saved in memory only (durable prefs storage unavailable)");
+                }
+                ok
+            }
+        };
+        self.last_settings_save_ok = durable;
         durable
     }
 
@@ -516,12 +524,13 @@ impl AppState {
     }
 
     /// Explicitly selects a release channel, always persisting the explicit choice even when it
-    /// matches the current build default. When the effective channel changes, retires any stale
-    /// offer/download and in-flight requests from the previous channel and triggers a fresh check.
+    /// matches the current build default (and allowing retry if a previous save failed). When the
+    /// effective channel changes, retires any stale offer/download and in-flight requests from the
+    /// previous channel and triggers a fresh check.
     pub fn set_update_channel(&mut self, channel: UpdateChannel) {
         let prev_effective = self.settings.effective_update_channel();
         let was_explicit_same = self.settings.update_channel == Some(channel);
-        if was_explicit_same {
+        if was_explicit_same && self.last_settings_save_ok {
             return;
         }
         self.settings.update_channel = Some(channel);
@@ -538,7 +547,7 @@ impl AppState {
             self.update.reset_for_channel_switch();
             self.push_log(format!("Switched update channel to {}", channel.label()));
             self.trigger_update_check();
-        } else {
+        } else if !was_explicit_same {
             self.push_log(format!(
                 "Pinned update channel preference to {}",
                 channel.label()

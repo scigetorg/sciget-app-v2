@@ -140,7 +140,7 @@ class FeedPreflightResult:
     feed_tag: str
     channel: str
     feed_exists: bool
-    # One of: "create", "upload", "noop", "skip_hotfix_behind"
+    # One of: "create", "upload", "noop", "repair_checksums", "skip_hotfix_behind"
     action: str
     prev_manifest_bytes: bytes | None = None
     reason: str = ""
@@ -389,8 +389,14 @@ def _http_get(url: str, *, accept: str, token: str | None, timeout: float = 15.0
         except Exception:
             pass
         return int(err.code), body
-    except urllib.error.URLError as err:
-        raise GuardError(f"Network error querying {url}: {err.reason}") from err
+    except (urllib.error.URLError, TimeoutError, OSError) as err:
+        reason = getattr(err, "reason", err)
+        raise GuardError(f"Network error querying {url}: {reason}") from err
+
+
+def sanitize_github_asset_name(name: str) -> str:
+    """Matches GitHub Releases asset filename sanitization (e.g. `~` -> `.`)."""
+    return re.sub(r"[^A-Za-z0-9._-]", ".", name)
 
 
 def preflight_feed_guard(
@@ -490,7 +496,27 @@ def preflight_feed_guard(
     )
     reason = ""
     if action == "noop":
-        reason = f"{feed_tag}/latest.json already matches candidate manifest exactly."
+        # Verify the rolling feed's `SHA256SUMS.txt` matches the live `latest.json`; if missing
+        # or stale, repair ONLY `SHA256SUMS.txt` without clobbering `latest.json`.
+        expected_sums = f"{hashlib.sha256(asset_body).hexdigest()}  latest.json\n".encode("utf-8")
+        sums_asset = next(
+            (a for a in assets if isinstance(a, dict) and a.get("name") == "SHA256SUMS.txt"),
+            None,
+        )
+        sums_matches = False
+        if sums_asset is not None and isinstance(sums_asset.get("url"), str):
+            sums_status, sums_body = _http_get(
+                sums_asset["url"],
+                accept="application/octet-stream",
+                token=token,
+            )
+            if sums_status == 200 and sums_body == expected_sums:
+                sums_matches = True
+        if sums_matches:
+            reason = f"{feed_tag}/latest.json and SHA256SUMS.txt already match candidate manifest."
+        else:
+            action = "repair_checksums"
+            reason = f"{feed_tag}/latest.json matches, but SHA256SUMS.txt is missing or stale; repairing."
     elif action == "skip_hotfix_behind":
         reason = (
             f"Skipping {feed_tag} because it already serves newer version "
@@ -612,18 +638,31 @@ def _ensure_versioned_release(
         for a in (meta.get("assets") or [])
         if isinstance(a, dict) and isinstance(a.get("name"), str)
     }
+    seen_remote_names: dict[str, str] = {}
     for local_file in bundle_files:
-        asset = remote_assets.get(local_file.name)
-        if asset is None:
+        sanitized = sanitize_github_asset_name(local_file.name)
+        if local_file.name in remote_assets:
+            matched_name = local_file.name
+        elif sanitized in remote_assets:
+            matched_name = sanitized
+        else:
             raise GuardError(
-                f"Existing release {tag} is missing expected asset {local_file.name!r}; "
-                "refusing to resume with mismatched release assets"
+                f"Existing release {tag} is missing expected asset {local_file.name!r} "
+                f"(sanitized: {sanitized!r}); refusing to resume with mismatched release assets"
             )
+        prev_local = seen_remote_names.get(matched_name)
+        if prev_local is not None:
+            raise GuardError(
+                f"Local assets {prev_local!r} and {local_file.name!r} collide on GitHub "
+                f"asset name {matched_name!r}; refusing to resume"
+            )
+        seen_remote_names[matched_name] = local_file.name
+        asset = remote_assets[matched_name]
         remote_size = asset.get("size")
         local_size = local_file.stat().st_size
         if isinstance(remote_size, int) and remote_size != local_size:
             raise GuardError(
-                f"Existing release {tag} asset {local_file.name!r} size mismatch "
+                f"Existing release {tag} asset {matched_name!r} size mismatch "
                 f"(remote={remote_size}, local={local_size}); refusing to resume"
             )
 
@@ -647,6 +686,42 @@ def _ensure_versioned_release(
     print(f"Versioned release {tag} already exists with identical verified assets; resuming Phase 3.")
 
 
+def _fetch_live_feed_latest_bytes(
+    *,
+    repo: str,
+    feed_tag: str,
+    api_base: str,
+    token: str | None,
+) -> bytes | None:
+    """Returns the live `latest.json` bytes for `feed_tag`, or `None` if absent/unreadable."""
+    try:
+        status, body = _http_get(
+            f"{api_base.rstrip('/')}/repos/{repo}/releases/tags/{feed_tag}",
+            accept="application/vnd.github+json",
+            token=token,
+        )
+        if status != 200:
+            return None
+        meta = json.loads(body.decode("utf-8"))
+        assets = meta.get("assets") if isinstance(meta, dict) else None
+        if not isinstance(assets, list):
+            return None
+        latest_asset = next(
+            (a for a in assets if isinstance(a, dict) and a.get("name") == "latest.json"),
+            None,
+        )
+        if latest_asset is None or not isinstance(latest_asset.get("url"), str):
+            return None
+        asset_status, asset_body = _http_get(
+            latest_asset["url"],
+            accept="application/octet-stream",
+            token=token,
+        )
+        return asset_body if asset_status == 200 else None
+    except Exception:
+        return None
+
+
 def _publish_single_feed(
     *,
     gh_bin: str,
@@ -663,13 +738,40 @@ def _publish_single_feed(
         return
 
     title, notes = FEED_TITLES[preflight.feed_tag]
+    attempts = max(1, max_retries)
     with tempfile.TemporaryDirectory(prefix=f"sciget-{preflight.feed_tag}-") as tmp_dir:
         tmp_path = Path(tmp_dir)
         staged_latest, staged_sums = _stage_feed_files(tmp_path / "curr", manifest_bytes)
+
+        if preflight.action == "repair_checksums":
+            last_err = ""
+            for attempt in range(1, attempts + 1):
+                proc = _run_gh(
+                    gh_bin,
+                    [
+                        "release",
+                        "upload",
+                        preflight.feed_tag,
+                        str(staged_sums),
+                        "--repo",
+                        repo,
+                        "--clobber",
+                    ],
+                )
+                if proc.returncode == 0:
+                    print(f"Repaired {preflight.feed_tag}/SHA256SUMS.txt.")
+                    return
+                last_err = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+                if attempt < attempts and retry_delay > 0:
+                    time.sleep(retry_delay * attempt)
+            raise GuardError(
+                f"Failed to repair {preflight.feed_tag}/SHA256SUMS.txt after {attempts} attempt(s): {last_err}"
+            )
+
         feed_exists = preflight.feed_exists
         last_err = ""
 
-        for attempt in range(1, max(1, max_retries) + 1):
+        for attempt in range(1, attempts + 1):
             if feed_exists:
                 proc = _run_gh(
                     gh_bin,
@@ -709,53 +811,79 @@ def _publish_single_feed(
 
             last_err = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
             # If a bootstrap `create` partially created the release before failing asset upload,
-            # switch subsequent retry attempts to `upload --clobber`.
+            # switch subsequent retry attempts to `upload --clobber` (ignoring transient check errors).
             if not feed_exists:
-                check_status, _ = _http_get(
-                    f"{api_base.rstrip('/')}/repos/{repo}/releases/tags/{preflight.feed_tag}",
-                    accept="application/vnd.github+json",
-                    token=token,
-                )
-                if check_status == 200:
-                    feed_exists = True
+                try:
+                    check_status, _ = _http_get(
+                        f"{api_base.rstrip('/')}/repos/{repo}/releases/tags/{preflight.feed_tag}",
+                        accept="application/vnd.github+json",
+                        token=token,
+                    )
+                    if check_status == 200:
+                        feed_exists = True
+                except GuardError:
+                    pass
 
-            if attempt < max_retries and retry_delay > 0:
-                time.sleep(retry_delay)
+            if attempt < attempts and retry_delay > 0:
+                time.sleep(retry_delay * attempt)
 
-        # All upload attempts failed. If we clobbered an existing feed, restore the prior
-        # `latest.json` + `SHA256SUMS.txt` so the rolling feed is never left without a manifest.
+        # All upload attempts failed. Check the live feed BEFORE restoring so we NEVER roll back
+        # a `latest.json` that already updated (e.g., if `latest.json` succeeded and only
+        # `SHA256SUMS.txt` failed).
         if preflight.feed_exists and preflight.prev_manifest_bytes is not None:
-            backup_latest, backup_sums = _stage_feed_files(
-                tmp_path / "restore",
-                preflight.prev_manifest_bytes,
+            live_latest = _fetch_live_feed_latest_bytes(
+                repo=repo,
+                feed_tag=preflight.feed_tag,
+                api_base=api_base,
+                token=token,
             )
-            restore_proc = _run_gh(
-                gh_bin,
-                [
-                    "release",
-                    "upload",
-                    preflight.feed_tag,
-                    str(backup_latest),
-                    str(backup_sums),
-                    "--repo",
-                    repo,
-                    "--clobber",
-                ],
-            )
-            if restore_proc.returncode == 0:
+            if live_latest == manifest_bytes:
                 print(
-                    f"Restored previous {preflight.feed_tag}/latest.json after upload failure.",
+                    f"Live {preflight.feed_tag}/latest.json already reflects the new release; "
+                    "skipping rollback restore to avoid sequence regression.",
                     file=sys.stderr,
                 )
-            else:
-                print(
-                    f"::error::Failed to restore previous {preflight.feed_tag}/latest.json: "
-                    f"{restore_proc.stderr.strip()}",
-                    file=sys.stderr,
+            elif live_latest != preflight.prev_manifest_bytes:
+                backup_latest, backup_sums = _stage_feed_files(
+                    tmp_path / "restore",
+                    preflight.prev_manifest_bytes,
                 )
+                restored = False
+                restore_err = ""
+                for r_attempt in range(1, attempts + 1):
+                    if r_attempt > 1 and retry_delay > 0:
+                        time.sleep(retry_delay * r_attempt)
+                    restore_proc = _run_gh(
+                        gh_bin,
+                        [
+                            "release",
+                            "upload",
+                            preflight.feed_tag,
+                            str(backup_latest),
+                            str(backup_sums),
+                            "--repo",
+                            repo,
+                            "--clobber",
+                        ],
+                    )
+                    if restore_proc.returncode == 0:
+                        restored = True
+                        break
+                    restore_err = restore_proc.stderr.strip() or f"exit {restore_proc.returncode}"
+                if restored:
+                    print(
+                        f"Restored previous {preflight.feed_tag}/latest.json after upload failure.",
+                        file=sys.stderr,
+                    )
+                else:
+                    print(
+                        f"::error::Failed to restore previous {preflight.feed_tag}/latest.json "
+                        f"after {attempts} attempt(s): {restore_err}",
+                        file=sys.stderr,
+                    )
 
         raise GuardError(
-            f"Failed to publish {preflight.feed_tag} after {max_retries} attempt(s): {last_err}"
+            f"Failed to publish {preflight.feed_tag} after {attempts} attempt(s): {last_err}"
         )
 
 

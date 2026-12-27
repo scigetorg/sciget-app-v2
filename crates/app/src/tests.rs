@@ -1929,4 +1929,32 @@ fn t2_switching_update_channel_clears_stale_offers_downloads_and_invalidates_inf
         reloaded.update.check,
         UpdateCheckPhase::UpToDate { ref detail } if detail.contains(UpdateChannel::default_for_build().label())
     ));
+
+    // Runner's feed URL resolver must route Stable and Beta to their respective rolling feeds.
+    if std::env::var_os("SCIGET_UPDATE_FEED_URL").is_none()
+        && std::env::var_os("SCIGET_UPDATE_FEED_URL_STABLE").is_none()
+        && std::env::var_os("SCIGET_UPDATE_FEED_URL_BETA").is_none()
+    {
+        let stable_feed = crate::runner::update_check_feed_url(UpdateChannel::Stable);
+        let beta_feed = crate::runner::update_check_feed_url(UpdateChannel::Beta);
+        assert!(stable_feed.ends_with("/update-feed/latest.json"));
+        assert!(beta_feed.ends_with("/update-feed-beta/latest.json"));
+        assert_ne!(stable_feed, beta_feed);
+    }
+
+    // If a previous settings save failed (`last_settings_save_ok == false`), clicking the same
+    // channel button again retries persistence instead of returning early.
+    let mut retry_state = AppState::default_for_scene();
+    retry_state.set_update_channel(UpdateChannel::Stable);
+    assert!(!retry_state.last_settings_save_ok, "memory prefs reports non-durable save");
+    let durable_app_id = format!("org.sciget.desktop.retry.{}", uuid::Uuid::new_v4().simple());
+    let durable_prefs = rune::prefs::Prefs::open(&durable_app_id);
+    if durable_prefs.is_persistent() {
+        *retry_state.prefs.borrow_mut() = durable_prefs;
+        retry_state.set_update_channel(UpdateChannel::Stable);
+        assert!(
+            retry_state.last_settings_save_ok,
+            "clicking same channel after failed save must retry durable persistence"
+        );
+    }
 }

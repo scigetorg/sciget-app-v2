@@ -649,6 +649,8 @@ jobs:
             "$NDAPPX_PATH"
 
           # RPM supports `~` pre-release sorting since RPM 4.10 (0.1.0~alpha.1 < 0.1.0).
+          # Normalize `~` -> `.` in the copied filename so GitHub Releases asset names match
+          # `SHA256SUMS.txt` identically (GitHub rewrites `~` to `.` on release asset upload).
           RPM_VER="${VERSION//-/\~}"
           rpmbuild -bb packaging/linux/sciget-app-v2.spec \
             --define "_topdir $PWD/rpmbuild" \
@@ -657,7 +659,11 @@ jobs:
             --define "_desktop_file $PWD/packaging/linux/org.sciget.desktop.desktop" \
             --define "_icon_file $PWD/assets/icons/icon.png" \
             "${RPM_NDAPPX_ARGS[@]}"
-          cp rpmbuild/RPMS/*/*.rpm out/
+          for rpm_file in rpmbuild/RPMS/*/*.rpm; do
+            rpm_base="$(basename "$rpm_file")"
+            rpm_safe="${rpm_base//\~/.}"
+            cp "$rpm_file" "out/${rpm_safe}"
+          done
 
           tar --zstd -cf "out/Sciget-${TARGET_KEY}.tar.zst" -C dist-linux .
       - name: Smoke-test packaged Linux .tar.zst & .deb artifacts
