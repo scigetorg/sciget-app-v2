@@ -255,7 +255,7 @@ fn main() -> ExitCode {
         }
         _ => {
             eprintln!(
-                "Usage:\n  cargo run -p xtask -- snap-all [OUT_DIR]\n  cargo run -p xtask -- verify-openapi [PATH]\n  cargo run -p xtask -- generate-info-plist <OUT_PATH> <VERSION> [BUILD_NUMBER]\n  cargo run -p xtask -- stage-macos-bundle <APP_BIN> <NDAPPX_BIN|none> <OUT_APP_DIR> <VERSION> [BUILD_NUMBER] [ICON_ICNS]\n  cargo run -p xtask -- sign-macos-inside-out <APP> <HELPER> <ENTITLEMENTS> <IDENTITY> [--dry-run]\n  cargo run -p xtask -- keygen\n  cargo run -p xtask -- sign-manifest --version <VER> --sequence <N> --out <PATH> [--notes <TEXT>] --target <KEY>=<FILE>=<URL>...\n  cargo run -p xtask -- render-homebrew-cask --version <VER> --arm64-dmg <PATH> --x64-dmg <PATH> --out <PATH>"
+                "Usage:\n  cargo run -p xtask -- snap-all [OUT_DIR]\n  cargo run -p xtask -- verify-openapi [PATH]\n  cargo run -p xtask -- generate-info-plist <OUT_PATH> <VERSION> [BUILD_NUMBER]\n  cargo run -p xtask -- stage-macos-bundle <APP_BIN> <NDAPPX_BIN|none> <OUT_APP_DIR> <VERSION> [BUILD_NUMBER] [ICON_ICNS]\n  cargo run -p xtask -- sign-macos-inside-out <APP> <HELPER> <ENTITLEMENTS> <IDENTITY> [--dry-run]\n  cargo run -p xtask -- keygen\n  cargo run -p xtask -- sign-manifest --version <VER> [--channel stable|beta] --sequence <N> --out <PATH> [--notes <TEXT>] --target <KEY>=<FILE>=<URL>...\n  cargo run -p xtask -- render-homebrew-cask --version <VER> --arm64-dmg <PATH> --x64-dmg <PATH> --out <PATH>"
             );
             ExitCode::FAILURE
         }
@@ -928,6 +928,88 @@ mod tests {
             parsed["release"]["targets"]["darwin-aarch64"]["signature"]
                 .as_str()
                 .is_some_and(|s| !s.is_empty())
+        );
+    }
+
+    #[test]
+    fn sign_manifest_produces_distinct_channel_bound_signatures_for_stable_and_beta() {
+        let kp = generate_keypair().expect("keygen");
+        let payload = b"dual-channel-signed-release-archive";
+        let checksum = rune_update::packaging::sha256_checksum(payload);
+        let target = TargetArtifactInput {
+            target_key: "linux-x86_64".into(),
+            url: "https://github.com/scigetorg/sciget-app-v2/releases/download/v0.1.0/Sciget-linux-x86_64.tar.zst".into(),
+            size: payload.len() as u64,
+            checksum,
+            patches: Vec::new(),
+        };
+
+        let stable_json = build_and_sign_manifest(
+            &ManifestBuildInput {
+                app: "sciget-app-v2".into(),
+                artifact: "desktop".into(),
+                channel: "stable".into(),
+                sequence: 100,
+                version: "0.1.0".into(),
+                rollout_percent: 100,
+                required: false,
+                notes: None,
+                targets: vec![target.clone()],
+            },
+            Some(kp.secret_key()),
+        )
+        .expect("sign stable manifest");
+
+        let beta_json = build_and_sign_manifest(
+            &ManifestBuildInput {
+                app: "sciget-app-v2".into(),
+                artifact: "desktop".into(),
+                channel: "beta".into(),
+                sequence: 100,
+                version: "0.1.0".into(),
+                rollout_percent: 100,
+                required: false,
+                notes: None,
+                targets: vec![target],
+            },
+            Some(kp.secret_key()),
+        )
+        .expect("sign beta manifest");
+
+        let stable_doc: serde_json::Value = serde_json::from_str(&stable_json).unwrap();
+        let beta_doc: serde_json::Value = serde_json::from_str(&beta_json).unwrap();
+        assert_eq!(stable_doc["channel"], "stable");
+        assert_eq!(beta_doc["channel"], "beta");
+        assert_ne!(
+            stable_doc["release"]["targets"]["linux-x86_64"]["signature"],
+            beta_doc["release"]["targets"]["linux-x86_64"]["signature"],
+            "channel MUST be covered by Ed25519 signature"
+        );
+    }
+
+    #[test]
+    fn release_feed_guard_python_suite_passes() {
+        let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../scripts/test_release_feed_guard.py");
+        let python = if Command::new("python3")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            "python3"
+        } else {
+            "python"
+        };
+        let output = Command::new(python)
+            .arg("-B")
+            .arg(&script)
+            .output()
+            .expect("run release_feed_guard python tests");
+        assert!(
+            output.status.success(),
+            "release_feed_guard tests failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
         );
     }
 }

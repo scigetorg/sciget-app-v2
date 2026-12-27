@@ -6,7 +6,9 @@
 //!   (`SCIGET_UPDATE_PUBKEY` / `SCIGET_UPDATE_PUBKEY_NEXT`) so process-environment tampering
 //!   cannot hijack the trust root or update feed.
 //! - Runtime env overrides are permitted only in debug builds (`cfg(debug_assertions)`).
-//! - Manifests must match `UPDATE_APP_ID`, `UPDATE_ARTIFACT_ID`, and `UPDATE_CHANNEL`.
+//! - Manifests must match `UPDATE_APP_ID`, `UPDATE_ARTIFACT_ID`, and the selected
+//!   [`UpdateChannel`] (`"stable"` or `"beta"`). Cross-channel manifests are rejected both by
+//!   explicit channel check and because `channel` is covered by the Ed25519 signature.
 //! - Because `rune-update`'s Ed25519 signature covers `(app, artifact, channel, sequence, version,
 //!   target_key, size, sha256)` and NOT `url` or `notes`, the download URL is pinned to the
 //!   official GitHub release prefix derived from the signed `version` and unsigned `notes` are
@@ -22,6 +24,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use rune_update::model::Checksum;
 use rune_update::trust::{SequenceState, SignatureMode, TargetSigningMeta, TrustPolicy};
+pub use sciget_core::UpdateChannel;
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -29,15 +32,19 @@ use thiserror::Error;
 use url::Url;
 use uuid::Uuid;
 
-/// Rolling release feed URL that resolves even for prereleases (`0.1.0-alpha.*`).
+/// Rolling stable release feed URL (`channel: "stable"`).
 pub const DEFAULT_UPDATE_FEED_URL: &str =
     "https://github.com/scigetorg/sciget-app-v2/releases/download/update-feed/latest.json";
+/// Rolling beta/prerelease feed URL (`channel: "beta"`).
+pub const DEFAULT_BETA_UPDATE_FEED_URL: &str =
+    "https://github.com/scigetorg/sciget-app-v2/releases/download/update-feed-beta/latest.json";
 pub const RELEASE_DOWNLOAD_BASE_URL: &str =
     "https://github.com/scigetorg/sciget-app-v2/releases/download/";
 pub const RELEASE_TAG_BASE_URL: &str = "https://github.com/scigetorg/sciget-app-v2/releases/tag/";
 pub const UPDATE_APP_ID: &str = "sciget-app-v2";
 pub const UPDATE_ARTIFACT_ID: &str = "desktop";
 pub const UPDATE_CHANNEL: &str = "stable";
+pub const UPDATE_CHANNEL_BETA: &str = "beta";
 const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 /// Hard ceiling on downloaded release archive size (512 MiB).
 pub const MAX_UPDATE_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
@@ -71,32 +78,49 @@ pub fn configured_update_pubkeys() -> Vec<String> {
     keys
 }
 
-/// Returns the update manifest feed URL for this build.
-///
-/// Release builds always use `DEFAULT_UPDATE_FEED_URL`; debug builds allow overriding via
-/// `SCIGET_UPDATE_FEED_URL` for local loopback testing.
-pub fn configured_update_feed_url() -> String {
-    #[cfg(debug_assertions)]
-    if let Ok(raw) = std::env::var("SCIGET_UPDATE_FEED_URL")
-        && !raw.trim().is_empty()
-    {
-        return raw.trim().to_owned();
+/// Returns the canonical signed release feed URL for `channel`.
+pub const fn feed_url_for_channel(channel: UpdateChannel) -> &'static str {
+    match channel {
+        UpdateChannel::Stable => DEFAULT_UPDATE_FEED_URL,
+        UpdateChannel::Beta => DEFAULT_BETA_UPDATE_FEED_URL,
     }
-    DEFAULT_UPDATE_FEED_URL.to_owned()
+}
+
+/// Returns the update manifest feed URL for `channel`.
+///
+/// Release builds always use [`feed_url_for_channel`]; debug builds allow overriding via
+/// `SCIGET_UPDATE_FEED_URL_STABLE` / `SCIGET_UPDATE_FEED_URL_BETA` (or fallback
+/// `SCIGET_UPDATE_FEED_URL`) for local loopback testing.
+pub fn configured_update_feed_url_for_channel(channel: UpdateChannel) -> String {
+    #[cfg(debug_assertions)]
+    {
+        let channel_var = match channel {
+            UpdateChannel::Stable => "SCIGET_UPDATE_FEED_URL_STABLE",
+            UpdateChannel::Beta => "SCIGET_UPDATE_FEED_URL_BETA",
+        };
+        if let Ok(raw) = std::env::var(channel_var)
+            && !raw.trim().is_empty()
+        {
+            return raw.trim().to_owned();
+        }
+        if let Ok(raw) = std::env::var("SCIGET_UPDATE_FEED_URL")
+            && !raw.trim().is_empty()
+        {
+            return raw.trim().to_owned();
+        }
+    }
+    feed_url_for_channel(channel).to_owned()
+}
+
+/// Returns the stable update manifest feed URL for this build.
+pub fn configured_update_feed_url() -> String {
+    configured_update_feed_url_for_channel(UpdateChannel::Stable)
 }
 
 /// Returns the build-channel label (`"beta"` for SemVer prereleases, `"stable"` otherwise)
 /// matching `rune-update`'s channel-qualified `--version` banner contract.
-///
-/// Note: During the M4 single-feed prerelease bridge, the signed manifest feed still uses
-/// [`UPDATE_CHANNEL`] (`"stable"`) so existing `0.1.0-alpha.*` clients continue receiving updates
-/// seamlessly until separate `stable` / `beta` feeds are cut over together.
 pub fn build_channel_label(version: &str) -> &'static str {
-    if version.contains('-') {
-        "beta"
-    } else {
-        "stable"
-    }
+    UpdateChannel::for_version(version).as_str()
 }
 
 /// Formats the canonical `rune-update`-compatible version banner:
@@ -187,6 +211,18 @@ impl PersistedUpdateSequence {
             channel: channel.into(),
             last_sequence: state.last_sequence,
             last_digest: state.last_digest.clone(),
+        }
+    }
+
+    pub fn for_channel(channel: UpdateChannel, state: &SequenceState) -> Self {
+        Self::from_state(channel.as_str(), state)
+    }
+
+    pub fn update_channel(&self) -> Option<UpdateChannel> {
+        match self.channel.as_str() {
+            UPDATE_CHANNEL => Some(UpdateChannel::Stable),
+            UPDATE_CHANNEL_BETA => Some(UpdateChannel::Beta),
+            _ => None,
         }
     }
 
@@ -296,10 +332,11 @@ pub fn decode_ed25519_public_keys(keys_b64: &[&str]) -> Result<Vec<[u8; 32]>, Up
 }
 
 /// Parses and cryptographically verifies a canonical `rune-update` `schema: 1` manifest against
-/// `trusted_pubkeys_b64` and `previous_sequence`.
+/// `trusted_pubkeys_b64`, `expected_channel`, and `previous_sequence`.
 pub fn verify_signed_manifest(
     manifest_json: &str,
     trusted_pubkeys_b64: &[&str],
+    expected_channel: UpdateChannel,
     current_version: &str,
     target_key: &str,
     previous_sequence: Option<&SequenceState>,
@@ -321,9 +358,10 @@ pub fn verify_signed_manifest(
             doc.app, doc.artifact
         )));
     }
-    if doc.channel != UPDATE_CHANNEL {
+    let expected_channel_str = expected_channel.as_str();
+    if doc.channel != expected_channel_str {
         return Err(UpdateCheckError::Verification(format!(
-            "manifest channel mismatch: got '{}', expected '{UPDATE_CHANNEL}'",
+            "manifest channel mismatch: got '{}', expected '{expected_channel_str}'",
             doc.channel
         )));
     }
@@ -398,10 +436,11 @@ pub fn verify_signed_manifest(
 }
 
 /// Fetches a signed `latest.json` manifest over HTTPS (with HTTPS-only redirect enforcement)
-/// and verifies it. Loopback HTTP is accepted only in debug/test builds.
+/// and verifies it for `expected_channel`. Loopback HTTP is accepted only in debug/test builds.
 pub fn check_for_updates(
     feed_url: &str,
     trusted_pubkeys_b64: &[&str],
+    expected_channel: UpdateChannel,
     current_version: &str,
     target_key: &str,
     previous_sequence: Option<&SequenceState>,
@@ -432,6 +471,7 @@ pub fn check_for_updates(
     verify_signed_manifest(
         &body,
         trusted_pubkeys_b64,
+        expected_channel,
         current_version,
         target_key,
         previous_sequence,
@@ -788,6 +828,7 @@ mod tests {
         let (outcome, seq) = verify_signed_manifest(
             &manifest,
             &[pub_b64.as_str()],
+            UpdateChannel::Stable,
             "0.1.0-alpha.1",
             "linux-x86_64",
             None,
@@ -818,6 +859,7 @@ mod tests {
         let (up_to_date, _) = verify_signed_manifest(
             &manifest,
             &[pub_b64.as_str()],
+            UpdateChannel::Stable,
             "0.2.0",
             "linux-x86_64",
             Some(&seq),
@@ -840,6 +882,7 @@ mod tests {
             verify_signed_manifest(
                 &equiv_manifest,
                 &[pub_b64.as_str()],
+                UpdateChannel::Stable,
                 "0.1.0",
                 "linux-x86_64",
                 Some(&seq),
@@ -853,7 +896,14 @@ mod tests {
             &format!("\"size\": {}", payload.len() + 1),
         );
         assert!(matches!(
-            verify_signed_manifest(&tampered, &[pub_b64.as_str()], "0.1.0", "linux-x86_64", None),
+            verify_signed_manifest(
+                &tampered,
+                &[pub_b64.as_str()],
+                UpdateChannel::Stable,
+                "0.1.0",
+                "linux-x86_64",
+                None
+            ),
             Err(UpdateCheckError::Verification(_))
         ));
 
@@ -872,6 +922,7 @@ mod tests {
             verify_signed_manifest(
                 &rollback_manifest,
                 &[pub_b64.as_str()],
+                UpdateChannel::Stable,
                 "0.2.0",
                 "linux-x86_64",
                 Some(&seq),
@@ -902,7 +953,14 @@ mod tests {
             payload,
         );
         assert!(matches!(
-            verify_signed_manifest(&evil_url_manifest, &[pub_b64.as_str()], "0.1.0", "linux-x86_64", None),
+            verify_signed_manifest(
+                &evil_url_manifest,
+                &[pub_b64.as_str()],
+                UpdateChannel::Stable,
+                "0.1.0",
+                "linux-x86_64",
+                None
+            ),
             Err(UpdateCheckError::InvalidUrl(_))
         ));
 
@@ -918,25 +976,111 @@ mod tests {
             payload,
         );
         assert!(matches!(
-            verify_signed_manifest(&wrong_tag_url, &[pub_b64.as_str()], "0.1.0", "linux-x86_64", None),
+            verify_signed_manifest(
+                &wrong_tag_url,
+                &[pub_b64.as_str()],
+                UpdateChannel::Stable,
+                "0.1.0",
+                "linux-x86_64",
+                None
+            ),
             Err(UpdateCheckError::InvalidUrl(_))
         ));
 
-        // M1: Channel mismatch (beta on stable client) is rejected.
+        // Cross-channel spoofing: beta-signed manifest is rejected by Stable client,
+        // and even editing the JSON channel field to "stable" fails Ed25519 signature verification.
         let beta_manifest = make_manifest(
             Some(&kp),
             UPDATE_APP_ID,
             UPDATE_ARTIFACT_ID,
-            "beta",
+            UPDATE_CHANNEL_BETA,
             99,
             "0.2.0",
             good_url,
             payload,
         );
         assert!(matches!(
-            verify_signed_manifest(&beta_manifest, &[pub_b64.as_str()], "0.1.0", "linux-x86_64", None),
+            verify_signed_manifest(
+                &beta_manifest,
+                &[pub_b64.as_str()],
+                UpdateChannel::Stable,
+                "0.1.0",
+                "linux-x86_64",
+                None
+            ),
             Err(UpdateCheckError::Verification(_))
         ));
+        let tampered_beta_as_stable =
+            beta_manifest.replace("\"channel\": \"beta\"", "\"channel\": \"stable\"");
+        assert!(matches!(
+            verify_signed_manifest(
+                &tampered_beta_as_stable,
+                &[pub_b64.as_str()],
+                UpdateChannel::Stable,
+                "0.1.0",
+                "linux-x86_64",
+                None
+            ),
+            Err(UpdateCheckError::Verification(_))
+        ));
+
+        // Reverse cross-channel spoofing: stable-signed manifest is rejected by Beta client,
+        // and editing the JSON channel field to "beta" fails Ed25519 signature verification.
+        let stable_manifest = make_manifest(
+            Some(&kp),
+            UPDATE_APP_ID,
+            UPDATE_ARTIFACT_ID,
+            UPDATE_CHANNEL,
+            100,
+            "0.2.0",
+            good_url,
+            payload,
+        );
+        assert!(matches!(
+            verify_signed_manifest(
+                &stable_manifest,
+                &[pub_b64.as_str()],
+                UpdateChannel::Beta,
+                "0.1.0-alpha.5",
+                "linux-x86_64",
+                None
+            ),
+            Err(UpdateCheckError::Verification(_))
+        ));
+        let tampered_stable_as_beta =
+            stable_manifest.replace("\"channel\": \"stable\"", "\"channel\": \"beta\"");
+        assert!(matches!(
+            verify_signed_manifest(
+                &tampered_stable_as_beta,
+                &[pub_b64.as_str()],
+                UpdateChannel::Beta,
+                "0.1.0-alpha.5",
+                "linux-x86_64",
+                None
+            ),
+            Err(UpdateCheckError::Verification(_))
+        ));
+
+        // Beta client accepts legitimately beta-signed manifest (including stable SemVer releases
+        // re-signed for the beta feed so beta users are never stranded when stable ships).
+        let (beta_outcome, beta_seq) = verify_signed_manifest(
+            &beta_manifest,
+            &[pub_b64.as_str()],
+            UpdateChannel::Beta,
+            "0.1.0-alpha.5",
+            "linux-x86_64",
+            None,
+        )
+        .expect("beta client accepts beta-signed manifest");
+        assert!(matches!(
+            beta_outcome,
+            UpdateCheckOutcome::Available {
+                ref version,
+                sequence: 99,
+                ..
+            } if version == "0.2.0"
+        ));
+        assert_eq!(beta_seq.expect("beta sequence").last_sequence, 99);
 
         // App/artifact identity mismatch is rejected.
         let wrong_app = make_manifest(
@@ -950,7 +1094,14 @@ mod tests {
             payload,
         );
         assert!(matches!(
-            verify_signed_manifest(&wrong_app, &[pub_b64.as_str()], "0.1.0", "linux-x86_64", None),
+            verify_signed_manifest(
+                &wrong_app,
+                &[pub_b64.as_str()],
+                UpdateChannel::Stable,
+                "0.1.0",
+                "linux-x86_64",
+                None
+            ),
             Err(UpdateCheckError::Verification(_))
         ));
 
@@ -966,7 +1117,14 @@ mod tests {
             payload,
         );
         assert!(matches!(
-            verify_signed_manifest(&unsigned, &[pub_b64.as_str()], "0.1.0", "linux-x86_64", None),
+            verify_signed_manifest(
+                &unsigned,
+                &[pub_b64.as_str()],
+                UpdateChannel::Stable,
+                "0.1.0",
+                "linux-x86_64",
+                None
+            ),
             Err(UpdateCheckError::Verification(_))
         ));
 
@@ -982,13 +1140,27 @@ mod tests {
             payload,
         );
         assert!(matches!(
-            verify_signed_manifest(&valid, &[other_pub_b64.as_str()], "0.1.0", "linux-x86_64", None),
+            verify_signed_manifest(
+                &valid,
+                &[other_pub_b64.as_str()],
+                UpdateChannel::Stable,
+                "0.1.0",
+                "linux-x86_64",
+                None
+            ),
             Err(UpdateCheckError::Verification(_))
         ));
 
         // Missing target key returns TargetMissing.
         assert!(matches!(
-            verify_signed_manifest(&valid, &[pub_b64.as_str()], "0.1.0", "darwin-aarch64", None),
+            verify_signed_manifest(
+                &valid,
+                &[pub_b64.as_str()],
+                UpdateChannel::Stable,
+                "0.1.0",
+                "darwin-aarch64",
+                None
+            ),
             Err(UpdateCheckError::TargetMissing(_))
         ));
 
@@ -1001,9 +1173,47 @@ mod tests {
         // Oversized manifest body is rejected.
         let huge = " ".repeat(MAX_MANIFEST_BYTES + 1);
         assert!(matches!(
-            verify_signed_manifest(&huge, &[pub_b64.as_str()], "0.1.0", "linux-x86_64", None),
+            verify_signed_manifest(
+                &huge,
+                &[pub_b64.as_str()],
+                UpdateChannel::Stable,
+                "0.1.0",
+                "linux-x86_64",
+                None
+            ),
             Err(UpdateCheckError::TooLarge)
         ));
+
+        // Feed URL mapping strictly separates stable and beta rolling feeds, both via the static
+        // mapper and the runtime configured URL resolver.
+        assert_eq!(
+            feed_url_for_channel(UpdateChannel::Stable),
+            DEFAULT_UPDATE_FEED_URL
+        );
+        assert_eq!(
+            feed_url_for_channel(UpdateChannel::Beta),
+            DEFAULT_BETA_UPDATE_FEED_URL
+        );
+        assert!(DEFAULT_UPDATE_FEED_URL.ends_with("/update-feed/latest.json"));
+        assert!(DEFAULT_BETA_UPDATE_FEED_URL.ends_with("/update-feed-beta/latest.json"));
+        if std::env::var_os("SCIGET_UPDATE_FEED_URL").is_none()
+            && std::env::var_os("SCIGET_UPDATE_FEED_URL_STABLE").is_none()
+            && std::env::var_os("SCIGET_UPDATE_FEED_URL_BETA").is_none()
+        {
+            assert_eq!(
+                configured_update_feed_url_for_channel(UpdateChannel::Stable),
+                DEFAULT_UPDATE_FEED_URL
+            );
+            assert_eq!(
+                configured_update_feed_url_for_channel(UpdateChannel::Beta),
+                DEFAULT_BETA_UPDATE_FEED_URL
+            );
+            assert_ne!(
+                configured_update_feed_url_for_channel(UpdateChannel::Stable),
+                configured_update_feed_url_for_channel(UpdateChannel::Beta),
+                "runtime URL resolver must distinguish stable and beta feeds"
+            );
+        }
     }
 
     fn spawn_single_response_server(body: Vec<u8>) -> (String, std::thread::JoinHandle<()>) {
@@ -1163,5 +1373,91 @@ mod tests {
             linux_install_kind_for_exe(Path::new("/home/user/.local/bin/sciget-app-v2")),
             LinuxInstallKind::UserWritable
         );
+    }
+
+    #[test]
+    fn check_for_updates_end_to_end_enforces_channel_isolation_over_http() {
+        let kp = generate_keypair().expect("generate keypair");
+        let pub_b64 = kp.public_key_base64();
+        let payload = b"dual-channel-e2e-payload";
+
+        let stable_manifest = make_manifest(
+            Some(&kp),
+            UPDATE_APP_ID,
+            UPDATE_ARTIFACT_ID,
+            UPDATE_CHANNEL,
+            10,
+            "0.2.0",
+            "https://github.com/scigetorg/sciget-app-v2/releases/download/v0.2.0/Sciget-linux-x86_64.tar.zst",
+            payload,
+        );
+        let beta_manifest = make_manifest(
+            Some(&kp),
+            UPDATE_APP_ID,
+            UPDATE_ARTIFACT_ID,
+            UPDATE_CHANNEL_BETA,
+            20,
+            "0.2.0-beta.1",
+            "https://github.com/scigetorg/sciget-app-v2/releases/download/v0.2.0-beta.1/Sciget-linux-x86_64.tar.zst",
+            payload,
+        );
+
+        // Matching channels succeed over loopback HTTP.
+        let (stable_url, s1) = spawn_single_response_server(stable_manifest.as_bytes().to_vec());
+        let (out_s, seq_s) = check_for_updates(
+            &stable_url,
+            &[pub_b64.as_str()],
+            UpdateChannel::Stable,
+            "0.1.0",
+            "linux-x86_64",
+            None,
+        )
+        .expect("stable check accepts stable manifest");
+        let _ = s1.join();
+        assert!(matches!(out_s, UpdateCheckOutcome::Available { ref version, .. } if version == "0.2.0"));
+        assert_eq!(seq_s.expect("stable seq").last_sequence, 10);
+
+        let (beta_url, s2) = spawn_single_response_server(beta_manifest.as_bytes().to_vec());
+        let (out_b, seq_b) = check_for_updates(
+            &beta_url,
+            &[pub_b64.as_str()],
+            UpdateChannel::Beta,
+            "0.1.0-alpha.5",
+            "linux-x86_64",
+            None,
+        )
+        .expect("beta check accepts beta manifest");
+        let _ = s2.join();
+        assert!(matches!(out_b, UpdateCheckOutcome::Available { ref version, .. } if version == "0.2.0-beta.1"));
+        assert_eq!(seq_b.expect("beta seq").last_sequence, 20);
+
+        // Cross-channel manifests are rejected in both directions.
+        let (bad_stable_url, s3) = spawn_single_response_server(beta_manifest.into_bytes());
+        assert!(matches!(
+            check_for_updates(
+                &bad_stable_url,
+                &[pub_b64.as_str()],
+                UpdateChannel::Stable,
+                "0.1.0",
+                "linux-x86_64",
+                None,
+            ),
+            Err(UpdateCheckError::Verification(_))
+        ));
+        let _ = s3.join();
+
+        let (bad_beta_url, s4) = spawn_single_response_server(stable_manifest.into_bytes());
+        assert!(matches!(
+            check_for_updates(
+                &bad_beta_url,
+                &[pub_b64.as_str()],
+                UpdateChannel::Beta,
+                "0.1.0-alpha.5",
+                "linux-x86_64",
+                None,
+            ),
+            Err(UpdateCheckError::Verification(_))
+        ));
+        let _ = s4.join();
     }
 }

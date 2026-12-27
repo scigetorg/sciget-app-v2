@@ -13,8 +13,8 @@ use std::time::Duration;
 use rune::AppHandle;
 use sciget_adapters::{
     BuiltinVmAdapter, BuiltinVmDiagnostics, CatalogStore, ContainerError, PersistedUpdateSequence,
-    PreflightOutcome, PullOutcome, ShutdownOutcome, StartOutcome, UPDATE_CHANNEL,
-    UpdateCheckError, UpdateCheckOutcome, check_for_updates, configured_update_feed_url,
+    PreflightOutcome, PullOutcome, ShutdownOutcome, StartOutcome, UpdateChannel, UpdateCheckError,
+    UpdateCheckOutcome, check_for_updates, configured_update_feed_url_for_channel,
     configured_update_pubkeys, current_target_key, detect_macos_rosetta, detect_nfs_on_linux,
     detect_shared_host, download_and_verify_update_with_progress, expand_storage_dir,
     fetch_release_tags, private_update_download_dir, probe_container_engine, pull_container_image,
@@ -29,9 +29,7 @@ use sciget_core::{
 use sciget_ndappx::TcpGlassClient;
 use semver::Version;
 
-use crate::state::{
-    AppState, BackendStatus, UpdateCheckPhase, UpdateDownloadPhase, VerifiedUpdateOffer,
-};
+use crate::state::{AppState, BackendStatus, UpdateCheckRequest, VerifiedUpdateOffer};
 
 /// Destination for events and connected Glass streams emitted by background `EffectRunner` workers.
 pub trait EventSink: Send + Sync + 'static {
@@ -859,49 +857,50 @@ pub fn start_update_poller(handle: AppHandle<AppState>) {
 }
 
 fn run_scheduled_update_check(handle: &AppHandle<AppState>) -> bool {
-    let (tx, rx) = std::sync::mpsc::channel::<Option<(u64, Option<PersistedUpdateSequence>)>>();
+    let (tx, rx) = std::sync::mpsc::channel::<Option<UpdateCheckRequest>>();
     handle.update(move |state, _| {
-        if !state.settings.auto_check_updates || state.update.is_checking() {
+        if !state.settings.auto_check_updates {
             let _ = tx.send(None);
             return;
         }
-        state.update_check_req_id = state.update_check_req_id.wrapping_add(1);
-        let req_id = state.update_check_req_id;
-        state.update.check = UpdateCheckPhase::Checking;
-        let _ = tx.send(Some((req_id, state.update_sequence.clone())));
+        let _ = tx.send(state.prepare_update_check());
     });
-    let Ok(Some((req_id, prev_seq))) = rx.recv() else {
+    let Ok(Some(req)) = rx.recv() else {
         return false;
     };
     let (done_tx, done_rx) = std::sync::mpsc::channel::<bool>();
-    check_for_updates_async(handle.clone(), req_id, prev_seq, Some(done_tx));
+    check_for_updates_async(
+        handle.clone(),
+        req.req_id,
+        req.channel,
+        req.previous_sequence,
+        Some(done_tx),
+    );
     done_rx.recv().unwrap_or(false)
 }
 
-/// Fetches and cryptographically verifies a signed `rune-update` `latest.json` manifest.
-/// When `network_err_tx` is provided, sends `true` iff the check failed with a transient network
-/// error (used by `start_update_poller` to schedule a single retry).
+/// Resolves the signed update feed URL used by [`check_for_updates_async`] for `channel`.
+pub fn update_check_feed_url(channel: UpdateChannel) -> String {
+    configured_update_feed_url_for_channel(channel)
+}
+
+/// Fetches and cryptographically verifies a signed `rune-update` `latest.json` manifest for
+/// `channel`. When `network_err_tx` is provided, sends `true` iff the check failed with a
+/// transient network error (used by `start_update_poller` to schedule a single retry).
 pub fn check_for_updates_async(
     handle: AppHandle<AppState>,
     req_id: u64,
+    channel: UpdateChannel,
     previous_sequence: Option<PersistedUpdateSequence>,
     network_err_tx: Option<std::sync::mpsc::Sender<bool>>,
 ) {
     spawn_worker("sciget-check-updates", move || {
-        let feed_url = configured_update_feed_url();
+        let feed_url = update_check_feed_url(channel);
         let pubkeys = configured_update_pubkeys();
 
         if pubkeys.is_empty() {
             handle.update(move |state, _| {
-                if state.update_check_req_id != req_id {
-                    return;
-                }
-                state.update.check = UpdateCheckPhase::UpToDate {
-                    detail: format!(
-                        "v{} (signed update verification is enabled in official release builds)",
-                        env!("CARGO_PKG_VERSION")
-                    ),
-                };
+                state.apply_update_check_unconfigured(req_id, channel);
             });
             if let Some(tx) = network_err_tx {
                 let _ = tx.send(false);
@@ -913,11 +912,12 @@ pub fn check_for_updates_async(
         let target = current_target_key();
         let prev_seq_state = previous_sequence
             .as_ref()
-            .filter(|s| s.channel == UPDATE_CHANNEL)
+            .filter(|s| s.channel == channel.as_str())
             .map(PersistedUpdateSequence::to_sequence_state);
         match check_for_updates(
             &feed_url,
             &key_refs,
+            channel,
             env!("CARGO_PKG_VERSION"),
             target,
             prev_seq_state.as_ref(),
@@ -925,20 +925,14 @@ pub fn check_for_updates_async(
             Ok((UpdateCheckOutcome::UpToDate { current_version }, next_seq)) => {
                 let persisted = next_seq
                     .as_ref()
-                    .map(|s| PersistedUpdateSequence::from_state(UPDATE_CHANNEL, s));
+                    .map(|s| PersistedUpdateSequence::for_channel(channel, s));
                 handle.update(move |state, _| {
-                    if state.update_check_req_id != req_id {
-                        return;
-                    }
-                    if let Some(seq) = persisted
-                        && let Err(err) = state.save_update_sequence(seq)
-                    {
-                        state.update.check = UpdateCheckPhase::Error(err);
-                        return;
-                    }
-                    state.update.apply_up_to_date(format!(
-                        "You are up to date (v{current_version})"
-                    ));
+                    state.apply_update_check_up_to_date(
+                        req_id,
+                        channel,
+                        &current_version,
+                        persisted,
+                    );
                 });
                 if let Some(tx) = network_err_tx {
                     let _ = tx.send(false);
@@ -957,26 +951,17 @@ pub fn check_for_updates_async(
             )) => {
                 let persisted = next_seq
                     .as_ref()
-                    .map(|s| PersistedUpdateSequence::from_state(UPDATE_CHANNEL, s));
+                    .map(|s| PersistedUpdateSequence::for_channel(channel, s));
+                let offer = VerifiedUpdateOffer {
+                    channel,
+                    version,
+                    release_page_url,
+                    download_url,
+                    sha256_hex,
+                    size,
+                };
                 handle.update(move |state, _| {
-                    if state.update_check_req_id != req_id {
-                        return;
-                    }
-                    if let Some(seq) = persisted
-                        && let Err(err) = state.save_update_sequence(seq)
-                    {
-                        // Fail closed when anti-rollback sequence cannot be durably persisted.
-                        state.update.check = UpdateCheckPhase::Error(err);
-                        return;
-                    }
-                    state.push_log(format!("Signed update available: v{version}"));
-                    state.update.apply_offer(VerifiedUpdateOffer {
-                        version,
-                        release_page_url,
-                        download_url,
-                        sha256_hex,
-                        size,
-                    });
+                    state.apply_update_check_available(req_id, offer, persisted);
                 });
                 if let Some(tx) = network_err_tx {
                     let _ = tx.send(false);
@@ -986,11 +971,7 @@ pub fn check_for_updates_async(
                 let is_network = matches!(err, UpdateCheckError::Network(_));
                 let msg = err.to_string();
                 handle.update(move |state, _| {
-                    if state.update_check_req_id != req_id {
-                        return;
-                    }
-                    // Never clobber an already-verified offer or downloaded archive on check error.
-                    state.update.check = UpdateCheckPhase::Error(msg);
+                    state.apply_update_check_error(req_id, channel, msg);
                 });
                 if let Some(tx) = network_err_tx {
                     let _ = tx.send(is_network);
@@ -1014,16 +995,12 @@ pub fn download_verified_update_async(
             Err(err) => {
                 let msg = err.to_string();
                 handle.update(move |state, _| {
-                    if state.update_download_req_id != req_id
-                        || !state.update.matches_offer(&offer)
-                    {
-                        return;
-                    }
-                    state.push_log(format!("Verified update download refused: {msg}"));
-                    state.update.download = UpdateDownloadPhase::Error {
-                        version: offer.version,
-                        message: msg,
-                    };
+                    state.apply_update_download_error(
+                        req_id,
+                        &offer,
+                        "Verified update download refused",
+                        msg,
+                    );
                 });
                 return;
             }
@@ -1039,46 +1016,30 @@ pub fn download_verified_update_async(
             move |downloaded_bytes, total_bytes| {
                 let expected = progress_offer.clone();
                 progress_handle.update(move |state, _| {
-                    if state.update_download_req_id != req_id
-                        || !state.update.matches_offer(&expected)
-                    {
-                        return;
-                    }
-                    state.update.download = UpdateDownloadPhase::Downloading {
-                        version: expected.version,
+                    state.apply_update_download_progress(
+                        req_id,
+                        &expected,
                         downloaded_bytes,
                         total_bytes,
-                    };
+                    );
                 });
             },
         ) {
             Ok(saved_path) => {
                 let display_path = saved_path.display().to_string();
                 handle.update(move |state, _| {
-                    if state.update_download_req_id != req_id {
-                        return;
-                    }
-                    if state.update.apply_download_complete(&offer, display_path.clone()) {
-                        state.push_log(format!(
-                            "Verified update v{} (SHA-256 matched) saved to {display_path}",
-                            offer.version
-                        ));
-                    }
+                    state.apply_update_download_complete_guarded(req_id, &offer, display_path);
                 });
             }
             Err(err) => {
                 let msg = err.to_string();
                 handle.update(move |state, _| {
-                    if state.update_download_req_id != req_id
-                        || !state.update.matches_offer(&offer)
-                    {
-                        return;
-                    }
-                    state.push_log(format!("Verified update download failed: {msg}"));
-                    state.update.download = UpdateDownloadPhase::Error {
-                        version: offer.version,
-                        message: msg,
-                    };
+                    state.apply_update_download_error(
+                        req_id,
+                        &offer,
+                        "Verified update download failed",
+                        msg,
+                    );
                 });
             }
         }

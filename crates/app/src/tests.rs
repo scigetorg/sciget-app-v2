@@ -1089,7 +1089,12 @@ fn control_coverage_ledger_every_keyed_interactive_control_is_exercised() {
             ),
             (
                 SettingsTab::Updates,
-                &["btn-settings-toggle-updates", "btn-settings-check-updates"],
+                &[
+                    "btn-settings-toggle-updates",
+                    "btn-settings-channel-stable",
+                    "btn-settings-channel-beta",
+                    "btn-settings-check-updates",
+                ],
             ),
             (
                 SettingsTab::Advanced,
@@ -1356,7 +1361,9 @@ fn t2_tray_menu_and_keep_running_close_behavior() {
 
 #[test]
 fn t2_update_sequence_persists_non_regressing_and_separates_download_from_install() {
-    use sciget_adapters::{PersistedUpdateSequence, UPDATE_CHANNEL};
+    use sciget_adapters::{
+        PersistedUpdateSequence, UPDATE_CHANNEL, UPDATE_CHANNEL_BETA, UpdateChannel,
+    };
 
     use crate::state::{UpdateCheckPhase, UpdateDownloadPhase, VerifiedUpdateOffer};
 
@@ -1368,16 +1375,16 @@ fn t2_update_sequence_persists_non_regressing_and_separates_download_from_instal
     };
     // Memory-only Prefs must fail closed (Err) while still advancing the in-memory watermark.
     let mem_err = s
-        .save_update_sequence(seq.clone())
+        .save_update_sequence(UpdateChannel::Stable, seq.clone())
         .expect_err("memory-only prefs must fail closed");
     assert!(mem_err.contains("memory-only"), "got: {mem_err}");
     assert_eq!(
-        s.update_sequence,
-        Some(seq.clone()),
+        s.update_sequence_for(UpdateChannel::Stable),
+        Some(&seq),
         "in-memory watermark must still advance when durable persistence fails"
     );
 
-    // Durable Prefs succeeds and enforces monotonic non-regression.
+    // Durable Prefs succeeds and enforces independent per-channel monotonic non-regression.
     let durable_app_id = format!("org.sciget.desktop.test.{}", uuid::Uuid::new_v4().simple());
     let durable_prefs = rune::prefs::Prefs::open(&durable_app_id);
     if durable_prefs.is_persistent() {
@@ -1387,33 +1394,108 @@ fn t2_update_sequence_persists_non_regressing_and_separates_download_from_instal
             last_sequence: 8,
             last_digest: "sha256:cafebabe".into(),
         };
-        assert!(s.save_update_sequence(seq_next.clone()).is_ok());
-        assert_eq!(s.update_sequence, Some(seq_next));
+        assert!(
+            s.save_update_sequence(UpdateChannel::Stable, seq_next.clone())
+                .is_ok()
+        );
+        assert_eq!(
+            s.update_sequence_for(UpdateChannel::Stable),
+            Some(&seq_next)
+        );
+
+        // Beta maintains its own independent watermark under `update_sequence_beta_v1`, so a
+        // high Beta sequence never pollutes Stable (and vice versa).
+        let beta_seq = PersistedUpdateSequence {
+            channel: UPDATE_CHANNEL_BETA.into(),
+            last_sequence: 99,
+            last_digest: "sha256:beta99".into(),
+        };
+        assert!(
+            s.save_update_sequence(UpdateChannel::Beta, beta_seq.clone())
+                .is_ok()
+        );
+        assert_eq!(s.update_sequence_for(UpdateChannel::Beta), Some(&beta_seq));
+        assert_eq!(
+            s.update_sequence_for(UpdateChannel::Stable),
+            Some(&seq_next)
+        );
+
+        // Re-opening durable Prefs confirms Stable uses `update_sequence_v1` and Beta uses `update_sequence_beta_v1`.
+        let reopened = rune::prefs::Prefs::open(&durable_app_id);
+        assert!(reopened.get::<String>("update_sequence_v1").is_some());
+        assert!(reopened.get::<String>("update_sequence_beta_v1").is_some());
+
+        // Stable can still advance to 9 (< beta's 99), while Beta rejects rollback below 99.
+        let stable_9 = PersistedUpdateSequence {
+            channel: UPDATE_CHANNEL.into(),
+            last_sequence: 9,
+            last_digest: "sha256:stable9".into(),
+        };
+        assert!(
+            s.save_update_sequence(UpdateChannel::Stable, stable_9.clone())
+                .is_ok()
+        );
+        assert!(
+            s.save_update_sequence(
+                UpdateChannel::Beta,
+                PersistedUpdateSequence {
+                    channel: UPDATE_CHANNEL_BETA.into(),
+                    last_sequence: 98,
+                    last_digest: "sha256:beta98".into(),
+                },
+            )
+            .is_err()
+        );
+        // Same-sequence equivocation on Beta is rejected.
+        assert!(
+            s.save_update_sequence(
+                UpdateChannel::Beta,
+                PersistedUpdateSequence {
+                    channel: UPDATE_CHANNEL_BETA.into(),
+                    last_sequence: 99,
+                    last_digest: "sha256:different".into(),
+                },
+            )
+            .is_err()
+        );
     }
 
     // Stale lower sequence or mismatched channel must never regress the stored sequence.
-    let before = s.update_sequence.clone();
+    let before = s.update_sequence_for(UpdateChannel::Stable).cloned();
     assert!(
-        s.save_update_sequence(PersistedUpdateSequence {
-            channel: UPDATE_CHANNEL.into(),
-            last_sequence: 6,
-            last_digest: "sha256:old".into(),
-        })
+        s.save_update_sequence(
+            UpdateChannel::Stable,
+            PersistedUpdateSequence {
+                channel: UPDATE_CHANNEL.into(),
+                last_sequence: 6,
+                last_digest: "sha256:old".into(),
+            },
+        )
         .is_err()
     );
-    assert_eq!(s.update_sequence, before);
+    assert_eq!(
+        s.update_sequence_for(UpdateChannel::Stable).cloned(),
+        before
+    );
     assert!(
-        s.save_update_sequence(PersistedUpdateSequence {
-            channel: "beta".into(),
-            last_sequence: 99,
-            last_digest: "sha256:beta".into(),
-        })
+        s.save_update_sequence(
+            UpdateChannel::Stable,
+            PersistedUpdateSequence {
+                channel: UPDATE_CHANNEL_BETA.into(),
+                last_sequence: 199,
+                last_digest: "sha256:beta".into(),
+            },
+        )
         .is_err()
     );
-    assert_eq!(s.update_sequence, before);
+    assert_eq!(
+        s.update_sequence_for(UpdateChannel::Stable).cloned(),
+        before
+    );
 
     // When an update is available and Idle, both verified download and release page buttons are enabled.
     let offer_v2 = VerifiedUpdateOffer {
+        channel: s.settings.effective_update_channel(),
         version: "0.2.0".into(),
         release_page_url: "https://github.com/scigetorg/sciget-app-v2/releases/tag/v0.2.0".into(),
         download_url: "https://github.com/scigetorg/sciget-app-v2/releases/download/v0.2.0/Sciget-linux-x86_64.tar.zst".into(),
@@ -1474,6 +1556,7 @@ fn t2_update_sequence_persists_non_regressing_and_separates_download_from_instal
 
     // Superseded download completion (v0.2.0 finishing after v0.3.0 was offered) must NOT become Ready.
     let offer_v3 = VerifiedUpdateOffer {
+        channel: s.settings.effective_update_channel(),
         version: "0.3.0".into(),
         release_page_url: "https://github.com/scigetorg/sciget-app-v2/releases/tag/v0.3.0".into(),
         download_url: "https://github.com/scigetorg/sciget-app-v2/releases/download/v0.3.0/Sciget-linux-x86_64.tar.zst".into(),
@@ -1512,4 +1595,366 @@ fn t2_update_sequence_persists_non_regressing_and_separates_download_from_instal
     assert!(tab_rt.state.update.offer.is_none());
     assert_eq!(tab_rt.state.update.download, UpdateDownloadPhase::Idle);
     assert_eq!(tab_rt.state.update.top_bar_badge_label(), None);
+}
+
+#[test]
+fn t2_switching_update_channel_clears_stale_offers_downloads_and_invalidates_inflight_requests() {
+    use sciget_adapters::{PersistedUpdateSequence, UPDATE_CHANNEL, UPDATE_CHANNEL_BETA};
+    use sciget_core::UpdateChannel;
+
+    use crate::state::{UpdateCheckPhase, UpdateDownloadPhase, VerifiedUpdateOffer};
+
+    let mut s = AppState::default_for_scene();
+    // Unset channel follows build default without writing an explicit pin on unrelated saves.
+    assert_eq!(s.settings.update_channel, None);
+    let mut tx = Tx::default();
+    s.set_theme_with_tx(ThemeMode::Dark, &mut tx);
+    let saved_after_theme: sciget_core::Settings = serde_json::from_str(
+        &s.prefs
+            .borrow()
+            .get::<String>("settings_v1")
+            .expect("settings_v1 persisted after theme change"),
+    )
+    .unwrap();
+    assert_eq!(
+        saved_after_theme.update_channel, None,
+        "unrelated settings save must NOT lock in the build default channel"
+    );
+
+    // Explicitly clicking the channel that already matches the build default MUST persist `Some(ch)`.
+    s.overlay = Overlay::Settings(SettingsTab::Updates);
+    let mut pin_rt = Runtime::new(s, view, (980.0, 680.0), Env::new(false, 1.0));
+    pin_rt.frame(0.0);
+    let default_ch = UpdateChannel::default_for_build();
+    let default_btn = match default_ch {
+        UpdateChannel::Stable => "btn-settings-channel-stable",
+        UpdateChannel::Beta => "btn-settings-channel-beta",
+    };
+    click_key(&mut pin_rt, default_btn, 0.05);
+    assert_eq!(pin_rt.state.settings.update_channel, Some(default_ch));
+    let saved_after_pin: sciget_core::Settings = serde_json::from_str(
+        &pin_rt
+            .state
+            .prefs
+            .borrow()
+            .get::<String>("settings_v1")
+            .expect("settings_v1 written on explicit channel click"),
+    )
+    .unwrap();
+    assert_eq!(
+        saved_after_pin.update_channel,
+        Some(default_ch),
+        "explicitly clicking current default channel must persist Some(channel)"
+    );
+
+    // Now start from explicit Beta with an active offer + download, and switch to Stable.
+    pin_rt.update(|st: &mut AppState, _| {
+        st.settings.update_channel = Some(UpdateChannel::Beta);
+        let beta_offer = VerifiedUpdateOffer {
+            channel: UpdateChannel::Beta,
+            version: "0.2.0-beta.1".into(),
+            release_page_url:
+                "https://github.com/scigetorg/sciget-app-v2/releases/tag/v0.2.0-beta.1".into(),
+            download_url: "https://github.com/scigetorg/sciget-app-v2/releases/download/v0.2.0-beta.1/Sciget-linux-x86_64.tar.zst"
+                .into(),
+            sha256_hex: "b".repeat(64),
+            size: 42_000_000,
+        };
+        st.update.apply_offer(beta_offer.clone());
+        assert!(
+            st.update
+                .apply_download_complete(&beta_offer, "/tmp/sciget-beta-archive.tar.zst".into())
+        );
+    });
+    pin_rt.frame(0.1);
+    let prev_check_req = pin_rt.state.update_check_req_id;
+    let prev_dl_req = pin_rt.state.update_download_req_id;
+
+    // Click "Stable" in Settings -> Updates.
+    click_key(&mut pin_rt, "btn-settings-channel-stable", 0.2);
+    assert_eq!(
+        pin_rt.state.settings.update_channel,
+        Some(UpdateChannel::Stable)
+    );
+    assert_eq!(
+        pin_rt.state.settings.effective_update_channel(),
+        UpdateChannel::Stable
+    );
+    assert!(
+        pin_rt.state.update.offer.is_none(),
+        "stale beta offer must be cleared on channel switch"
+    );
+    assert_eq!(
+        pin_rt.state.update.download,
+        UpdateDownloadPhase::Idle,
+        "stale beta download must be cleared on channel switch"
+    );
+    assert_ne!(
+        pin_rt.state.update_check_req_id, prev_check_req,
+        "in-flight check req_id must advance on channel switch"
+    );
+    assert_ne!(
+        pin_rt.state.update_download_req_id, prev_dl_req,
+        "in-flight download req_id must advance on channel switch"
+    );
+    assert!(
+        matches!(pin_rt.state.update.check, UpdateCheckPhase::UpToDate { ref detail } if detail.contains("Stable")),
+        "channel switch must trigger a fresh check on the Stable channel, got {:?}",
+        pin_rt.state.update.check
+    );
+    let saved_stable: sciget_core::Settings = serde_json::from_str(
+        &pin_rt
+            .state
+            .prefs
+            .borrow()
+            .get::<String>("settings_v1")
+            .expect("settings_v1 persisted on switch to Stable"),
+    )
+    .unwrap();
+    assert_eq!(saved_stable.update_channel, Some(UpdateChannel::Stable));
+
+    // Clicking "Stable" again is a no-op (does not disturb a subsequent Stable offer).
+    let stable_offer = VerifiedUpdateOffer {
+        channel: UpdateChannel::Stable,
+        version: "0.2.0".into(),
+        release_page_url: "https://github.com/scigetorg/sciget-app-v2/releases/tag/v0.2.0".into(),
+        download_url: "https://github.com/scigetorg/sciget-app-v2/releases/download/v0.2.0/Sciget-linux-x86_64.tar.zst".into(),
+        sha256_hex: "a".repeat(64),
+        size: 50_000_000,
+    };
+    pin_rt.update(|st: &mut AppState, _| st.update.apply_offer(stable_offer.clone()));
+    pin_rt.frame(0.3);
+    click_key(&mut pin_rt, "btn-settings-channel-stable", 0.4);
+    assert_eq!(pin_rt.state.update.offer.as_ref(), Some(&stable_offer));
+
+    // Switching back to Beta clears the Stable offer and checks Beta.
+    click_key(&mut pin_rt, "btn-settings-channel-beta", 0.5);
+    assert_eq!(
+        pin_rt.state.settings.update_channel,
+        Some(UpdateChannel::Beta)
+    );
+    assert!(pin_rt.state.update.offer.is_none());
+    assert!(
+        matches!(pin_rt.state.update.check, UpdateCheckPhase::UpToDate { ref detail } if detail.contains("Beta")),
+        "switching to Beta must trigger a fresh check on Beta, got {:?}",
+        pin_rt.state.update.check
+    );
+
+    // Startup persistence reload (`load_persisted_state_from_prefs`) MUST load BOTH Stable and
+    // Beta watermarks, restore explicit `update_channel`, and reject mismatched channel entries.
+    let mut seeded_prefs = rune::prefs::Prefs::memory();
+    let stable_seq = PersistedUpdateSequence {
+        channel: UPDATE_CHANNEL.into(),
+        last_sequence: 11,
+        last_digest: "sha256:stable11".into(),
+    };
+    let beta_seq = PersistedUpdateSequence {
+        channel: UPDATE_CHANNEL_BETA.into(),
+        last_sequence: 77,
+        last_digest: "sha256:beta77".into(),
+    };
+    let saved_settings = sciget_core::Settings {
+        update_channel: Some(UpdateChannel::Beta),
+        ..sciget_core::Settings::default()
+    };
+    seeded_prefs
+        .set("settings_v1", &serde_json::to_string(&saved_settings).unwrap())
+        .unwrap();
+    seeded_prefs
+        .set(
+            "update_sequence_v1",
+            &serde_json::to_string(&stable_seq).unwrap(),
+        )
+        .unwrap();
+    seeded_prefs
+        .set(
+            "update_sequence_beta_v1",
+            &serde_json::to_string(&beta_seq).unwrap(),
+        )
+        .unwrap();
+
+    let mut reloaded = AppState::default_for_scene();
+    reloaded.load_persisted_state_from_prefs(&mut seeded_prefs, &mut tx);
+    assert_eq!(reloaded.settings.update_channel, Some(UpdateChannel::Beta));
+    assert_eq!(
+        reloaded.update_sequence_for(UpdateChannel::Stable),
+        Some(&stable_seq),
+        "startup must load Stable watermark from update_sequence_v1"
+    );
+    assert_eq!(
+        reloaded.update_sequence_for(UpdateChannel::Beta),
+        Some(&beta_seq),
+        "startup must load Beta watermark from update_sequence_beta_v1"
+    );
+
+    // Mismatched channel stored inside update_sequence_beta_v1 must be ignored at startup.
+    let mut bad_prefs = rune::prefs::Prefs::memory();
+    bad_prefs
+        .set(
+            "update_sequence_beta_v1",
+            &serde_json::to_string(&stable_seq).unwrap(),
+        )
+        .unwrap();
+    let mut clean_state = AppState::default_for_scene();
+    clean_state.load_persisted_state_from_prefs(&mut bad_prefs, &mut tx);
+    assert_eq!(clean_state.update_sequence_for(UpdateChannel::Beta), None);
+
+    // `prepare_update_check()` MUST pass the active channel's watermark (never Stable's for Beta!).
+    let beta_req = reloaded
+        .prepare_update_check()
+        .expect("prepare beta check");
+    assert_eq!(beta_req.channel, UpdateChannel::Beta);
+    assert_eq!(beta_req.previous_sequence, Some(beta_seq.clone()));
+
+    // Stale/wrong-channel check and download results MUST be dropped (including A -> B -> A race!).
+    let beta_offer = VerifiedUpdateOffer {
+        channel: UpdateChannel::Beta,
+        version: "0.2.0-beta.2".into(),
+        release_page_url: "https://github.com/scigetorg/sciget-app-v2/releases/tag/v0.2.0-beta.2"
+            .into(),
+        download_url: "https://github.com/scigetorg/sciget-app-v2/releases/download/v0.2.0-beta.2/Sciget-linux-x86_64.tar.zst"
+            .into(),
+        sha256_hex: "c".repeat(64),
+        size: 40_000_000,
+    };
+    // Wrong channel even with matching req_id is rejected:
+    assert!(!reloaded.apply_update_check_available(
+        beta_req.req_id,
+        stable_offer.clone(),
+        None
+    ));
+    assert!(!reloaded.apply_update_check_error(
+        beta_req.req_id,
+        UpdateChannel::Stable,
+        "wrong channel err".into()
+    ));
+    assert!(reloaded.update.offer.is_none());
+
+    // Switch Beta -> Stable -> Beta (A -> B -> A): old `beta_req.req_id` must be dropped!
+    reloaded.set_update_channel(UpdateChannel::Stable);
+    reloaded.update.check = UpdateCheckPhase::Idle;
+    let stable_req = reloaded
+        .prepare_update_check()
+        .expect("prepare stable check");
+    assert_eq!(stable_req.channel, UpdateChannel::Stable);
+    assert_eq!(stable_req.previous_sequence, Some(stable_seq));
+
+    reloaded.set_update_channel(UpdateChannel::Beta);
+    assert!(!reloaded.apply_update_check_available(
+        beta_req.req_id,
+        beta_offer.clone(),
+        None
+    ));
+    assert!(!reloaded.apply_update_check_up_to_date(
+        beta_req.req_id,
+        UpdateChannel::Beta,
+        "0.1.0-alpha.5",
+        None
+    ));
+    assert!(!reloaded.apply_update_check_error(
+        beta_req.req_id,
+        UpdateChannel::Beta,
+        "stale error".into()
+    ));
+    assert!(!reloaded.apply_update_check_unconfigured(beta_req.req_id, UpdateChannel::Beta));
+    assert!(reloaded.update.offer.is_none());
+
+    // Current req_id + matching channel applies cleanly; stale download req_id is dropped!
+    let fresh_beta_req_id = reloaded.update_check_req_id;
+    assert!(reloaded.apply_update_check_available(
+        fresh_beta_req_id,
+        beta_offer.clone(),
+        None
+    ));
+    assert_eq!(reloaded.update.offer.as_ref(), Some(&beta_offer));
+
+    let stale_dl_req = reloaded.update_download_req_id;
+    reloaded.update_download_req_id = stale_dl_req.wrapping_add(1);
+    let active_dl_req = reloaded.update_download_req_id;
+    assert!(!reloaded.apply_update_download_progress(stale_dl_req, &beta_offer, 10, 100));
+    assert!(!reloaded.apply_update_download_complete_guarded(
+        stale_dl_req,
+        &beta_offer,
+        "/tmp/stale.tar.zst".into()
+    ));
+    assert!(!reloaded.apply_update_download_error(
+        stale_dl_req,
+        &beta_offer,
+        "Failed",
+        "stale err".into()
+    ));
+    assert!(reloaded.apply_update_download_progress(active_dl_req, &beta_offer, 50, 100));
+    assert!(reloaded.apply_update_download_complete_guarded(
+        active_dl_req,
+        &beta_offer,
+        "/tmp/valid.tar.zst".into()
+    ));
+
+    // `reset_settings()` when active channel differs from build default MUST clear stale offers &
+    // downloads, advance BOTH check & download request IDs, and trigger a fresh check!
+    let other_ch = match UpdateChannel::default_for_build() {
+        UpdateChannel::Beta => UpdateChannel::Stable,
+        UpdateChannel::Stable => UpdateChannel::Beta,
+    };
+    reloaded.set_update_channel(other_ch);
+    let other_offer = VerifiedUpdateOffer {
+        channel: other_ch,
+        version: "0.9.0".into(),
+        release_page_url: "https://github.com/scigetorg/sciget-app-v2/releases/tag/v0.9.0".into(),
+        download_url: "https://github.com/scigetorg/sciget-app-v2/releases/download/v0.9.0/Sciget-linux-x86_64.tar.zst"
+            .into(),
+        sha256_hex: "d".repeat(64),
+        size: 10_000_000,
+    };
+    reloaded.update.apply_offer(other_offer.clone());
+    assert!(
+        reloaded
+            .update
+            .apply_download_complete(&other_offer, "/tmp/other.tar.zst".into())
+    );
+    let pre_reset_check_req = reloaded.update_check_req_id;
+    let pre_reset_dl_req = reloaded.update_download_req_id;
+
+    reloaded.reset_settings();
+    assert_eq!(reloaded.settings.update_channel, None);
+    assert_eq!(
+        reloaded.settings.effective_update_channel(),
+        UpdateChannel::default_for_build()
+    );
+    assert!(reloaded.update.offer.is_none());
+    assert_eq!(reloaded.update.download, UpdateDownloadPhase::Idle);
+    assert_ne!(reloaded.update_check_req_id, pre_reset_check_req);
+    assert_ne!(reloaded.update_download_req_id, pre_reset_dl_req);
+    assert!(matches!(
+        reloaded.update.check,
+        UpdateCheckPhase::UpToDate { ref detail } if detail.contains(UpdateChannel::default_for_build().label())
+    ));
+
+    // Runner's feed URL resolver must route Stable and Beta to their respective rolling feeds.
+    if std::env::var_os("SCIGET_UPDATE_FEED_URL").is_none()
+        && std::env::var_os("SCIGET_UPDATE_FEED_URL_STABLE").is_none()
+        && std::env::var_os("SCIGET_UPDATE_FEED_URL_BETA").is_none()
+    {
+        let stable_feed = crate::runner::update_check_feed_url(UpdateChannel::Stable);
+        let beta_feed = crate::runner::update_check_feed_url(UpdateChannel::Beta);
+        assert!(stable_feed.ends_with("/update-feed/latest.json"));
+        assert!(beta_feed.ends_with("/update-feed-beta/latest.json"));
+        assert_ne!(stable_feed, beta_feed);
+    }
+
+    // If a previous settings save failed (`last_settings_save_ok == false`), clicking the same
+    // channel button again retries persistence instead of returning early.
+    let mut retry_state = AppState::default_for_scene();
+    retry_state.set_update_channel(UpdateChannel::Stable);
+    assert!(!retry_state.last_settings_save_ok, "memory prefs reports non-durable save");
+    let durable_app_id = format!("org.sciget.desktop.retry.{}", uuid::Uuid::new_v4().simple());
+    let durable_prefs = rune::prefs::Prefs::open(&durable_app_id);
+    if durable_prefs.is_persistent() {
+        *retry_state.prefs.borrow_mut() = durable_prefs;
+        retry_state.set_update_channel(UpdateChannel::Stable);
+        assert!(
+            retry_state.last_settings_save_ok,
+            "clicking same channel after failed save must retry durable persistence"
+        );
+    }
 }

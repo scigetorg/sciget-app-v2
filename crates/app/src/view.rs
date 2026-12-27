@@ -8,6 +8,7 @@ use sciget_adapters::{configured_update_pubkeys, is_system_packaged_linux};
 use sciget_core::{
     Availability, BackendKind, CvmfsMode, DesktopSurfaceState, Event, GpuChoice, GpuOutcome,
     HomeMode, JupyterWindowState, Session, SettingsTab, StopReason, TelemetryConsent, ThemeMode,
+    UpdateChannel,
 };
 use sciget_ndappx::GlassInputEvent;
 
@@ -1701,6 +1702,7 @@ fn settings_tab_content(s: &AppState, k: &Kit, tab: SettingsTab) -> El {
             let session_active = s.session.is_active();
             let is_checking = s.update.is_checking();
             let is_downloading = s.update.is_downloading();
+            let active_channel = s.settings.effective_update_channel();
 
             let status_text = match &s.update.download {
                 UpdateDownloadPhase::Downloading {
@@ -1731,7 +1733,8 @@ fn settings_tab_content(s: &AppState, k: &Kit, tab: SettingsTab) -> El {
                     if let Some(ref offer) = s.update.offer {
                         let mb = (offer.size as f64) / (1024.0 * 1024.0);
                         format!(
-                            "Signed update v{} is available ({mb:.1} MiB, SHA-256 verified)",
+                            "Signed {} update v{} is available ({mb:.1} MiB, SHA-256 verified)",
+                            offer.channel.as_str(),
                             offer.version
                         )
                     } else {
@@ -1739,23 +1742,29 @@ fn settings_tab_content(s: &AppState, k: &Kit, tab: SettingsTab) -> El {
                             UpdateCheckPhase::Idle => {
                                 if system_managed {
                                     format!(
-                                        "Current version: v{} • Updates are managed by your system package manager (apt/dnf)",
-                                        env!("CARGO_PKG_VERSION")
+                                        "Current version: v{} • {} channel • Updates are managed by your system package manager (apt/dnf)",
+                                        env!("CARGO_PKG_VERSION"),
+                                        active_channel.label()
                                     )
                                 } else if has_signing_key {
                                     format!(
-                                        "Current version: v{} • Ed25519 signed manifest verification active",
-                                        env!("CARGO_PKG_VERSION")
+                                        "Current version: v{} • {} channel • Ed25519 signed manifest verification active",
+                                        env!("CARGO_PKG_VERSION"),
+                                        active_channel.label()
                                     )
                                 } else {
                                     format!(
-                                        "Current version: v{} • Signed update verification activates in official release builds",
-                                        env!("CARGO_PKG_VERSION")
+                                        "Current version: v{} • {} channel • Signed update verification activates in official release builds",
+                                        env!("CARGO_PKG_VERSION"),
+                                        active_channel.label()
                                     )
                                 }
                             }
                             UpdateCheckPhase::Checking => {
-                                "Checking signed release manifest…".into()
+                                format!(
+                                    "Checking signed {} release manifest…",
+                                    active_channel.as_str()
+                                )
                             }
                             UpdateCheckPhase::UpToDate { detail } => detail.clone(),
                             UpdateCheckPhase::Error(err) => format!("Update check failed: {err}"),
@@ -1901,6 +1910,59 @@ fn settings_tab_content(s: &AppState, k: &Kit, tab: SettingsTab) -> El {
                 }
             }
 
+            let channel_row = row()
+                .w_full()
+                .center_y()
+                .gap(space::S2)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .gap(space::S1)
+                        .child(text("Release channel").font(type_::BODY).color(k.c.text_base))
+                        .child(
+                            text(match active_channel {
+                                UpdateChannel::Stable => {
+                                    if env!("CARGO_PKG_VERSION").starts_with("0.1.0-") {
+                                        "Stable releases (includes pre-0.1.0 bridge updates until v0.1.0)"
+                                    } else {
+                                        "Stable releases only (recommended)"
+                                    }
+                                }
+                                UpdateChannel::Beta => {
+                                    "Pre-release alpha/beta builds plus stable releases"
+                                }
+                            })
+                            .font(k.ty.text_small)
+                            .color(k.c.text_muted),
+                        ),
+                )
+                .child(
+                    Button::new("Stable")
+                        .variant(if active_channel == UpdateChannel::Stable {
+                            ButtonVariant::Contrast
+                        } else {
+                            ButtonVariant::Neutral
+                        })
+                        .on_press(|st: &mut AppState| {
+                            st.set_update_channel(UpdateChannel::Stable);
+                        })
+                        .build(k)
+                        .key("btn-settings-channel-stable"),
+                )
+                .child(
+                    Button::new("Beta")
+                        .variant(if active_channel == UpdateChannel::Beta {
+                            ButtonVariant::Contrast
+                        } else {
+                            ButtonVariant::Neutral
+                        })
+                        .on_press(|st: &mut AppState| {
+                            st.set_update_channel(UpdateChannel::Beta);
+                        })
+                        .build(k)
+                        .key("btn-settings-channel-beta"),
+                );
+
             let mut panel = col()
                 .w_full()
                 .gap(space::S3)
@@ -1934,6 +1996,7 @@ fn settings_tab_content(s: &AppState, k: &Kit, tab: SettingsTab) -> El {
                             .key("btn-settings-toggle-updates"),
                         ),
                 )
+                .child(channel_row)
                 .child(
                     text(status_text)
                         .font(k.ty.text_small)
