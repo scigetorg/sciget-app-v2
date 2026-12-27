@@ -135,6 +135,15 @@ impl EffectRunner {
         }
     }
 
+    /// Retires an idle `NeurodeskAppX` supervisor after a launch failure ONLY if no newer launch
+    /// attempt has started since `expected_attempt`, without touching any container session.
+    pub fn force_drop_idle_vm_supervisor(&self, expected_attempt: u64) {
+        if expected_attempt != 0 && self.active_attempt.load(Ordering::Acquire) != expected_attempt {
+            return;
+        }
+        self.vm.force_drop_supervisor();
+    }
+
     /// Executes all background-thread `Effect`s in `effects`.
     /// UI-thread effects (`OpenJupyterWindow`, `CloseJupyterWindow`, `NotifySessionReady`,
     /// `FinishAppQuit`) are handled directly by `AppState::dispatch_with_tx`.

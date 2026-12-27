@@ -280,13 +280,11 @@ jobs:
 
           if [ "$SIGN_ENABLED" = "true" ]; then
             codesign --force --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$DMG_PATH"
-            if [ -n "$APPLE_NOTARY_APPLE_ID" ]; then
-              xcrun notarytool submit "$DMG_PATH" \
-                --keychain-profile "sciget-notary" \
-                --keychain "$RUNNER_TEMP/sciget-signing.keychain-db" \
-                --wait
-              xcrun stapler staple "$DMG_PATH"
-            fi
+            xcrun notarytool submit "$DMG_PATH" \
+              --keychain-profile "sciget-notary" \
+              --keychain "$RUNNER_TEMP/sciget-signing.keychain-db" \
+              --wait
+            xcrun stapler staple "$DMG_PATH"
           fi
 
           # Suppress macOS AppleDouble (`._*`) entries so tarballs preserve the bundle seal.
@@ -689,7 +687,6 @@ jobs:
       - name: Smoke-test packaged Linux .tar.zst, unpacked --install-linux & .deb artifacts
         env:
           VERSION: ${{ needs.resolve-metadata.outputs.version }}
-          IS_PRERELEASE: ${{ needs.resolve-metadata.outputs.is_prerelease }}
           DEB_ARCH: ${{ matrix.deb_arch }}
           TARGET_KEY: ${{ matrix.target_key }}
         run: |

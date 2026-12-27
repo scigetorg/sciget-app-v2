@@ -1,11 +1,12 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
 use std::process::{Command, Stdio};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use rune::prefs::Prefs;
 use rune::{AppHandle, ColorScheme, QuitCleanup, QuitReason, TextEdit, Tx};
@@ -15,6 +16,7 @@ use rune_update::service::{
     Answer as UpdaterAnswer, QuitDecision, QuitRequester, Snapshot as UpdaterSnapshot,
     Ticket as UpdaterTicket, UpdaterService,
 };
+use rune_update::store::FailedApply;
 use sciget_adapters::{
     BUNDLED_DOMAINS_JSON, BuiltinVmDiagnostics, CatalogSource, CatalogStore, InstallDeliveryMode,
     ManualUpdateOffer, PersistedUpdateSequence, PinnedFeed, RotatingLogWriter, ScigetUpdateHooks,
@@ -232,19 +234,27 @@ impl UpdateState {
         apply_error: Option<String>,
         manual_offer: Option<&ManualUpdateOffer>,
         verified_version: Option<&str>,
+        failed_apply: Option<&FailedApply>,
     ) -> bool {
         let before = self.clone();
         if let Some(ver) = verified_version.filter(|v| !v.trim().is_empty()) {
             self.last_seen_version = Some(ver.to_owned());
         }
+        let quarantined_failed =
+            failed_apply.filter(|fa| !fa.version.is_empty() && fa.version != snapshot.version);
+        if let Some(fa) = quarantined_failed {
+            self.apply_error_version = Some(fa.version.clone());
+        }
         if let Some(err) = apply_error {
-            self.apply_error_version = match &self.in_place {
-                UpdateInPlacePhase::Ready { version }
-                | UpdateInPlacePhase::Installing { version }
-                | UpdateInPlacePhase::Installed { version }
-                | UpdateInPlacePhase::Downloading { version, .. } => Some(version.clone()),
-                UpdateInPlacePhase::Idle => self.last_seen_version.clone(),
-            };
+            self.apply_error_version = quarantined_failed
+                .map(|fa| fa.version.clone())
+                .or_else(|| match &self.in_place {
+                    UpdateInPlacePhase::Ready { version }
+                    | UpdateInPlacePhase::Installing { version }
+                    | UpdateInPlacePhase::Installed { version }
+                    | UpdateInPlacePhase::Downloading { version, .. } => Some(version.clone()),
+                    UpdateInPlacePhase::Idle => self.last_seen_version.clone(),
+                });
             self.apply_error = Some(err);
         }
 
@@ -270,9 +280,26 @@ impl UpdateState {
                 self.in_place = UpdateInPlacePhase::Idle;
                 self.fallback_release_version = None;
                 self.last_seen_version = None;
-                self.apply_error = None;
-                self.apply_error_version = None;
-                self.apply_up_to_date(format!("You are up to date (v{})", snapshot.version));
+                if let Some(fa) = quarantined_failed {
+                    // `rune-update` suppresses a crash-quarantined release as `UpToDate` on
+                    // scheduled checks; preserve the rollback explanation instead of claiming
+                    // the user is up to date!
+                    self.apply_error_version = Some(fa.version.clone());
+                    if self.apply_error.is_none() {
+                        self.apply_error = Some(format!(
+                            "v{} failed to start and was rolled back; click Check for Updates Now to retry",
+                            fa.version
+                        ));
+                    }
+                    self.apply_up_to_date(format!(
+                        "Running v{} (v{} was rolled back — click Check for Updates Now to retry)",
+                        snapshot.version, fa.version
+                    ));
+                } else {
+                    self.apply_error = None;
+                    self.apply_error_version = None;
+                    self.apply_up_to_date(format!("You are up to date (v{})", snapshot.version));
+                }
             }
             UpdaterView::Downloading(version) => {
                 let (step, downloaded_bytes, total_bytes) = match snapshot.progress {
@@ -349,17 +376,14 @@ impl UpdateState {
             }
             UpdaterView::Error(message) => {
                 // Never clobber an already-verified manual offer or staged in-place update.
+                // Critically, NEVER synthesize a manual-download fallback here: `rune-update`
+                // routes recoverable staging failures to `DownloadRequired` via
+                // `FallbackAwarePlatform`, while routing verification/signature/downgrade/
+                // equivocation failures strictly to `Error` so tampered assets are never offered
+                // for unverified manual installation.
                 if !self.is_in_place_ready() {
-                    if let UpdateInPlacePhase::Downloading { ref version, .. } = self.in_place {
-                        self.last_seen_version = Some(version.clone());
-                    }
                     self.in_place = UpdateInPlacePhase::Idle;
-                    if self.offer.is_none() && self.fallback_release_version.is_none() {
-                        self.fallback_release_version = self
-                            .last_seen_version
-                            .clone()
-                            .or_else(|| snapshot.staging.clone());
-                    }
+                    self.fallback_release_version = None;
                 }
                 self.check = UpdateCheckPhase::Error(message.clone());
             }
@@ -853,7 +877,7 @@ impl AppState {
         };
         let install_ticket = self.pending_install_ticket;
         let check_ticket = self.pending_check_ticket;
-        let (snapshot, mut apply_error, handoff_quit, install_answer, check_answer) = {
+        let (snapshot, mut apply_error, failed_apply, handoff_quit, install_answer, check_answer) = {
             let mut svc = svc_rc.borrow_mut();
             let _ = svc.poll();
             let install_ans = install_ticket.and_then(|t| svc.take_answer(t));
@@ -861,6 +885,7 @@ impl AppState {
             (
                 svc.snapshot().clone(),
                 svc.take_apply_error(),
+                svc.failed_apply().cloned(),
                 svc.take_handoff_quit(),
                 install_ans,
                 check_ans,
@@ -871,14 +896,23 @@ impl AppState {
             if let UpdaterAnswer::Installed(Err(err)) = ans
                 && apply_error.is_none()
             {
-                apply_error = Some(err);
+                if is_cancelled_apply_error(&err) {
+                    self.status_notice = Some("Update restart cancelled".into());
+                } else {
+                    apply_error = Some(err);
+                }
             }
         }
         if check_answer.is_some() {
             self.pending_check_ticket = None;
         }
         if let Some(ref err) = apply_error {
-            self.push_log(format!("Update apply failed: {err}"));
+            if is_cancelled_apply_error(err) {
+                self.status_notice = Some("Update restart cancelled".into());
+                apply_error = None;
+            } else {
+                self.push_log(format!("Update apply failed: {err}"));
+            }
         }
         let manual_offer = self
             .manual_update_offer
@@ -895,6 +929,7 @@ impl AppState {
             apply_error,
             manual_offer.as_ref(),
             verified_ver.as_deref(),
+            failed_apply.as_ref(),
         );
         if handoff_quit {
             if self.session.is_active() {
@@ -963,11 +998,11 @@ impl AppState {
         self.update.apply_error_version = None;
         if let Some(svc_rc) = self.updater_service.clone() {
             self.update.check = UpdateCheckPhase::Checking;
-            let (ticket, immediate_answer, snapshot) = {
+            let (ticket, immediate_answer, snapshot, failed_apply) = {
                 let mut svc = svc_rc.borrow_mut();
                 let ticket = svc.check();
                 let ans = svc.take_answer(ticket);
-                (ticket, ans, svc.snapshot().clone())
+                (ticket, ans, svc.snapshot().clone(), svc.failed_apply().cloned())
             };
             if immediate_answer.is_some() {
                 self.pending_check_ticket = None;
@@ -986,6 +1021,7 @@ impl AppState {
                     None,
                     manual_offer.as_ref(),
                     verified_ver.as_deref(),
+                    failed_apply.as_ref(),
                 );
             } else {
                 self.pending_check_ticket = Some(ticket);
@@ -1031,20 +1067,32 @@ impl AppState {
                     ));
                     return;
                 }
-                match relaunch_installed_executable() {
-                    Ok(()) => {
-                        self.jupyter_host.close();
-                        self.glass_host.close();
-                        if let Some(writer) = self.log_writer.take() {
-                            writer.shutdown();
+                #[cfg(target_os = "linux")]
+                {
+                    match relaunch_installed_linux_executable(recorded_startup_exe()) {
+                        Ok(()) => {
+                            self.jupyter_host.close();
+                            self.glass_host.close();
+                            if let Some(writer) = self.log_writer.take() {
+                                writer.shutdown();
+                            }
+                            tx.quit();
                         }
-                        tx.quit();
+                        Err(err) => {
+                            self.push_log(format!("Update relaunch failed: {err}"));
+                            self.update.apply_error = Some(err);
+                            self.update.apply_error_version = Some(version);
+                        }
                     }
-                    Err(err) => {
-                        self.push_log(format!("Update relaunch failed: {err}"));
-                        self.update.apply_error = Some(err);
-                        self.update.apply_error_version = Some(version);
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    self.jupyter_host.close();
+                    self.glass_host.close();
+                    if let Some(writer) = self.log_writer.take() {
+                        writer.shutdown();
                     }
+                    tx.relaunch();
                 }
             }
             UpdateInPlacePhase::Ready { version } => {
@@ -1055,24 +1103,39 @@ impl AppState {
                     self.update.in_place = UpdateInPlacePhase::Installing {
                         version: version.clone(),
                     };
-                    let (ticket, immediate_answer, mut apply_error, snapshot) = {
+                    let (ticket, immediate_answer, mut apply_error, snapshot, failed_apply) = {
                         let mut svc = svc_rc.borrow_mut();
                         let ticket = svc.install();
                         let ans = svc.take_answer(ticket);
-                        (ticket, ans, svc.take_apply_error(), svc.snapshot().clone())
+                        (
+                            ticket,
+                            ans,
+                            svc.take_apply_error(),
+                            svc.snapshot().clone(),
+                            svc.failed_apply().cloned(),
+                        )
                     };
                     if let Some(ans) = immediate_answer {
                         self.pending_install_ticket = None;
                         if let UpdaterAnswer::Installed(Err(err)) = ans
                             && apply_error.is_none()
                         {
-                            apply_error = Some(err);
+                            if is_cancelled_apply_error(&err) {
+                                self.status_notice = Some("Update restart cancelled".into());
+                            } else {
+                                apply_error = Some(err);
+                            }
                         }
                     } else {
                         self.pending_install_ticket = Some(ticket);
                     }
                     if let Some(ref err) = apply_error {
-                        self.push_log(format!("Update apply failed: {err}"));
+                        if is_cancelled_apply_error(err) {
+                            self.status_notice = Some("Update restart cancelled".into());
+                            apply_error = None;
+                        } else {
+                            self.push_log(format!("Update apply failed: {err}"));
+                        }
                     }
                     let manual_offer = self
                         .manual_update_offer
@@ -1089,6 +1152,7 @@ impl AppState {
                         apply_error,
                         manual_offer.as_ref(),
                         verified_ver.as_deref(),
+                        failed_apply.as_ref(),
                     );
                 } else {
                     self.update.in_place = UpdateInPlacePhase::Installing { version };
@@ -1348,6 +1412,12 @@ impl AppState {
         }
         let was_failed = matches!(self.session, Session::Failed { .. });
         let is_dismiss_failure = matches!(event, Event::DismissFailure);
+        let failed_attempt_id = match &event {
+            Event::Failed { attempt, .. } | Event::BackendExitedUnexpectedly { attempt, .. } => {
+                attempt.0
+            }
+            _ => 0,
+        };
         let effects = step(&mut self.session, event);
         self.session_active_flag
             .store(self.session.is_active(), Ordering::Release);
@@ -1356,6 +1426,10 @@ impl AppState {
         // (ignoring stale/stopping errors and capturing terminal shutdown timeouts), and offload
         // disk I/O onto the bounded background log writer thread so the UI never blocks.
         let entered_failed = !was_failed && matches!(self.session, Session::Failed { .. });
+        let is_shutdown_timeout = matches!(
+            &self.session,
+            Session::Failed { error, .. } if error.code == "shutdown_timeout"
+        );
         if entered_failed
             && let Session::Failed { spec, error, .. } = &self.session
             && let Some(ref writer) = self.log_writer
@@ -1382,20 +1456,22 @@ impl AppState {
                 on_written,
             );
         }
-        // When a launch fails or is dismissed, cleanly retire any idle NeurodeskAppX supervisor
-        // so it does not linger and keep Restart & Apply blocked until app exit.
+        // When a launch fails or is dismissed (excluding `shutdown_timeout`, where the VM may
+        // still be shutting down cleanly), cleanly retire any idle NeurodeskAppX supervisor scoped
+        // to that attempt without touching any container session so Restart & Apply is unblocked.
         if (entered_failed || is_dismiss_failure)
+            && !is_shutdown_timeout
             && !self.session.is_active()
             && let Some(runner) = self.runner.clone()
             && runner.has_active_supervisor()
         {
             if let Some(handle) = self.app_handle.clone() {
                 let _ = rune::task::spawn("sciget-idle-supervisor-cleanup", move || {
-                    runner.force_drop_supervisor();
+                    runner.force_drop_idle_vm_supervisor(failed_attempt_id);
                     handle.update(|_, _| {});
                 });
             } else {
-                runner.force_drop_supervisor();
+                runner.force_drop_idle_vm_supervisor(failed_attempt_id);
             }
         }
         self.execute_effects(&effects, tx);
@@ -2080,39 +2156,68 @@ pub const SCENES: &[SceneEntry] = &[
     }),
 ];
 
-/// Relaunches the currently installed executable detached so a build that is already updated
-/// on disk (`UpdaterView::Installed`) starts cleanly as the current process exits.
-fn relaunch_installed_executable() -> Result<(), String> {
-    let exe = std::env::current_exe()
-        .map_err(|e| format!("could not locate current executable: {e}"))?;
+static STARTUP_EXE: OnceLock<Option<PathBuf>> = OnceLock::new();
 
-    #[cfg(target_os = "macos")]
-    if let Ok(canon) = exe.canonicalize()
-        && let Some(bundle) = rune_update::macos::bundle_root_from_exe(&canon)
+/// Captures the executable path at startup before any in-place Linux directory swap can move
+/// `/proc/self/exe` onto a deleted/renamed backup directory.
+pub fn record_startup_exe() {
+    let _ = STARTUP_EXE.get_or_init(|| std::env::current_exe().ok());
+}
+
+#[cfg(target_os = "linux")]
+fn recorded_startup_exe() -> Option<&'static Path> {
+    STARTUP_EXE
+        .get_or_init(|| std::env::current_exe().ok())
+        .as_deref()
+}
+
+fn is_cancelled_apply_error(msg: &str) -> bool {
+    let lower = msg.trim().to_ascii_lowercase();
+    lower == "update cancelled" || lower == "update canceled" || lower == "cancelled"
+}
+
+/// Resolves the replacement executable path for Linux `"Restart to Finish"` (`Installed` state).
+///
+/// Prefers `startup_exe` (recorded before any `RENAME_EXCHANGE` directory swap, so
+/// `<root>/bin/sciget-app-v2` resolves to the newly swapped binary rather than `/proc/self/exe`
+/// pointing at `… (deleted)`), falling back to `current_exe` only if it is a live regular file.
+pub fn resolve_linux_relaunch_exe(
+    startup_exe: Option<&Path>,
+    current_exe: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let is_valid_live_exe = |p: &Path| {
+        !p.to_string_lossy().ends_with(" (deleted)")
+            && std::fs::metadata(p).is_ok_and(|m| m.is_file())
+    };
+    if let Some(path) = startup_exe
+        && is_valid_live_exe(path)
     {
-        Command::new("/usr/bin/open")
-            .arg("-n")
-            .arg(&bundle)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| format!("could not relaunch {}: {e}", bundle.display()))?;
-        return Ok(());
+        return Ok(path.to_path_buf());
     }
+    if let Some(path) = current_exe
+        && is_valid_live_exe(path)
+    {
+        return Ok(path.to_path_buf());
+    }
+    Err("could not locate the installed Sciget executable on disk — please reopen Sciget manually"
+        .to_owned())
+}
 
-    let mut cmd = Command::new(&exe);
-    cmd.stdin(Stdio::null())
+/// Spawns the swapped Linux executable with `RUNE_RELAUNCH_AFTER=<pid>` so Rune's `Handoff::init()`
+/// waits for this process to exit and release its single-instance lock before starting.
+#[cfg(target_os = "linux")]
+fn relaunch_installed_linux_executable(startup_exe: Option<&Path>) -> Result<(), String> {
+    let current = std::env::current_exe().ok();
+    let exe = resolve_linux_relaunch_exe(startup_exe, current.as_deref())?;
+    Command::new(&exe)
+        .env("RUNE_RELAUNCH_AFTER", std::process::id().to_string())
+        .env_remove("RUNE_INSTANCE_HANDED")
+        .env_remove("RUNE_INSPECT_SOCKET")
+        .env_remove("RUNE_INSPECT_BACKGROUND")
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
-    }
-    cmd.spawn()
+        .stderr(Stdio::null())
+        .spawn()
         .map_err(|e| format!("could not relaunch {}: {e}", exe.display()))?;
     Ok(())
 }

@@ -221,6 +221,18 @@ impl BuiltinVmAdapter {
         if is_cancelled() {
             return PreflightOutcome::Cancelled;
         }
+        // If an idle failed supervisor is finishing its bounded teardown in the background,
+        // wait briefly for it to exit so a quick Retry never runs two NeurodeskAppX instances
+        // concurrently.
+        let teardown_deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while self.active_teardowns.load(Ordering::Acquire) > 0
+            && std::time::Instant::now() < teardown_deadline
+        {
+            if is_cancelled() {
+                return PreflightOutcome::Cancelled;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
         let executable = match self.resolved_executable() {
             Ok(p) => p,
             Err(msg) => {

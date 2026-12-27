@@ -1823,7 +1823,23 @@ fn settings_tab_content(s: &AppState, k: &Kit, tab: SettingsTab) -> El {
                                 }
                                 UpdateCheckPhase::UpToDate { detail } => detail.clone(),
                                 UpdateCheckPhase::Error(err) => {
-                                    format!("Update check failed: {err}")
+                                    let lower = err.to_ascii_lowercase();
+                                    if lower.contains("signature")
+                                        || lower.contains("checksum")
+                                        || lower.contains("sha256")
+                                        || lower.contains("sha-256")
+                                        || lower.contains("verif")
+                                        || lower.contains("downgrade")
+                                        || lower.contains("rollback")
+                                        || lower.contains("equivocation")
+                                        || lower.contains("tamper")
+                                    {
+                                        format!(
+                                            "Update failed verification ({err}) — do not install manually."
+                                        )
+                                    } else {
+                                        format!("Update check failed: {err}")
+                                    }
                                 }
                             }
                         }

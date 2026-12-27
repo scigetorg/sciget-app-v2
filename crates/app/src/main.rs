@@ -125,6 +125,10 @@ fn main() {
     // process environment variables.
     rune_update::apply::run_if_asked_with(build_apply_host_config(env!("CARGO_PKG_VERSION")));
 
+    // Record the pre-swap executable path at startup so Linux "Restart to Finish" can launch the
+    // swapped replacement at `<root>/bin/sciget-app-v2` even if `/proc/self/exe` becomes deleted.
+    state::record_startup_exe();
+
     // Match argv[1] == "--version" cleanly before single_instance/GPU init so `rune-update`
     // staging verification and release smoke checks get the channel-qualified banner and exit 0.
     if std::env::args_os()

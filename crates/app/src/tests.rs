@@ -1547,7 +1547,7 @@ fn t2_apply_gate_blocks_active_session_and_live_supervisor_while_allowing_backgr
         version: "0.1.0-alpha.5".into(),
         channel: "stable".into(),
     };
-    assert!(s.update.sync_from_service(&ready_snap, None, None, None));
+    assert!(s.update.sync_from_service(&ready_snap, None, None, None, None));
     assert_eq!(
         s.update.in_place,
         UpdateInPlacePhase::Ready {
@@ -1595,14 +1595,14 @@ fn t2_apply_gate_blocks_active_session_and_live_supervisor_while_allowing_backgr
         version: "0.1.0-alpha.5".into(),
         channel: "stable".into(),
     };
-    assert!(staging_state.update.sync_from_service(&dl_snap, None, None, None));
+    assert!(staging_state.update.sync_from_service(&dl_snap, None, None, None, None));
     assert_eq!(
         staging_state.update.top_bar_badge_label().as_deref(),
         Some("Updating 50%")
     );
 
     // 3. Active session blocks Restart & Apply in UI, action handler, and QuitReason::Update hook.
-    assert!(staging_state.update.sync_from_service(&ready_snap, None, None, None));
+    assert!(staging_state.update.sync_from_service(&ready_snap, None, None, None, None));
     assert!(staging_state.update_apply_blocked());
     let mut active_rt = Runtime::new(
         staging_state.clone(),
@@ -1694,6 +1694,7 @@ fn t2_apply_gate_blocks_active_session_and_live_supervisor_while_allowing_backgr
     sup_state.update.sync_from_service(
         &err_snap,
         Some("previous swap rolled back".into()),
+        None,
         None,
         None,
     );
@@ -1871,54 +1872,146 @@ fn t2_update_error_fallback_ticket_clearing_and_installed_relaunch() {
         channel: "stable".into(),
     };
     s.update
-        .sync_from_service(&dl_indeterminate, None, None, Some("0.2.0"));
+        .sync_from_service(&dl_indeterminate, None, None, Some("0.2.0"), None);
     assert_eq!(
         s.update.top_bar_badge_label().as_deref(),
         Some("Updating…"),
         "zero/unknown total bytes must show indeterminate label"
     );
 
-    // 2. Staging failure preserves verified version for "Open Release Page" fallback.
-    let stage_err = UpdaterSnapshot {
-        state: UpdaterView::Error("tar unpack failed".into()),
+    // 2. Security/verification failure (UpdaterView::Error) must NEVER degrade to manual download!
+    let verify_err = UpdaterSnapshot {
+        state: UpdaterView::Error("SHA-256 checksum mismatch".into()),
         progress: None,
         staging: None,
         version: "0.1.0-alpha.5".into(),
         channel: "stable".into(),
     };
     s.update
-        .sync_from_service(&stage_err, None, None, Some("0.2.0"));
+        .sync_from_service(&verify_err, None, None, Some("0.2.0"), None);
     assert_eq!(
-        s.update.fallback_release_version.as_deref(),
-        Some("0.2.0"),
-        "staging failure must preserve offered version for manual release page fallback"
+        s.update.fallback_release_version, None,
+        "verification failure must NEVER expose a manual fallback release link"
     );
-    let mut err_rt = Runtime::new(s.clone(), view, (980.0, 680.0), Env::new(false, 1.0));
-    err_rt.frame(0.0);
+    assert_eq!(s.update.offer, None);
+    let mut verify_rt = Runtime::new(s.clone(), view, (980.0, 680.0), Env::new(false, 1.0));
+    verify_rt.frame(0.0);
     assert!(
-        err_rt.find("btn-settings-open-update-url").is_some(),
-        "Open Release Page fallback button must appear when in-place staging fails"
+        verify_rt.find("btn-settings-open-update-url").is_none(),
+        "Open Release Page button must NOT appear after a verification failure"
     );
 
-    // 3. Rollback/apply error clears on UpToDate, retry, and when a different version stages.
-    s.update.apply_error = Some("rollback triggered".into());
-    s.update.apply_error_version = Some("0.2.0".into());
-    let newer_ready = UpdaterSnapshot {
-        state: UpdaterView::Ready("0.2.1".into()),
-        progress: None,
-        staging: None,
-        version: "0.1.0-alpha.5".into(),
-        channel: "stable".into(),
-    };
-    s.update
-        .sync_from_service(&newer_ready, None, None, Some("0.2.1"));
+    // 2b. Recoverable staging failure (routed by rune-update to DownloadRequired when
+    // `stage_allows_external_fallback() == true`) DOES surface "Open Release Page".
+    struct StageFailPlatform {
+        allow_fallback: bool,
+    }
+    impl UpdaterPlatform for StageFailPlatform {
+        fn version(&self) -> &str {
+            "0.1.0-alpha.5"
+        }
+        fn check(&self) -> Result<Option<UpdaterTarget>, String> {
+            Ok(Some(UpdaterTarget::Restart("0.2.0".into())))
+        }
+        fn stage(&self, _report: UpdaterReport<'_>) -> Result<(), String> {
+            if self.allow_fallback {
+                Err("tar unpack failed: disk full".into())
+            } else {
+                Err("SHA-256 signature verification failed".into())
+            }
+        }
+        fn install(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn fallback_download_url(&self) -> Option<String> {
+            Some("https://github.com/scigetorg/sciget-app-v2/releases/tag/v0.2.0".into())
+        }
+        fn stage_allows_external_fallback(&self) -> bool {
+            self.allow_fallback
+        }
+    }
+
+    let cfg_stage = rune_update::config::UpdaterConfig::new("Sciget", "0.1.0-alpha.5");
+    // 2b-i: Denied fallback (tampered archive) -> Error, no manual button.
+    let deny_svc = UpdaterService::start(
+        &cfg_stage,
+        Box::new(|| Some(Arc::new(StageFailPlatform { allow_fallback: false }))),
+        None,
+        None,
+        None,
+        None,
+    );
+    let mut deny_s = AppState::default_for_scene();
+    deny_s.overlay = Overlay::Settings(SettingsTab::Updates);
+    deny_s.update.delivery_mode = InstallDeliveryMode::InPlaceManaged;
+    deny_s.updater_service = Some(Rc::new(RefCell::new(deny_svc)));
+    deny_s.trigger_update_check();
+    let mut tx_stage = Tx::default();
+    let deadline_deny = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline_deny {
+        deny_s.poll_updater(&mut tx_stage);
+        if matches!(deny_s.update.check, crate::state::UpdateCheckPhase::Error(_)) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        matches!(deny_s.update.check, crate::state::UpdateCheckPhase::Error(_)),
+        "tampered archive must end in Error"
+    );
     assert_eq!(
-        s.update.apply_error, None,
-        "staging a newer version must clear prior version's apply error"
+        deny_s.update.fallback_release_version, None,
+        "denied stage fallback must never populate fallback_release_version"
+    );
+    let mut deny_rt = Runtime::new(deny_s, view, (980.0, 680.0), Env::new(false, 1.0));
+    deny_rt.frame(0.0);
+    assert!(
+        deny_rt.find("btn-settings-open-update-url").is_none(),
+        "tampered archive must never render Open Release Page button"
     );
 
-    s.update.apply_error = Some("rollback triggered".into());
-    s.update.apply_error_version = Some("0.2.1".into());
+    // 2b-ii: Allowed fallback (recoverable disk/unpack error) -> DownloadRequired + button.
+    let allow_svc = UpdaterService::start(
+        &cfg_stage,
+        Box::new(|| Some(Arc::new(StageFailPlatform { allow_fallback: true }))),
+        None,
+        None,
+        None,
+        None,
+    );
+    let mut allow_s = AppState::default_for_scene();
+    allow_s.overlay = Overlay::Settings(SettingsTab::Updates);
+    allow_s.update.delivery_mode = InstallDeliveryMode::InPlaceManaged;
+    allow_s.updater_service = Some(Rc::new(RefCell::new(allow_svc)));
+    allow_s.trigger_update_check();
+    let deadline_allow = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline_allow {
+        allow_s.poll_updater(&mut tx_stage);
+        if allow_s.update.fallback_release_version.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        allow_s.update.fallback_release_version.as_deref(),
+        Some("0.2.0"),
+        "recoverable staging failure must degrade to DownloadRequired fallback"
+    );
+    let mut allow_rt = Runtime::new(allow_s, view, (980.0, 680.0), Env::new(false, 1.0));
+    allow_rt.frame(0.0);
+    assert!(
+        allow_rt.find("btn-settings-open-update-url").is_some(),
+        "Open Release Page fallback button must appear for recoverable staging failure"
+    );
+
+    // 3. Rollback/apply error persists across quarantined UpToDate and clears when a newer
+    // version stages or when the app is genuinely up to date without quarantine.
+    let quarantined_fa = rune_update::store::FailedApply {
+        version: "0.2.0".into(),
+        digest: Some("deadbeef".into()),
+        count: 1,
+        kind: rune_update::store::ApplyFailureKind::ReplacementCrashed,
+    };
     let up_to_date = UpdaterSnapshot {
         state: UpdaterView::UpToDate,
         progress: None,
@@ -1926,12 +2019,99 @@ fn t2_update_error_fallback_ticket_clearing_and_installed_relaunch() {
         version: "0.1.0-alpha.5".into(),
         channel: "stable".into(),
     };
+    s.update.apply_error = Some("v0.2.0 crashed on launch; rolled back".into());
+    s.update.apply_error_version = None; // Simulates startup error before any version seen.
     s.update
-        .sync_from_service(&up_to_date, None, None, None);
+        .sync_from_service(&up_to_date, None, None, None, Some(&quarantined_fa));
+    assert_eq!(
+        s.update.apply_error.as_deref(),
+        Some("v0.2.0 crashed on launch; rolled back"),
+        "quarantined UpToDate must preserve rollback explanation instead of wiping it after 15s"
+    );
+    assert_eq!(
+        s.update.apply_error_version.as_deref(),
+        Some("0.2.0"),
+        "failed_apply must populate apply_error_version even at startup"
+    );
+    match &s.update.check {
+        crate::state::UpdateCheckPhase::UpToDate { detail } => {
+            assert!(
+                !detail.starts_with("You are up to date"),
+                "quarantined rollback must not falsely say 'You are up to date', got: {detail}"
+            );
+            assert!(detail.contains("0.2.0"));
+        }
+        other => panic!("expected UpToDate detail with rollback notice, got {other:?}"),
+    }
+
+    // Staging a newer version (0.2.1 != 0.2.0) clears the prior version's rollback error.
+    let newer_ready = UpdaterSnapshot {
+        state: UpdaterView::Ready("0.2.1".into()),
+        progress: None,
+        staging: None,
+        version: "0.1.0-alpha.5".into(),
+        channel: "stable".into(),
+    };
+    s.update.sync_from_service(
+        &newer_ready,
+        None,
+        None,
+        Some("0.2.1"),
+        Some(&quarantined_fa),
+    );
     assert_eq!(
         s.update.apply_error, None,
-        "UpToDate must clear stale apply_error"
+        "staging a newer version must clear prior version's apply error"
     );
+
+    // Genuine UpToDate (no quarantined FailedApply) clears stale apply_error.
+    s.update.apply_error = Some("rollback triggered".into());
+    s.update.apply_error_version = Some("0.2.1".into());
+    s.update
+        .sync_from_service(&up_to_date, None, None, None, None);
+    assert_eq!(
+        s.update.apply_error, None,
+        "non-quarantined UpToDate must clear stale apply_error"
+    );
+
+    // 3b. Linux swap-aware relaunch path resolution against a real swapped directory.
+    {
+        use crate::state::resolve_linux_relaunch_exe;
+        let tmp = std::env::temp_dir().join(format!(
+            "sciget-relaunch-swap-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let root = tmp.join("root");
+        let staged = tmp.join("staged");
+        let old = tmp.join("old");
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        std::fs::create_dir_all(staged.join("bin")).unwrap();
+        let startup_bin = root.join("bin/sciget-app-v2");
+        std::fs::write(&startup_bin, b"v1-binary").unwrap();
+        std::fs::write(staged.join("bin/sciget-app-v2"), b"v2-binary").unwrap();
+
+        // Simulate atomic directory swap + deletion of old directory:
+        // `/proc/self/exe` now points at `<old>/bin/sciget-app-v2 (deleted)` while
+        // `startup_bin` (`<root>/bin/sciget-app-v2`) points at the NEW v2 binary!
+        std::fs::rename(&root, &old).unwrap();
+        std::fs::rename(&staged, &root).unwrap();
+        std::fs::remove_dir_all(&old).unwrap();
+        let deleted_proc_exe = old.join("bin/sciget-app-v2 (deleted)");
+
+        let resolved = resolve_linux_relaunch_exe(Some(&startup_bin), Some(&deleted_proc_exe))
+            .expect("must resolve swapped startup_bin");
+        assert_eq!(resolved, startup_bin);
+        assert_eq!(
+            std::fs::read(&resolved).unwrap(),
+            b"v2-binary",
+            "resolved Linux relaunch path must point to the swapped v2 binary"
+        );
+        assert!(
+            resolve_linux_relaunch_exe(None, Some(&deleted_proc_exe)).is_err(),
+            "deleted /proc/self/exe path without valid startup_exe must fail cleanly"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 
     // 4. Installed state does not enter stuck Installing on Restart click.
     s.update.in_place = UpdateInPlacePhase::Installed {
