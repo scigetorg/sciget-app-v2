@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use rune::{App, AppSpec, CloseResponse, QuitCleanup, QuitReason, QuitResponse, Tx};
 use sciget_adapters::{
-    BuiltinVmAdapter, RotatingLogWriter, build_apply_host_config, format_version_banner,
+    BuiltinVmAdapter, build_apply_host_config, format_version_banner, init_app_logging,
 };
 use sciget_core::{Event, Session, StopReason};
 
@@ -184,20 +184,17 @@ fn main() {
     if !headless {
         let handle = app.handle();
         install_notifications(handle.clone());
-        let log_writer = match RotatingLogWriter::open_default() {
-            Ok(w) => Some(w),
-            Err(err) => {
-                log::warn!("Disk logging disabled: {err}");
-                None
-            }
-        };
+        let logging = init_app_logging();
+        if let Some(ref reason) = logging.disabled_reason {
+            log::warn!("Disk logging disabled: {reason}");
+        }
         let vm = Arc::new(BuiltinVmAdapter::default());
         let sink = Arc::new(AppHandleSink::new(handle.clone()));
         let runner = Arc::new(EffectRunner::new(Arc::clone(&vm), sink));
         let attach_handle = handle.clone();
         let tray_handle = handle.clone();
         handle.update(move |state, tx| {
-            state.attach_log_writer(log_writer);
+            state.attach_logging(logging);
             state.attach_runtime(runner, Some(attach_handle));
             state.initialize_live_persistence(tx);
             state.initialize_updater_service();

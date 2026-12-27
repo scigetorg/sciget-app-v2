@@ -6,6 +6,7 @@
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -84,6 +85,11 @@ pub type SharedManualOffer = Arc<Mutex<Option<ManualUpdateOffer>>>;
 /// Shared handle recording the latest Ed25519-verified offered version from [`Platform::check`]
 /// so the UI can always offer a pinned `"Open Release Page"` fallback if in-place staging fails.
 pub type SharedVerifiedVersion = Arc<Mutex<Option<String>>>;
+
+/// Shared flag recording whether the most recent [`Platform::stage`] error denied external
+/// fallback (`!stage_allows_external_fallback()`), i.e., a security/verification/rollback
+/// rejection where the UI must warn the user not to install manually.
+pub type SharedStageDeniedFallback = Arc<AtomicBool>;
 
 /// Single-HTTP-stack `rune_update::transport::Transport` backed by `ureq`.
 ///
@@ -981,13 +987,13 @@ pub struct ManualFallbackPlatform {
     hooks: Arc<dyn UpdateHooks>,
     manual_offer: SharedManualOffer,
     target_platform: TargetPlatform,
-    target_key: String,
+    preferred_targets: Vec<String>,
 }
 
 impl fmt::Debug for ManualFallbackPlatform {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ManualFallbackPlatform")
-            .field("target_key", &self.target_key)
+            .field("preferred_targets", &self.preferred_targets)
             .finish_non_exhaustive()
     }
 }
@@ -1005,12 +1011,22 @@ impl ManualFallbackPlatform {
             TargetOs::Windows => InstallKind::WindowsBundle,
             TargetOs::Linux => InstallKind::Linux(LinuxPkgKind::Unknown),
         };
+        let base_key = current_target_key().to_owned();
+        // On Linux, prefer `linux-<arch>-zst` (falling back to legacy `linux-<arch>`) so
+        // unmanaged and managed (`--install-linux`) installs record the exact same target digest
+        // for a given manifest sequence and switching to `--install-linux` never triggers false
+        // equivocation rejections on the same sequence.
+        let preferred_targets = if os == TargetOs::Linux {
+            vec![format!("{base_key}-zst"), base_key]
+        } else {
+            vec![base_key]
+        };
         Self {
             engine,
             hooks,
             manual_offer,
             target_platform: TargetPlatform { os, arch, install },
-            target_key: current_target_key().to_owned(),
+            preferred_targets,
         }
     }
 }
@@ -1021,9 +1037,10 @@ impl Platform for ManualFallbackPlatform {
     }
 
     fn check(&self) -> Result<Option<Target>, String> {
+        let target_refs: Vec<&str> = self.preferred_targets.iter().map(String::as_str).collect();
         let outcome = self
             .engine
-            .check_feed(self.target_platform, &[self.target_key.as_str()])
+            .check_feed(self.target_platform, &target_refs)
             .map_err(|e| e.to_string())?;
         match outcome {
             FeedOutcome::Available(cand) => {
@@ -1061,7 +1078,7 @@ impl Platform for ManualFallbackPlatform {
             FeedOutcome::RolloutDeferred { .. } => Ok(None),
             FeedOutcome::NoTarget => Err(format!(
                 "no release target entry found for platform '{}'",
-                self.target_key
+                self.preferred_targets.join(", ")
             )),
         }
     }
@@ -1178,13 +1195,19 @@ fn open_url_system(url: &str) -> Result<(), String> {
 struct FallbackAwarePlatform {
     inner: Arc<dyn Platform>,
     verified_version: SharedVerifiedVersion,
+    stage_denied_fallback: SharedStageDeniedFallback,
 }
 
 impl FallbackAwarePlatform {
-    fn new(inner: Arc<dyn Platform>, verified_version: SharedVerifiedVersion) -> Self {
+    fn new(
+        inner: Arc<dyn Platform>,
+        verified_version: SharedVerifiedVersion,
+        stage_denied_fallback: SharedStageDeniedFallback,
+    ) -> Self {
         Self {
             inner,
             verified_version,
+            stage_denied_fallback,
         }
     }
 
@@ -1201,6 +1224,7 @@ impl Platform for FallbackAwarePlatform {
         self.inner.version()
     }
     fn check(&self) -> Result<Option<Target>, String> {
+        self.stage_denied_fallback.store(false, Ordering::Release);
         let res = self.inner.check()?;
         if let Ok(mut slot) = self.verified_version.lock() {
             match &res {
@@ -1217,7 +1241,12 @@ impl Platform for FallbackAwarePlatform {
         Ok(res)
     }
     fn stage(&self, report: Report<'_>) -> Result<(), String> {
-        self.inner.stage(report)
+        self.stage_denied_fallback.store(false, Ordering::Release);
+        let res = self.inner.stage(report);
+        if res.is_err() && !self.inner.stage_allows_external_fallback() {
+            self.stage_denied_fallback.store(true, Ordering::Release);
+        }
+        res
     }
     fn install(&self) -> Result<(), String> {
         self.inner.install()
@@ -1296,7 +1325,12 @@ impl Platform for FallbackAwarePlatform {
         switch: ChannelSwitch,
         feed: Option<Arc<dyn Feed>>,
     ) -> Result<(), String> {
-        self.inner.set_feed_channel(channel, switch, feed)
+        self.inner.set_feed_channel(channel, switch, feed)?;
+        self.stage_denied_fallback.store(false, Ordering::Release);
+        if let Ok(mut slot) = self.verified_version.lock() {
+            *slot = None;
+        }
+        Ok(())
     }
 }
 
@@ -1313,6 +1347,7 @@ pub fn build_platform_backend(
     hooks: Arc<dyn UpdateHooks>,
     manual_offer: SharedManualOffer,
     verified_version: SharedVerifiedVersion,
+    stage_denied_fallback: SharedStageDeniedFallback,
 ) -> (InstallDeliveryMode, Arc<dyn Platform>) {
     let mode = detect_install_delivery_mode(exe, &config.current_version);
     if mode != InstallDeliveryMode::InPlaceManaged {
@@ -1351,6 +1386,7 @@ pub fn build_platform_backend(
                 Arc::new(FallbackAwarePlatform::new(
                     Arc::new(mac_platform),
                     verified_version,
+                    stage_denied_fallback,
                 )),
             );
         }
@@ -1391,6 +1427,7 @@ pub fn build_platform_backend(
                         inner: win_platform,
                     }),
                     verified_version,
+                    stage_denied_fallback,
                 )),
             );
         }
@@ -1425,6 +1462,7 @@ pub fn build_platform_backend(
                 Arc::new(FallbackAwarePlatform::new(
                     Arc::new(linux_platform),
                     verified_version,
+                    stage_denied_fallback,
                 )),
             );
         }
@@ -1443,7 +1481,7 @@ pub fn build_platform_backend(
 
     #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
     {
-        let _ = verified_version;
+        let _ = (verified_version, stage_denied_fallback);
         let engine = Arc::new(UpdateEngine::new(config, feed, transport, store));
         (
             InstallDeliveryMode::ManualDownload {
@@ -2143,5 +2181,147 @@ mod tests {
         assert_eq!(recorded.sha256_hex, Checksum::from_hex_sha256(&sha256_checksum(payload).to_hex()).unwrap().to_hex());
 
         server.join().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_unmanaged_to_managed_same_sequence_has_no_equivocation() {
+        use rune_update::linux::unpacked::{INSTALL_SCHEMA, InstallReceipt, write_install_receipt};
+
+        let kp = generate_keypair().unwrap();
+        let flat_bytes = b"flat-linux-archive-bytes";
+        let unpacked_bytes = b"unpacked-zst-linux-archive-bytes";
+        let base_key = current_target_key();
+        let zst_key = format!("{base_key}-zst");
+
+        let manifest = build_and_sign_manifest(
+            &ManifestBuildInput {
+                app: UPDATE_APP_ID.into(),
+                artifact: UPDATE_ARTIFACT_ID.into(),
+                channel: UPDATE_CHANNEL.into(),
+                sequence: 9,
+                version: "0.2.0".into(),
+                rollout_percent: 100,
+                required: false,
+                notes: None,
+                targets: vec![
+                    TargetArtifactInput {
+                        target_key: base_key.into(),
+                        url: format!("{RELEASE_DOWNLOAD_BASE_URL}v0.2.0/Sciget-{base_key}.tar.zst"),
+                        size: flat_bytes.len() as u64,
+                        checksum: sha256_checksum(flat_bytes),
+                        patches: Vec::new(),
+                    },
+                    TargetArtifactInput {
+                        target_key: zst_key.clone(),
+                        url: format!(
+                            "{RELEASE_DOWNLOAD_BASE_URL}v0.2.0/Sciget-{base_key}-unpacked.tar.zst"
+                        ),
+                        size: unpacked_bytes.len() as u64,
+                        checksum: sha256_checksum(unpacked_bytes),
+                        patches: Vec::new(),
+                    },
+                ],
+            },
+            Some(kp.secret_key()),
+        )
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let m = manifest.clone();
+        let server = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    m.len()
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+                stream.write_all(m.as_bytes()).unwrap();
+            }
+        });
+
+        let tmp = std::env::temp_dir().join(format!("sciget-linux-equiv-{}", Uuid::new_v4()));
+        let updates_dir = tmp.join("updates");
+        let unmanaged_exe = tmp.join("unmanaged/sciget-app-v2");
+        let managed_root = tmp.join("managed");
+        let managed_exe = managed_root.join("bin/sciget-app-v2");
+        fs::create_dir_all(unmanaged_exe.parent().unwrap()).unwrap();
+        fs::create_dir_all(managed_exe.parent().unwrap()).unwrap();
+        fs::write(&unmanaged_exe, b"\x7fELF-placeholder").unwrap();
+        fs::write(&managed_exe, b"\x7fELF-placeholder").unwrap();
+        write_install_receipt(
+            &managed_root,
+            &InstallReceipt {
+                schema: INSTALL_SCHEMA,
+                channel: UPDATE_CHANNEL.into(),
+                installed_at: 1,
+                xdg_registered: false,
+                installed_icons: Vec::new(),
+            },
+        )
+        .unwrap();
+
+        let pub_b64 = kp.public_key_base64();
+        let store = open_persistent_update_store(true, Some(&updates_dir), &[]).unwrap();
+        let feed_url = format!("http://{addr}/latest.json");
+
+        // 1. Unmanaged check at sequence 9 records the unpacked `-zst` digest in `store`.
+        let cfg1 = build_updater_config(
+            "0.1.0-alpha.6",
+            updates_dir.clone(),
+            &[pub_b64.as_str()],
+            UpdateChannel::Stable,
+            true,
+        )
+        .unwrap();
+        let (mode1, plat1) = build_platform_backend(
+            &unmanaged_exe,
+            cfg1,
+            Arc::new(PinnedFeed::for_manifest_url(&feed_url)),
+            Arc::new(UreqUpdateTransport::new()),
+            store.clone(),
+            Arc::new(ScigetUpdateHooks::new(None, None)),
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        assert!(matches!(mode1, InstallDeliveryMode::ManualDownload { .. }));
+        assert!(
+            matches!(plat1.check().expect("unmanaged check"), Some(Target::External { ref version, .. }) if version == "0.2.0")
+        );
+
+        // 2. Managed (`--install-linux`) check at the SAME sequence 9 against the SAME store
+        // must succeed with zero equivocation error!
+        let cfg2 = build_updater_config(
+            "0.1.0-alpha.6",
+            updates_dir,
+            &[pub_b64.as_str()],
+            UpdateChannel::Stable,
+            true,
+        )
+        .unwrap();
+        let (mode2, plat2) = build_platform_backend(
+            &managed_exe,
+            cfg2,
+            Arc::new(PinnedFeed::for_manifest_url(&feed_url)),
+            Arc::new(UreqUpdateTransport::new()),
+            store,
+            Arc::new(ScigetUpdateHooks::new(None, None)),
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        assert_eq!(mode2, InstallDeliveryMode::InPlaceManaged);
+        assert_eq!(
+            plat2.check().expect("managed check on same sequence must not trigger equivocation"),
+            Some(Target::Restart("0.2.0".into()))
+        );
+
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

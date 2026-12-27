@@ -890,6 +890,53 @@ fn diagnostics_drawer(
         .as_ref()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| "In-memory session log".into());
+    let disk_logs_enabled = s.logs_dir().is_some();
+    let app_logs_status = match s.logs_dir() {
+        Some(dir) => format!("App disk logs: {}", dir.display()),
+        None => format!("App disk logs: Disabled — {}", s.logs_disabled_reason()),
+    };
+
+    let header = row()
+        .w_full()
+        .center_y()
+        .gap(space::S2)
+        .child(
+            text("Session Diagnostics")
+                .font(type_::BODY)
+                .color(k.c.text_base),
+        )
+        .child(spacer())
+        .child(
+            Button::new("Copy Report")
+                .variant(ButtonVariant::Neutral)
+                .on_press(|st: &mut AppState, tx: &mut Tx| {
+                    let report = st.redacted_diagnostics_report();
+                    tx.copy(report);
+                    st.status_notice = Some("Copied redacted diagnostics report".into());
+                })
+                .build(k)
+                .key("btn-diagnostics-copy-report"),
+        )
+        .child(
+            Button::new(if s.diagnostics_show_logs {
+                "Hide Log Tail"
+            } else {
+                "Show Log Tail"
+            })
+            .variant(ButtonVariant::Ghost)
+            .on_press(|st: &mut AppState| {
+                st.diagnostics_show_logs = !st.diagnostics_show_logs;
+            })
+            .build(k)
+            .key("btn-diagnostics-toggle-logs"),
+        )
+        .child(
+            Button::new("Close")
+                .variant(ButtonVariant::Ghost)
+                .on_press(|st: &mut AppState| st.diagnostics_open = false)
+                .build(k)
+                .key("btn-diagnostics-close"),
+        );
 
     let mut drawer = col()
         .key("diagnostics-drawer")
@@ -899,60 +946,7 @@ fn diagnostics_drawer(
         .fill(k.c.bg_base)
         .border(1.0, k.c.border_base)
         .gap(space::S2)
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .gap(space::S2)
-                .child(
-                    text("Session Diagnostics")
-                        .font(type_::BODY)
-                        .color(k.c.text_base),
-                )
-                .child(spacer())
-                .child(
-                    Button::new("Copy Logs Path")
-                        .variant(ButtonVariant::Ghost)
-                        .on_press(|st: &mut AppState, tx: &mut Tx| {
-                            let dir = st.logs_dir().display().to_string();
-                            tx.copy(dir);
-                            st.status_notice = Some("Copied logs directory path".into());
-                        })
-                        .build(k)
-                        .key("btn-diagnostics-copy-logs-path"),
-                )
-                .child(
-                    Button::new("Copy Report")
-                        .variant(ButtonVariant::Neutral)
-                        .on_press(|st: &mut AppState, tx: &mut Tx| {
-                            let report = st.redacted_diagnostics_report();
-                            tx.copy(report);
-                            st.status_notice = Some("Copied redacted diagnostics report".into());
-                        })
-                        .build(k)
-                        .key("btn-diagnostics-copy-report"),
-                )
-                .child(
-                    Button::new(if s.diagnostics_show_logs {
-                        "Hide Log Tail"
-                    } else {
-                        "Show Log Tail"
-                    })
-                    .variant(ButtonVariant::Ghost)
-                    .on_press(|st: &mut AppState| {
-                        st.diagnostics_show_logs = !st.diagnostics_show_logs;
-                    })
-                    .build(k)
-                    .key("btn-diagnostics-toggle-logs"),
-                )
-                .child(
-                    Button::new("Close")
-                        .variant(ButtonVariant::Ghost)
-                        .on_press(|st: &mut AppState| st.diagnostics_open = false)
-                        .build(k)
-                        .key("btn-diagnostics-close"),
-                ),
-        )
+        .child(header)
         .child(
             text(format!(
                 "Session ID: {} • Native desktop: {} • In-app Jupyter: {} ({:?})",
@@ -962,15 +956,57 @@ fn diagnostics_drawer(
                 s.jupyter_host.strategy()
             ))
             .font(k.ty.text_small)
-            .color(k.c.text_muted),
+            .color(k.c.text_muted)
+            .wrap(),
         )
         .child(
             text(format!(
                 "Jupyter URL (redacted): {jup_url} • Log file: {log_path}"
             ))
             .font(k.ty.text_small)
-            .color(k.c.text_muted),
+            .color(k.c.text_muted)
+            .wrap(),
+        )
+        .child(
+            text(app_logs_status)
+                .key("diagnostics-logs-status")
+                .font(k.ty.text_small)
+                .color(k.c.text_muted)
+                .wrap(),
         );
+
+    if disk_logs_enabled {
+        drawer = drawer.child(
+            row()
+                .gap(space::S2)
+                .child(
+                    Button::new("Open Logs Folder")
+                        .variant(ButtonVariant::Ghost)
+                        .on_press(|st: &mut AppState, tx: &mut Tx| {
+                            if let Some(dir) = st.logs_dir().map(std::path::Path::to_path_buf)
+                                && let Err(err) = tx.open_path(&dir)
+                            {
+                                st.status_notice =
+                                    Some(format!("Could not open logs folder: {err:?}"));
+                            }
+                        })
+                        .build(k)
+                        .key("btn-diagnostics-open-logs-folder"),
+                )
+                .child(
+                    Button::new("Copy Log Path")
+                        .variant(ButtonVariant::Ghost)
+                        .on_press(|st: &mut AppState, tx: &mut Tx| {
+                            if let Some(dir) = st.logs_dir() {
+                                tx.copy(dir.display().to_string());
+                                st.status_notice = Some("Copied logs directory path".into());
+                            }
+                        })
+                        .build(k)
+                        .key("btn-diagnostics-copy-logs-path"),
+                ),
+        );
+    }
 
     if s.diagnostics_show_logs {
         let mut logs = col()
@@ -1839,7 +1875,8 @@ fn settings_tab_content(s: &AppState, k: &Kit, tab: SettingsTab) -> El {
                                 UpdateCheckPhase::UpToDate { detail } => detail.clone(),
                                 UpdateCheckPhase::Error(err) => {
                                     let lower = err.to_ascii_lowercase();
-                                    if lower.contains("signature")
+                                    let is_verification_err = s.update.stage_verification_rejected
+                                        || lower.contains("signature")
                                         || lower.contains("checksum")
                                         || lower.contains("sha256")
                                         || lower.contains("sha-256")
@@ -1847,8 +1884,8 @@ fn settings_tab_content(s: &AppState, k: &Kit, tab: SettingsTab) -> El {
                                         || lower.contains("downgrade")
                                         || lower.contains("rollback")
                                         || lower.contains("equivocation")
-                                        || lower.contains("tamper")
-                                    {
+                                        || lower.contains("tamper");
+                                    if is_verification_err {
                                         format!(
                                             "Update failed verification ({err}) — do not install manually."
                                         )
@@ -2230,7 +2267,16 @@ fn settings_tab_content(s: &AppState, k: &Kit, tab: SettingsTab) -> El {
                 .resolved_binary
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| "Not found (set SCIGET_NDAPPX_BIN)".into());
-            col()
+            let disk_logs_enabled = s.logs_dir().is_some();
+            let app_logs_status = match s.logs_dir() {
+                Some(dir) => format!("Diagnostics disk logs: {}", dir.display()),
+                None => format!(
+                    "Diagnostics disk logs: Disabled — {}",
+                    s.logs_disabled_reason()
+                ),
+            };
+
+            let mut panel = col()
                 .w_full()
                 .gap(space::S3)
                 .child(
@@ -2247,40 +2293,83 @@ fn settings_tab_content(s: &AppState, k: &Kit, tab: SettingsTab) -> El {
                     .color(k.c.text_muted),
                 )
                 .child(
+                    text(app_logs_status)
+                        .key("settings-logs-status")
+                        .font(k.ty.text_small)
+                        .color(k.c.text_muted)
+                        .wrap(),
+                );
+
+            if disk_logs_enabled {
+                panel = panel.child(
                     row()
                         .gap(space::S2)
                         .child(
-                            Button::new("Refresh Catalog")
+                            Button::new("Open Logs Folder")
                                 .variant(ButtonVariant::Neutral)
-                                .on_press(|st: &mut AppState| st.trigger_catalog_refresh())
-                                .build(k)
-                                .key("btn-settings-refresh-catalog"),
-                        )
-                        .child(
-                            Button::new("Import Legacy Settings…")
-                                .variant(ButtonVariant::Neutral)
-                                .on_press(|_st: &mut AppState, tx: &mut Tx| {
-                                    let options = FileDialogOptions {
-                                        title: "Select Legacy Sciget/Neurodesk Config Folder".into(),
-                                        ..Default::default()
-                                    };
-                                    tx.open_folder(options, |state: &mut AppState, result, tx| {
-                                        if let Ok(Some(path)) = result {
-                                            state.import_legacy_settings_from(&path, tx);
-                                        }
-                                    });
+                                .on_press(|st: &mut AppState, tx: &mut Tx| {
+                                    if let Some(dir) =
+                                        st.logs_dir().map(std::path::Path::to_path_buf)
+                                        && let Err(err) = tx.open_path(&dir)
+                                    {
+                                        st.status_notice =
+                                            Some(format!("Could not open logs folder: {err:?}"));
+                                    }
                                 })
                                 .build(k)
-                                .key("btn-settings-import-legacy"),
+                                .key("btn-settings-open-logs-folder"),
                         )
                         .child(
-                            Button::new("Reset All Settings")
+                            Button::new("Copy Log Path")
                                 .variant(ButtonVariant::Ghost)
-                                .on_press(|st: &mut AppState| st.reset_settings())
+                                .on_press(|st: &mut AppState, tx: &mut Tx| {
+                                    if let Some(dir) = st.logs_dir() {
+                                        tx.copy(dir.display().to_string());
+                                        st.status_notice =
+                                            Some("Copied logs directory path".into());
+                                    }
+                                })
                                 .build(k)
-                                .key("btn-settings-reset-all"),
+                                .key("btn-settings-copy-log-path"),
                         ),
-                )
+                );
+            }
+
+            panel.child(
+                row()
+                    .gap(space::S2)
+                    .child(
+                        Button::new("Refresh Catalog")
+                            .variant(ButtonVariant::Neutral)
+                            .on_press(|st: &mut AppState| st.trigger_catalog_refresh())
+                            .build(k)
+                            .key("btn-settings-refresh-catalog"),
+                    )
+                    .child(
+                        Button::new("Import Legacy Settings…")
+                            .variant(ButtonVariant::Neutral)
+                            .on_press(|_st: &mut AppState, tx: &mut Tx| {
+                                let options = FileDialogOptions {
+                                    title: "Select Legacy Sciget/Neurodesk Config Folder".into(),
+                                    ..Default::default()
+                                };
+                                tx.open_folder(options, |state: &mut AppState, result, tx| {
+                                    if let Ok(Some(path)) = result {
+                                        state.import_legacy_settings_from(&path, tx);
+                                    }
+                                });
+                            })
+                            .build(k)
+                            .key("btn-settings-import-legacy"),
+                    )
+                    .child(
+                        Button::new("Reset All Settings")
+                            .variant(ButtonVariant::Ghost)
+                            .on_press(|st: &mut AppState| st.reset_settings())
+                            .build(k)
+                            .key("btn-settings-reset-all"),
+                    ),
+            )
         }
     }
 }

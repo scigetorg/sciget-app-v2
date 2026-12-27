@@ -6,7 +6,7 @@ license.workspace = true
 
 [dependencies]
 base64.workspace = true
-rune-update = { workspace = true, default-features = false, features = ["runtime", "manifest-sign"] }
+rune-update = { workspace = true, default-features = false, features = ["runtime", "manifest-sign", "tar-zst", "win-install"] }
 serde_json.workspace = true
 
 [lints]

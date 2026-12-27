@@ -25,9 +25,9 @@ pub use container::{
 };
 pub use legacy_import::{ImportSummary, import_legacy_electron_settings};
 pub use logging::{
-    DEFAULT_LOG_MAX_BYTES, DEFAULT_LOG_MAX_FILES, MAX_FAILURE_SNAPSHOTS, RotatingLogWriter,
-    default_app_data_dir, default_logs_dir, private_app_data_dir, private_logs_dir, redact_secrets,
-    write_failure_snapshot,
+    AppLoggingInit, DEFAULT_LOG_MAX_BYTES, DEFAULT_LOG_MAX_FILES, MAX_FAILURE_SNAPSHOTS,
+    RotatingLogWriter, default_app_data_dir, init_app_logging, init_app_logging_in,
+    private_app_data_dir, private_logs_dir, redact_secrets, write_failure_snapshot,
 };
 pub use nfs::{MountEntry, detect_nfs_on_linux, find_mount_for_path, is_nfs_mount, parse_proc_mounts};
 pub use prefs::{
@@ -49,11 +49,11 @@ pub use updater::{
 pub use updater_service::{
     APP_BUNDLE_ID, InstallDeliveryMode, LINUX_BUNDLED_NDAPPX_REL, MACOS_VERSION_KEY,
     ManualFallbackPlatform, ManualUpdateOffer, PinnedFeed, ScigetUpdateHooks, SharedManualOffer,
-    SharedVerifiedVersion, UreqUpdateTransport, WINDOWS_NSIS_PRESERVE_FILES,
-    build_apply_host_config, build_platform_backend, build_updater_config,
-    build_windows_product_spec, carry_windows_nsis_files, detect_install_delivery_mode,
-    is_allowed_external_release_url, is_pinned_release_asset_url, open_persistent_update_store,
-    seed_update_store_sequence,
+    SharedStageDeniedFallback, SharedVerifiedVersion, UreqUpdateTransport,
+    WINDOWS_NSIS_PRESERVE_FILES, build_apply_host_config, build_platform_backend,
+    build_updater_config, build_windows_product_spec, carry_windows_nsis_files,
+    detect_install_delivery_mode, is_allowed_external_release_url, is_pinned_release_asset_url,
+    open_persistent_update_store, seed_update_store_sequence,
 };
 #[cfg(target_os = "linux")]
 pub use updater_service::{build_linux_update_config, detect_linux_delivery_mode};

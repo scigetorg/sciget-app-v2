@@ -40,6 +40,8 @@ Create an environment named **`release`** with required reviewers enabled. Both 
 | --- | --- |
 | `SCIGET_UPDATE_PUBKEY` | Primary Base64 32-byte Ed25519 verifying key baked into release binaries at compile time |
 | `SCIGET_UPDATE_PUBKEY_NEXT` | Optional rotation slot for zero-downtime key rotation |
+| `SCIGET_APPLE_TEAM_ID` | Optional Apple Developer Team ID baked in at compile time to enforce macOS signing identity during in-place self-updates |
+| `SCIGET_WINDOWS_PUBLISHER` | Optional Windows Authenticode publisher CN baked in at compile time to enforce signer identity during in-place self-updates |
 | `SCIGET_DISABLE_ALPHA_BRIDGE` | Optional (`true`) to turn off the temporary pre-`0.1.0` stable-feed bridge before `v0.1.0` ships |
 | `NDAPPX_MACOS_ARM64_URL` / `NDAPPX_MACOS_ARM64_SHA256` | Optional prebuilt override (HTTPS URL + mandatory SHA-256); when unset, `release.yml` builds `NeurodeskAppX` from the pinned `neurodesk/crumblecracker` commit |
 | `NDAPPX_WINDOWS_X64_URL` / `NDAPPX_WINDOWS_X64_SHA256` | Optional prebuilt override (HTTPS URL + mandatory SHA-256); otherwise built from pinned `crumblecracker` |
@@ -61,8 +63,8 @@ Create an environment named **`release`** with required reviewers enabled. Both 
    ```
 4. Approve the `release` environment gate when prompted. The workflow will:
    - Validate that the tag matches `Cargo.toml` and derive a strictly monotonic commit-timestamp `sequence`.
-   - Build all 5 targets (`darwin-aarch64`, `darwin-x86_64`, `windows-x86_64`, `linux-x86_64`, `linux-aarch64`) with `SCIGET_UPDATE_PUBKEY` baked in at compile time.
-   - Inside-out sign & notarize macOS `Sciget.app` + `.dmg` (never using `--deep`), Authenticode-sign Windows executables + NSIS installer, and build `.deb` (with `~` pre-release version sorting and AppArmor 4.0 profile) + `.rpm`.
+   - Build all 7 signed manifest targets (`darwin-aarch64`, `darwin-x86_64`, `windows-x86_64`, legacy flat `linux-x86_64` / `linux-aarch64`, and unpacked in-place `linux-x86_64-zst` / `linux-aarch64-zst`) with `SCIGET_UPDATE_PUBKEY` baked in at compile time.
+   - Inside-out sign & notarize macOS `Sciget.app` + `.dmg` (never using `--deep`), Authenticode-sign Windows executables + NSIS installer, and build `.deb` (with `~` pre-release version sorting and AppArmor 4.0 profile), `.rpm`, and unpacked Linux tarballs supporting `sciget-app-v2 --install-linux` / `--uninstall-linux` for managed in-place self-updates.
    - Sign and self-verify channel manifests (`xtask sign-manifest --channel stable|beta --verify-pubkey`), generate `SHA256SUMS.txt`, and attach GitHub build provenance attestations.
    - Run fail-closed publication guards (`scripts/release_feed_guard.py`) on every target rolling feed before creating the versioned GitHub Release, then publish `update-feed/latest.json` (`channel: "stable"`) and/or `update-feed-beta/latest.json` (`channel: "beta"`).
 5. Update `packaging/homebrew/sciget-app-v2.rb` with the exact ARM64 & Intel DMG SHA-256 digests from `SHA256SUMS.txt` before pushing to the Homebrew tap.

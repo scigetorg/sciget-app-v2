@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
@@ -16,15 +16,15 @@ use rune_update::service::{
     Answer as UpdaterAnswer, ChannelSwitch, QuitDecision, QuitRequester,
     Snapshot as UpdaterSnapshot, Ticket as UpdaterTicket, UpdaterService,
 };
-use rune_update::store::FailedApply;
+use rune_update::store::{ApplyFailureKind, FailedApply};
 use sciget_adapters::{
-    BUNDLED_DOMAINS_JSON, BuiltinVmDiagnostics, CatalogSource, CatalogStore, InstallDeliveryMode,
-    ManualUpdateOffer, PersistedUpdateSequence, PinnedFeed, RotatingLogWriter, ScigetUpdateHooks,
-    SharedManualOffer, SharedVerifiedVersion, TelemetryEvent, UreqUpdateTransport,
-    build_platform_backend, build_telemetry_event, build_updater_config, configured_update_pubkeys,
-    default_logs_dir, default_ndappx_cache_dir, import_legacy_electron_settings,
-    load_bundled_catalog, open_persistent_update_store, private_update_download_dir,
-    resolve_ndappx_executable,
+    AppLoggingInit, BUNDLED_DOMAINS_JSON, BuiltinVmDiagnostics, CatalogSource, CatalogStore,
+    InstallDeliveryMode, ManualUpdateOffer, PersistedUpdateSequence, PinnedFeed, RotatingLogWriter,
+    ScigetUpdateHooks, SharedManualOffer, SharedStageDeniedFallback, SharedVerifiedVersion,
+    TelemetryEvent, UreqUpdateTransport, build_platform_backend, build_telemetry_event,
+    build_updater_config, configured_update_pubkeys, default_ndappx_cache_dir,
+    import_legacy_electron_settings, load_bundled_catalog, open_persistent_update_store,
+    private_update_download_dir, resolve_ndappx_executable,
 };
 pub use sciget_adapters::redact_secrets;
 use sciget_core::catalog::is_valid_tag;
@@ -155,6 +155,8 @@ pub struct UpdateState {
     pub apply_error_version: Option<String>,
     pub last_seen_version: Option<String>,
     pub fallback_release_version: Option<String>,
+    pub stage_verification_rejected: bool,
+    pub acknowledged_quarantines: BTreeSet<(UpdateChannel, String)>,
 }
 
 impl Default for UpdateState {
@@ -171,6 +173,8 @@ impl Default for UpdateState {
             apply_error_version: None,
             last_seen_version: None,
             fallback_release_version: None,
+            stage_verification_rejected: false,
+            acknowledged_quarantines: BTreeSet::new(),
         }
     }
 }
@@ -247,6 +251,7 @@ impl UpdateState {
     }
 
     /// Syncs a live [`UpdaterSnapshot`] from `rune-update`'s `UpdaterService` into UI state.
+    #[allow(clippy::too_many_arguments)]
     pub fn sync_from_service(
         &mut self,
         snapshot: &UpdaterSnapshot,
@@ -254,6 +259,8 @@ impl UpdateState {
         manual_offer: Option<&ManualUpdateOffer>,
         verified_version: Option<&str>,
         failed_apply: Option<&FailedApply>,
+        manual_check_settled: bool,
+        stage_verification_rejected: bool,
     ) -> bool {
         let before = self.clone();
         let active_channel = if snapshot.channel == "beta" {
@@ -264,13 +271,24 @@ impl UpdateState {
         if let Some(ver) = verified_version.filter(|v| !v.trim().is_empty()) {
             self.last_seen_version = Some(ver.to_owned());
         }
-        let quarantined_failed =
-            failed_apply.filter(|fa| !fa.version.is_empty() && fa.version != snapshot.version);
-        if let Some(fa) = quarantined_failed {
+        // Only treat `failed_apply` as an active crash quarantine when:
+        // 1. It is `ApplyFailureKind::ReplacementCrashed` (not `MechanismBlocked`),
+        // 2. Its version is strictly SemVer-newer than the running version (so manually upgrading
+        //    to a newer build retires stale quarantine banners), and
+        // 3. It is not a prerelease crash shown on a post-0.1.0 Stable channel.
+        let active_crash_quarantine = failed_apply.filter(|fa| {
+            fa.kind == ApplyFailureKind::ReplacementCrashed
+                && !fa.version.is_empty()
+                && is_semver_strictly_newer(&fa.version, &snapshot.version)
+                && !(fa.version.contains('-')
+                    && active_channel == UpdateChannel::Stable
+                    && !snapshot.version.starts_with("0.1.0-"))
+        });
+        if let Some(fa) = active_crash_quarantine {
             self.apply_error_version = Some(fa.version.clone());
         }
         if let Some(err) = apply_error {
-            self.apply_error_version = quarantined_failed
+            self.apply_error_version = active_crash_quarantine
                 .map(|fa| fa.version.clone())
                 .or_else(|| match &self.in_place {
                     UpdateInPlacePhase::Ready { version }
@@ -286,6 +304,7 @@ impl UpdateState {
             UpdaterView::Starting | UpdaterView::Idle => {}
             UpdaterView::Disabled => {
                 self.in_place = UpdateInPlacePhase::Idle;
+                self.stage_verification_rejected = false;
                 if matches!(self.check, UpdateCheckPhase::Checking) {
                     self.check = UpdateCheckPhase::UpToDate {
                         detail: format!(
@@ -299,13 +318,34 @@ impl UpdateState {
                 }
             }
             UpdaterView::Checking => {
+                self.stage_verification_rejected = false;
                 self.check = UpdateCheckPhase::Checking;
             }
             UpdaterView::UpToDate => {
                 self.in_place = UpdateInPlacePhase::Idle;
                 self.fallback_release_version = None;
                 self.last_seen_version = None;
-                if let Some(fa) = quarantined_failed {
+                self.stage_verification_rejected = false;
+                if manual_check_settled {
+                    // User-initiated check (or channel switch) explicitly confirmed `UpToDate`:
+                    // clear any rollback banner and remember this quarantine as acknowledged on
+                    // `active_channel` so the next scheduled check does not resurrect it.
+                    if let Some(fa) = active_crash_quarantine {
+                        self.acknowledged_quarantines
+                            .insert((active_channel, fa.version.clone()));
+                    }
+                    self.apply_error = None;
+                    self.apply_error_version = None;
+                    self.apply_up_to_date(format!(
+                        "You are up to date (v{}, {} channel)",
+                        snapshot.version,
+                        active_channel.label()
+                    ));
+                } else if let Some(fa) = active_crash_quarantine
+                    && !self
+                        .acknowledged_quarantines
+                        .contains(&(active_channel, fa.version.clone()))
+                {
                     // `rune-update` suppresses a crash-quarantined release as `UpToDate` on
                     // scheduled checks; preserve the rollback explanation instead of claiming
                     // the user is up to date!
@@ -337,6 +377,7 @@ impl UpdateState {
                 };
                 self.last_seen_version = Some(version.clone());
                 self.fallback_release_version = None;
+                self.stage_verification_rejected = false;
                 if self
                     .apply_error_version
                     .as_deref()
@@ -357,6 +398,7 @@ impl UpdateState {
                 self.last_seen_version = Some(version.clone());
                 self.check = UpdateCheckPhase::Idle;
                 self.fallback_release_version = None;
+                self.stage_verification_rejected = false;
                 if self
                     .apply_error_version
                     .as_deref()
@@ -372,6 +414,7 @@ impl UpdateState {
             UpdaterView::Installing(version) => {
                 self.last_seen_version = Some(version.clone());
                 self.check = UpdateCheckPhase::Idle;
+                self.stage_verification_rejected = false;
                 self.in_place = UpdateInPlacePhase::Installing {
                     version: version.clone(),
                 };
@@ -380,6 +423,7 @@ impl UpdateState {
                 self.last_seen_version = Some(version.clone());
                 self.check = UpdateCheckPhase::Idle;
                 self.fallback_release_version = None;
+                self.stage_verification_rejected = false;
                 self.apply_error = None;
                 self.apply_error_version = None;
                 self.in_place = UpdateInPlacePhase::Installed {
@@ -389,6 +433,7 @@ impl UpdateState {
             UpdaterView::DownloadRequired(version) => {
                 self.last_seen_version = Some(version.clone());
                 self.in_place = UpdateInPlacePhase::Idle;
+                self.stage_verification_rejected = false;
                 if let Some(m) = manual_offer.filter(|o| o.version == *version) {
                     self.fallback_release_version = None;
                     self.apply_offer(VerifiedUpdateOffer {
@@ -415,6 +460,7 @@ impl UpdateState {
                     self.in_place = UpdateInPlacePhase::Idle;
                     self.fallback_release_version = None;
                 }
+                self.stage_verification_rejected = stage_verification_rejected;
                 self.check = UpdateCheckPhase::Error(message.clone());
             }
         }
@@ -445,6 +491,7 @@ impl UpdateState {
         self.apply_error_version = None;
         self.last_seen_version = None;
         self.fallback_release_version = None;
+        self.stage_verification_rejected = false;
     }
 
     /// Applies a verified `UpToDate` check outcome, retiring any stale offer/download.
@@ -581,10 +628,14 @@ pub struct AppState {
     pub updater_service: Option<Rc<RefCell<UpdaterService>>>,
     pub manual_update_offer: SharedManualOffer,
     pub verified_update_version: SharedVerifiedVersion,
+    pub stage_denied_fallback: SharedStageDeniedFallback,
     pub pending_install_ticket: Option<UpdaterTicket>,
     pub pending_check_ticket: Option<UpdaterTicket>,
     pub session_active_flag: Arc<AtomicBool>,
+    pub last_failed_attempt: u64,
     pub log_writer: Option<RotatingLogWriter>,
+    pub log_dir: Option<PathBuf>,
+    pub log_disabled_reason: Option<String>,
     pub last_failure_snapshot: Option<String>,
     pub runner: Option<Arc<EffectRunner>>,
     pub app_handle: Option<AppHandle<AppState>>,
@@ -646,10 +697,14 @@ impl AppState {
             updater_service: None,
             manual_update_offer: Arc::new(Mutex::new(None)),
             verified_update_version: Arc::new(Mutex::new(None)),
+            stage_denied_fallback: Arc::new(AtomicBool::new(false)),
             pending_install_ticket: None,
             pending_check_ticket: None,
             session_active_flag: Arc::new(AtomicBool::new(false)),
+            last_failed_attempt: 0,
             log_writer: None,
+            log_dir: None,
+            log_disabled_reason: Some("Inactive in this session (in-memory only).".into()),
             last_failure_snapshot: None,
             runner: None,
             app_handle: None,
@@ -710,8 +765,24 @@ impl AppState {
         // after a 15 s warm-up delay so early launch network/VPN latency doesn't cause noise.
     }
 
-    pub fn attach_log_writer(&mut self, writer: Option<RotatingLogWriter>) {
-        self.log_writer = writer;
+    pub fn attach_logging(&mut self, init: AppLoggingInit) {
+        match init.writer {
+            Some(writer) => {
+                let dir = init
+                    .log_dir
+                    .unwrap_or_else(|| writer.logs_dir().to_path_buf());
+                self.log_writer = Some(writer);
+                self.log_dir = Some(dir);
+                self.log_disabled_reason = None;
+            }
+            None => {
+                self.log_writer = None;
+                self.log_dir = None;
+                self.log_disabled_reason = Some(init.disabled_reason.unwrap_or_else(|| {
+                    "Private user storage unavailable (in-memory only).".into()
+                }));
+            }
+        }
     }
 
     /// Persists `self.settings` to `Prefs`. Returns `true` iff the write succeeded on durable
@@ -939,6 +1010,7 @@ impl AppState {
         let mode_handle = handle.clone();
         let manual_offer = Arc::clone(&self.manual_update_offer);
         let verified_version = Arc::clone(&self.verified_update_version);
+        let stage_denied_fallback = Arc::clone(&self.stage_denied_fallback);
         let cfg_for_platform = updater_cfg.clone();
         let store_for_platform: Arc<dyn rune_update::store::UpdateStore> = store.clone();
         let hooks_for_platform = Arc::clone(&hooks);
@@ -953,6 +1025,7 @@ impl AppState {
                 hooks_for_platform,
                 manual_offer,
                 verified_version,
+                stage_denied_fallback,
             );
             mode_handle.update(move |state, _| {
                 state.update.delivery_mode = mode;
@@ -1005,7 +1078,8 @@ impl AppState {
                 }
             }
         }
-        if check_answer.is_some() {
+        let manual_check_settled = check_answer.is_some();
+        if manual_check_settled {
             self.pending_check_ticket = None;
         }
         if let Some(ref err) = apply_error {
@@ -1026,12 +1100,15 @@ impl AppState {
             .lock()
             .ok()
             .and_then(|g| g.clone());
+        let stage_rejected = self.stage_denied_fallback.load(Ordering::Acquire);
         let changed = self.update.sync_from_service(
             &snapshot,
             apply_error,
             manual_offer.as_ref(),
             verified_ver.as_deref(),
             failed_apply.as_ref(),
+            manual_check_settled,
+            stage_rejected,
         );
         if handoff_quit {
             if self.session.is_active() {
@@ -1127,6 +1204,7 @@ impl AppState {
             if let Ok(mut slot) = self.verified_update_version.lock() {
                 *slot = None;
             }
+            self.stage_denied_fallback.store(false, Ordering::Release);
             self.push_log(format!("Switched update channel to {}", channel.label()));
             if let Some(svc_rc) = self.updater_service.clone() {
                 self.update.check = UpdateCheckPhase::Checking;
@@ -1152,6 +1230,8 @@ impl AppState {
                         None,
                         None,
                         failed_apply.as_ref(),
+                        true,
+                        false,
                     );
                 } else {
                     self.pending_check_ticket = Some(ticket);
@@ -1217,6 +1297,8 @@ impl AppState {
                     manual_offer.as_ref(),
                     verified_ver.as_deref(),
                     failed_apply.as_ref(),
+                    true,
+                    self.stage_denied_fallback.load(Ordering::Acquire),
                 );
             } else {
                 self.pending_check_ticket = Some(ticket);
@@ -1350,6 +1432,8 @@ impl AppState {
                         manual_offer.as_ref(),
                         verified_ver.as_deref(),
                         failed_apply.as_ref(),
+                        false,
+                        self.stage_denied_fallback.load(Ordering::Acquire),
                     );
                 } else {
                     self.update.in_place = UpdateInPlacePhase::Installing { version };
@@ -1587,11 +1671,16 @@ impl AppState {
         self.log_lines.push(scrubbed);
     }
 
-    pub fn logs_dir(&self) -> std::path::PathBuf {
-        self.log_writer
-            .as_ref()
-            .map(|w| w.logs_dir().to_path_buf())
-            .unwrap_or_else(default_logs_dir)
+    /// Returns the active private disk logs directory, or `None` when disk logging is disabled.
+    pub fn logs_dir(&self) -> Option<&Path> {
+        self.log_dir.as_deref()
+    }
+
+    /// Returns the human-readable reason disk logging is disabled when [`Self::logs_dir`] is `None`.
+    pub fn logs_disabled_reason(&self) -> &str {
+        self.log_disabled_reason
+            .as_deref()
+            .unwrap_or("Private user storage unavailable (in-memory only).")
     }
 
     pub fn filtered_entries(&self) -> Vec<&CatalogEntry> {
@@ -1772,6 +1861,7 @@ impl AppState {
             Event::Failed { attempt, .. } | Event::BackendExitedUnexpectedly { attempt, .. } => {
                 attempt.0
             }
+            Event::DismissFailure => self.last_failed_attempt,
             _ => 0,
         };
         let effects = step(&mut self.session, event);
@@ -1782,6 +1872,11 @@ impl AppState {
         // (ignoring stale/stopping errors and capturing terminal shutdown timeouts), and offload
         // disk I/O onto the bounded background log writer thread so the UI never blocks.
         let entered_failed = !was_failed && matches!(self.session, Session::Failed { .. });
+        if entered_failed && failed_attempt_id != 0 {
+            self.last_failed_attempt = failed_attempt_id;
+        } else if is_dismiss_failure {
+            self.last_failed_attempt = 0;
+        }
         let is_shutdown_timeout = matches!(
             &self.session,
             Session::Failed { error, .. } if error.code == "shutdown_timeout"
@@ -2121,13 +2216,17 @@ impl AppState {
     pub fn redacted_diagnostics_report(&self) -> String {
         let diag = self.backend_diagnostics();
         let (gw, gh) = self.glass_host.surface_size();
+        let app_logs_line = match self.logs_dir() {
+            Some(dir) => format!("App logs dir: {}", dir.display()),
+            None => format!("App logs: Disabled — {}", self.logs_disabled_reason()),
+        };
         let mut lines = vec![
             format!("Sciget App v2 {}", env!("CARGO_PKG_VERSION")),
             format!(
                 "Update channel: {}",
                 self.settings.effective_update_channel().label()
             ),
-            format!("App logs dir: {}", self.logs_dir().display()),
+            app_logs_line,
             format!("Default backend: {}", self.settings.default_backend.label()),
             format!(
                 "Resources: {} CPUs, {} MiB RAM, GPU {:?}",
@@ -2547,11 +2646,19 @@ fn is_cancelled_apply_error(msg: &str) -> bool {
     lower == "update cancelled" || lower == "update canceled" || lower == "cancelled"
 }
 
+fn is_semver_strictly_newer(candidate: &str, current: &str) -> bool {
+    match (Version::parse(candidate.trim()), Version::parse(current.trim())) {
+        (Ok(cand), Ok(cur)) => cand > cur,
+        _ => false,
+    }
+}
+
 /// Resolves the replacement executable path for Linux `"Restart to Finish"` (`Installed` state).
 ///
 /// Prefers `startup_exe` (recorded before any `RENAME_EXCHANGE` directory swap, so
 /// `<root>/bin/sciget-app-v2` resolves to the newly swapped binary rather than `/proc/self/exe`
 /// pointing at `… (deleted)`), falling back to `current_exe` only if it is a live regular file.
+#[cfg(any(target_os = "linux", test))]
 pub fn resolve_linux_relaunch_exe(
     startup_exe: Option<&Path>,
     current_exe: Option<&Path>,

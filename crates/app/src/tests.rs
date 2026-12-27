@@ -909,11 +909,26 @@ fn control_coverage_ledger_every_keyed_interactive_control_is_exercised() {
     }
 
     // Also discover controls when Docker backend enables non-VM catalog cards,
-    // when status notice is visible, and when the secondary Jupyter window is open.
+    // when status notice is visible, when private disk logging is enabled,
+    // and when the secondary Jupyter window is open.
     {
         let mut s = AppState::default_for_scene();
         s.settings.default_backend = BackendKind::Docker;
         s.status_notice = Some("Ready".into());
+        let mut rt = Runtime::new(s, view, (980.0, 680.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        collect_keyed_interactive_controls(&rt, &mut discovered);
+    }
+    let ledger_logs_tmp = std::env::temp_dir().join(format!(
+        "sciget-ledger-logs-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let _ledger_logs_guard = TempDirGuard(ledger_logs_tmp.clone());
+    let ledger_logging = sciget_adapters::init_app_logging_in(Some(ledger_logs_tmp.clone()));
+    {
+        let mut s = AppState::default_for_scene();
+        s.attach_logging(ledger_logging.clone());
+        s.overlay = Overlay::Settings(SettingsTab::Advanced);
         let mut rt = Runtime::new(s, view, (980.0, 680.0), Env::new(false, 1.0));
         rt.frame(0.0);
         collect_keyed_interactive_controls(&rt, &mut discovered);
@@ -925,6 +940,12 @@ fn control_coverage_ledger_every_keyed_interactive_control_is_exercised() {
             .find(|&&(name, _)| name == "running-vm")
             .unwrap()
             .1(&mut s);
+        s.attach_logging(ledger_logging.clone());
+        s.diagnostics_open = true;
+        let mut diag_rt = Runtime::new(s.clone(), view, (980.0, 680.0), Env::new(false, 1.0));
+        diag_rt.frame(0.0);
+        collect_keyed_interactive_controls(&diag_rt, &mut discovered);
+
         let mut rt = Runtime::new(s.clone(), jupyter_window_view, (1180.0, 800.0), Env::new(true, 1.0));
         rt.frame(0.0);
         collect_keyed_interactive_controls(&rt, &mut discovered);
@@ -1121,6 +1142,17 @@ fn control_coverage_ledger_every_keyed_interactive_control_is_exercised() {
             }
         }
 
+        // Also exercise enabled disk-logging controls in Settings -> Advanced.
+        {
+            let mut ls = AppState::default_for_scene();
+            ls.attach_logging(ledger_logging.clone());
+            ls.overlay = Overlay::Settings(SettingsTab::Advanced);
+            let mut lrt = Runtime::new(ls, view, (980.0, 680.0), Env::new(false, 1.0));
+            lrt.frame(0.0);
+            exercise_click(&mut lrt, "btn-settings-open-logs-folder", 0.1);
+            exercise_click(&mut lrt, "btn-settings-copy-log-path", 0.2);
+        }
+
         // Also exercise the update download/open/copy buttons rendered in `settings-updates-available`
         // and `settings-updates-downloaded`.
         let mut us = AppState::default_for_scene();
@@ -1201,11 +1233,13 @@ fn control_coverage_ledger_every_keyed_interactive_control_is_exercised() {
             .find(|&&(n, _)| n == "running-vm")
             .unwrap()
             .1(&mut s);
+        s.attach_logging(ledger_logging.clone());
         let mut rt = Runtime::new(s, view, (980.0, 680.0), Env::new(false, 1.0));
         rt.frame(0.0);
         exercise_click(&mut rt, "btn-open-desktop", 0.1);
         exercise_click(&mut rt, "btn-open-jupyter", 0.2);
         exercise_click(&mut rt, "btn-toggle-diagnostics", 0.3);
+        exercise_click(&mut rt, "btn-diagnostics-open-logs-folder", 0.32);
         exercise_click(&mut rt, "btn-diagnostics-copy-logs-path", 0.35);
         exercise_click(&mut rt, "btn-diagnostics-copy-report", 0.4);
         exercise_click(&mut rt, "btn-diagnostics-toggle-logs", 0.5);
@@ -1295,6 +1329,10 @@ fn control_coverage_ledger_every_keyed_interactive_control_is_exercised() {
         {
             exercise_click(&mut glass_rt, key, 0.1 + i as f64 * 0.1);
         }
+    }
+
+    if let Some(writer) = ledger_logging.writer {
+        writer.shutdown();
     }
 
     // 3. Machine-checked ledger assertion: every discovered keyed control must be exercised!
@@ -1610,6 +1648,310 @@ fn t2_update_sequence_persists_non_regressing_and_separates_download_from_instal
 }
 
 #[test]
+fn t2_diagnostics_and_settings_handle_enabled_and_disabled_disk_logging() {
+    use rune::{PathAction, PathRequest};
+    use sciget_adapters::init_app_logging_in;
+
+    // 1. Disabled state (missing private app data dir): no bogus fallback path, actions omitted.
+    let mut disabled_state = AppState::default_for_scene();
+    disabled_state.attach_logging(init_app_logging_in(None));
+    assert!(disabled_state.logs_dir().is_none());
+    assert!(disabled_state.log_writer.is_none());
+    let reason = disabled_state
+        .log_disabled_reason
+        .as_deref()
+        .expect("disabled reason must be recorded");
+    assert!(reason.contains("unavailable"), "unexpected reason: {reason}");
+
+    let disabled_report = disabled_state.redacted_diagnostics_report();
+    assert!(
+        disabled_report.contains("App logs: Disabled"),
+        "report should state disabled logging: {disabled_report}"
+    );
+    assert!(
+        disabled_report.contains(reason),
+        "report should include diagnostic reason: {disabled_report}"
+    );
+    assert!(
+        !disabled_report.contains("sciget-app-v2-"),
+        "report must never expose a random temp fallback path: {disabled_report}"
+    );
+
+    // Settings -> Advanced omits Open/Copy actions and displays wrapped disabled status inside dialog.
+    disabled_state.overlay = Overlay::Settings(SettingsTab::Advanced);
+    let mut settings_disabled_rt = Runtime::new(
+        disabled_state.clone(),
+        view,
+        (980.0, 680.0),
+        Env::new(false, 1.0),
+    );
+    settings_disabled_rt.frame(0.0);
+    let status_el = settings_disabled_rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("settings-logs-status"))
+        .expect("settings-logs-status element present");
+    let status_txt = status_el
+        .text
+        .as_deref()
+        .expect("settings-logs-status renders text");
+    assert!(
+        status_txt.contains("Disabled") && status_txt.contains(reason),
+        "settings-logs-status must show disabled status and reason, got: {status_txt}"
+    );
+    assert!(
+        !status_txt.contains("sciget-app-v2-"),
+        "settings-logs-status must never show a fallback temp path: {status_txt}"
+    );
+    let dialog_el = settings_disabled_rt
+        .elements()
+        .into_iter()
+        .find(|e| e.role == "dialog")
+        .expect("Settings dialog element");
+    assert!(
+        status_el.rect[0] >= dialog_el.rect[0] - 1.0
+            && status_el.rect[0] + status_el.rect[2] <= dialog_el.rect[0] + dialog_el.rect[2] + 1.0,
+        "settings-logs-status {:?} must stay within Settings dialog {:?}",
+        status_el.rect,
+        dialog_el.rect
+    );
+    assert!(
+        settings_disabled_rt
+            .find("btn-settings-open-logs-folder")
+            .is_none(),
+        "Open Logs Folder must be omitted when disk logging is disabled"
+    );
+    assert!(
+        settings_disabled_rt
+            .find("btn-settings-copy-log-path")
+            .is_none(),
+        "Copy Log Path must be omitted when disk logging is disabled"
+    );
+
+    // Session Diagnostics drawer also omits Open/Copy actions when disabled and wraps long reasons.
+    let mut running_disabled = disabled_state.clone();
+    running_disabled.overlay = Overlay::None;
+    SCENES
+        .iter()
+        .find(|&&(n, _)| n == "running-vm")
+        .unwrap()
+        .1(&mut running_disabled);
+    running_disabled.diagnostics_open = true;
+    let mut diag_disabled_rt = Runtime::new(
+        running_disabled,
+        view,
+        (980.0, 680.0),
+        Env::new(true, 1.0),
+    );
+    diag_disabled_rt.frame(0.0);
+    let diag_status_el = diag_disabled_rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("diagnostics-logs-status"))
+        .expect("diagnostics-logs-status element present");
+    assert!(
+        diag_status_el
+            .text
+            .as_deref()
+            .is_some_and(|t| t.contains("Disabled") && t.contains(reason)),
+        "diagnostics-logs-status text mismatch: {:?}",
+        diag_status_el.text
+    );
+    assert!(
+        diag_disabled_rt
+            .find("btn-diagnostics-open-logs-folder")
+            .is_none()
+    );
+    assert!(
+        diag_disabled_rt
+            .find("btn-diagnostics-copy-logs-path")
+            .is_none()
+    );
+    assert!(
+        diag_disabled_rt
+            .find("btn-diagnostics-copy-report")
+            .is_some()
+    );
+
+    // 2. Disabled state (long non-directory / symlink refusal): log_dir stays None, wraps inside dialog.
+    let tmp = std::env::temp_dir().join(format!(
+        "sciget-diag-logging-ui-test-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let _guard = TempDirGuard(tmp.clone());
+    std::fs::create_dir_all(&tmp).unwrap();
+    let bad_path = tmp.join("occupied-file-with-long-path-segment-for-wrapping-check");
+    std::fs::write(&bad_path, b"not a directory").unwrap();
+
+    let mut refused_state = AppState::default_for_scene();
+    refused_state.attach_logging(init_app_logging_in(Some(bad_path)));
+    assert!(refused_state.logs_dir().is_none());
+    let refused_reason = refused_state.logs_disabled_reason().to_owned();
+    assert!(refused_reason.contains("refusing to use non-directory or symlink"));
+    let mut refused_settings = refused_state.clone();
+    refused_settings.overlay = Overlay::Settings(SettingsTab::Advanced);
+    let mut refused_rt = Runtime::new(
+        refused_settings,
+        view,
+        (980.0, 680.0),
+        Env::new(false, 1.0),
+    );
+    refused_rt.frame(0.0);
+    let refused_status = refused_rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("settings-logs-status"))
+        .expect("settings-logs-status for refused path");
+    let refused_dialog = refused_rt
+        .elements()
+        .into_iter()
+        .find(|e| e.role == "dialog")
+        .expect("Settings dialog for refused path");
+    assert!(
+        refused_status.rect[0] >= refused_dialog.rect[0] - 1.0
+            && refused_status.rect[0] + refused_status.rect[2]
+                <= refused_dialog.rect[0] + refused_dialog.rect[2] + 1.0
+            && refused_status.rect[3] > 30.0,
+        "long refused reason {:?} must wrap onto multiple lines inside Settings dialog {:?}",
+        refused_status.rect,
+        refused_dialog.rect
+    );
+
+    // Session Diagnostics drawer also wraps long refused reasons onto multiple lines.
+    let mut refused_running = refused_state;
+    refused_running.overlay = Overlay::None;
+    SCENES
+        .iter()
+        .find(|&&(n, _)| n == "running-vm")
+        .unwrap()
+        .1(&mut refused_running);
+    refused_running.diagnostics_open = true;
+    let mut refused_diag_rt = Runtime::new(
+        refused_running,
+        view,
+        (720.0, 520.0),
+        Env::new(true, 1.0),
+    );
+    refused_diag_rt.frame(0.0);
+    let refused_diag_status = refused_diag_rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("diagnostics-logs-status"))
+        .expect("diagnostics-logs-status for refused path");
+    let refused_drawer = refused_diag_rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("diagnostics-drawer"))
+        .expect("diagnostics-drawer for refused path");
+    assert!(
+        refused_diag_status
+            .text
+            .as_deref()
+            .is_some_and(|t| t.contains("Disabled") && t.contains(&refused_reason)),
+        "diagnostics-logs-status text mismatch: {:?}",
+        refused_diag_status.text
+    );
+    assert!(
+        refused_diag_status.rect[0] >= refused_drawer.rect[0] - 1.0
+            && refused_diag_status.rect[0] + refused_diag_status.rect[2]
+                <= refused_drawer.rect[0] + refused_drawer.rect[2] + 1.0
+            && refused_diag_status.rect[3] > 30.0,
+        "long refused reason {:?} must wrap onto multiple lines inside diagnostics drawer {:?}",
+        refused_diag_status.rect,
+        refused_drawer.rect
+    );
+
+    // 3. Enabled state (real private directory): log_dir is Some, report shows dir, actions work.
+    let active_logs_dir = tmp.join("private-logs");
+    let mut enabled_state = AppState::default_for_scene();
+    enabled_state.attach_logging(init_app_logging_in(Some(active_logs_dir.clone())));
+    assert_eq!(enabled_state.logs_dir(), Some(active_logs_dir.as_path()));
+    assert!(enabled_state.log_disabled_reason.is_none());
+
+    let enabled_report = enabled_state.redacted_diagnostics_report();
+    assert!(
+        enabled_report.contains(&format!("App logs dir: {}", active_logs_dir.display())),
+        "enabled report should show active logs dir: {enabled_report}"
+    );
+
+    // Settings -> Advanced renders and wires Open Logs Folder + Copy Log Path.
+    enabled_state.overlay = Overlay::Settings(SettingsTab::Advanced);
+    let mut settings_enabled_rt = Runtime::new(
+        enabled_state.clone(),
+        view,
+        (980.0, 680.0),
+        Env::new(false, 1.0),
+    );
+    settings_enabled_rt.frame(0.0);
+    assert!(settings_enabled_rt.find("settings-logs-status").is_some());
+    click_key(&mut settings_enabled_rt, "btn-settings-open-logs-folder", 0.1);
+    assert_eq!(
+        settings_enabled_rt.take_path_requests(),
+        vec![PathRequest {
+            path: active_logs_dir.clone(),
+            action: PathAction::Open,
+        }]
+    );
+    click_key(&mut settings_enabled_rt, "btn-settings-copy-log-path", 0.2);
+    assert_eq!(
+        settings_enabled_rt.state.status_notice.as_deref(),
+        Some("Copied logs directory path")
+    );
+
+    // Session Diagnostics drawer renders at minimum window size (720x520) without clipping Close,
+    // and wires Open Logs Folder + Copy Log Path.
+    let mut running_enabled = enabled_state.clone();
+    running_enabled.overlay = Overlay::None;
+    SCENES
+        .iter()
+        .find(|&&(n, _)| n == "running-vm")
+        .unwrap()
+        .1(&mut running_enabled);
+    running_enabled.diagnostics_open = true;
+    let mut diag_enabled_rt = Runtime::new(
+        running_enabled,
+        view,
+        (720.0, 520.0),
+        Env::new(true, 1.0),
+    );
+    diag_enabled_rt.frame(0.0);
+    let drawer_el = diag_enabled_rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("diagnostics-drawer"))
+        .expect("diagnostics-drawer at 720x520");
+    let close_el = diag_enabled_rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("btn-diagnostics-close"))
+        .expect("btn-diagnostics-close at 720x520");
+    assert!(
+        close_el.rect[0] + close_el.rect[2] <= drawer_el.rect[0] + drawer_el.rect[2] + 1.0
+            && close_el.rect[0] + close_el.rect[2] <= 720.0,
+        "Close button {:?} must stay inside diagnostics-drawer {:?} at 720x520",
+        close_el.rect,
+        drawer_el.rect
+    );
+    click_key(&mut diag_enabled_rt, "btn-diagnostics-open-logs-folder", 0.1);
+    assert_eq!(
+        diag_enabled_rt.take_path_requests(),
+        vec![PathRequest {
+            path: active_logs_dir,
+            action: PathAction::Open,
+        }]
+    );
+    click_key(&mut diag_enabled_rt, "btn-diagnostics-copy-logs-path", 0.2);
+    assert_eq!(
+        diag_enabled_rt.state.status_notice.as_deref(),
+        Some("Copied logs directory path")
+    );
+
+    if let Some(writer) = enabled_state.log_writer.take() {
+        writer.shutdown();
+    }
+}
+
+#[test]
 fn t2_apply_gate_blocks_active_session_and_live_supervisor_while_allowing_background_staging() {
     use rune::QuitReason;
     use rune_update::machine::View as UpdaterView;
@@ -1630,7 +1972,7 @@ fn t2_apply_gate_blocks_active_session_and_live_supervisor_while_allowing_backgr
         version: "0.1.0-alpha.5".into(),
         channel: "stable".into(),
     };
-    assert!(s.update.sync_from_service(&ready_snap, None, None, None, None));
+    assert!(s.update.sync_from_service(&ready_snap, None, None, None, None, false, false));
     assert_eq!(
         s.update.in_place,
         UpdateInPlacePhase::Ready {
@@ -1678,14 +2020,14 @@ fn t2_apply_gate_blocks_active_session_and_live_supervisor_while_allowing_backgr
         version: "0.1.0-alpha.5".into(),
         channel: "stable".into(),
     };
-    assert!(staging_state.update.sync_from_service(&dl_snap, None, None, None, None));
+    assert!(staging_state.update.sync_from_service(&dl_snap, None, None, None, None, false, false));
     assert_eq!(
         staging_state.update.top_bar_badge_label().as_deref(),
         Some("Updating 50%")
     );
 
     // 3. Active session blocks Restart & Apply in UI, action handler, and QuitReason::Update hook.
-    assert!(staging_state.update.sync_from_service(&ready_snap, None, None, None, None));
+    assert!(staging_state.update.sync_from_service(&ready_snap, None, None, None, None, false, false));
     assert!(staging_state.update_apply_blocked());
     let mut active_rt = Runtime::new(
         staging_state.clone(),
@@ -1780,6 +2122,8 @@ fn t2_apply_gate_blocks_active_session_and_live_supervisor_while_allowing_backgr
         None,
         None,
         None,
+        false,
+        false,
     );
     assert_eq!(
         sup_state.update.in_place,
@@ -1955,7 +2299,7 @@ fn t2_update_error_fallback_ticket_clearing_and_installed_relaunch() {
         channel: "stable".into(),
     };
     s.update
-        .sync_from_service(&dl_indeterminate, None, None, Some("0.2.0"), None);
+        .sync_from_service(&dl_indeterminate, None, None, Some("0.2.0"), None, false, false);
     assert_eq!(
         s.update.top_bar_badge_label().as_deref(),
         Some("Updating…"),
@@ -1971,7 +2315,7 @@ fn t2_update_error_fallback_ticket_clearing_and_installed_relaunch() {
         channel: "stable".into(),
     };
     s.update
-        .sync_from_service(&verify_err, None, None, Some("0.2.0"), None);
+        .sync_from_service(&verify_err, None, None, Some("0.2.0"), None, false, true);
     assert_eq!(
         s.update.fallback_release_version, None,
         "verification failure must NEVER expose a manual fallback release link"
@@ -2087,8 +2431,13 @@ fn t2_update_error_fallback_ticket_clearing_and_installed_relaunch() {
         "Open Release Page fallback button must appear for recoverable staging failure"
     );
 
-    // 3. Rollback/apply error persists across quarantined UpToDate and clears when a newer
-    // version stages or when the app is genuinely up to date without quarantine.
+    // 3. Rollback/apply error persists ONLY for an unacknowledged scheduled `ReplacementCrashed`
+    // quarantine of a SemVer-newer version on the same channel, and clears cleanly for:
+    // (a) manual UpToDate check (staying cleared on subsequent scheduled checks),
+    // (b) beta crash after switching to Stable,
+    // (c) manual upgrade to a newer version (0.3.0 > crashed 0.2.0),
+    // (d) non-crash MechanismBlocked failure, and
+    // (e) staging a newer version (0.2.1 != 0.2.0).
     let quarantined_fa = rune_update::store::FailedApply {
         version: "0.2.0".into(),
         digest: Some("deadbeef".into()),
@@ -2104,12 +2453,19 @@ fn t2_update_error_fallback_ticket_clearing_and_installed_relaunch() {
     };
     s.update.apply_error = Some("v0.2.0 crashed on launch; rolled back".into());
     s.update.apply_error_version = None; // Simulates startup error before any version seen.
-    s.update
-        .sync_from_service(&up_to_date, None, None, None, Some(&quarantined_fa));
+    s.update.sync_from_service(
+        &up_to_date,
+        None,
+        None,
+        None,
+        Some(&quarantined_fa),
+        false,
+        false,
+    );
     assert_eq!(
         s.update.apply_error.as_deref(),
         Some("v0.2.0 crashed on launch; rolled back"),
-        "quarantined UpToDate must preserve rollback explanation instead of wiping it after 15s"
+        "scheduled quarantined UpToDate must preserve rollback explanation instead of wiping it after 15s"
     );
     assert_eq!(
         s.update.apply_error_version.as_deref(),
@@ -2127,7 +2483,115 @@ fn t2_update_error_fallback_ticket_clearing_and_installed_relaunch() {
         other => panic!("expected UpToDate detail with rollback notice, got {other:?}"),
     }
 
-    // Staging a newer version (0.2.1 != 0.2.0) clears the prior version's rollback error.
+    // (a) Manual check returning UpToDate clears rollback notice AND stays cleared on next scheduled check.
+    s.update.sync_from_service(
+        &up_to_date,
+        None,
+        None,
+        None,
+        Some(&quarantined_fa),
+        true,
+        false,
+    );
+    assert_eq!(
+        s.update.apply_error, None,
+        "manual check returning UpToDate must clear rollback banner"
+    );
+    s.update.sync_from_service(
+        &up_to_date,
+        None,
+        None,
+        None,
+        Some(&quarantined_fa),
+        false,
+        false,
+    );
+    assert_eq!(
+        s.update.apply_error, None,
+        "subsequent scheduled check must not resurrect an acknowledged rollback banner"
+    );
+
+    // (b) 0.2.0-beta.1 crash on Beta must NOT stick after switching to Stable while running 0.1.0.
+    let mut beta_to_stable = AppState::default_for_scene();
+    let beta_crash_fa = rune_update::store::FailedApply {
+        version: "0.2.0-beta.1".into(),
+        digest: Some("cafebabe".into()),
+        count: 1,
+        kind: rune_update::store::ApplyFailureKind::ReplacementCrashed,
+    };
+    let stable_010 = UpdaterSnapshot {
+        state: UpdaterView::UpToDate,
+        progress: None,
+        staging: None,
+        version: "0.1.0".into(),
+        channel: "stable".into(),
+    };
+    beta_to_stable.update.sync_from_service(
+        &stable_010,
+        None,
+        None,
+        None,
+        Some(&beta_crash_fa),
+        false,
+        false,
+    );
+    assert_eq!(
+        beta_to_stable.update.apply_error, None,
+        "prerelease Beta crash must not stick on post-0.1.0 Stable channel"
+    );
+
+    // (c) 0.2.0 crash must NOT stick after user manually installs 0.3.0 (> 0.2.0).
+    let mut upgraded = AppState::default_for_scene();
+    let running_030 = UpdaterSnapshot {
+        state: UpdaterView::UpToDate,
+        progress: None,
+        staging: None,
+        version: "0.3.0".into(),
+        channel: "stable".into(),
+    };
+    upgraded.update.sync_from_service(
+        &running_030,
+        None,
+        None,
+        None,
+        Some(&quarantined_fa),
+        false,
+        false,
+    );
+    assert_eq!(
+        upgraded.update.apply_error, None,
+        "older crashed 0.2.0 must not trigger rollback banner when running newer 0.3.0"
+    );
+    assert!(matches!(
+        &upgraded.update.check,
+        crate::state::UpdateCheckPhase::UpToDate { detail } if detail.starts_with("You are up to date (v0.3.0")
+    ));
+
+    // (d) MechanismBlocked (never started / never rolled back) must NOT claim "rolled back".
+    let mut mech = AppState::default_for_scene();
+    let mech_fa = rune_update::store::FailedApply {
+        version: "0.2.0".into(),
+        digest: Some("1234abcd".into()),
+        count: 1,
+        kind: rune_update::store::ApplyFailureKind::MechanismBlocked,
+    };
+    mech.update.sync_from_service(
+        &up_to_date,
+        None,
+        None,
+        None,
+        Some(&mech_fa),
+        false,
+        false,
+    );
+    assert_eq!(
+        mech.update.apply_error, None,
+        "MechanismBlocked must never fabricate a 'failed to start and was rolled back' message"
+    );
+
+    // (e) Staging a newer version (0.2.1 != 0.2.0) clears the prior version's rollback error.
+    s.update.apply_error = Some("v0.2.0 crashed on launch; rolled back".into());
+    s.update.apply_error_version = Some("0.2.0".into());
     let newer_ready = UpdaterSnapshot {
         state: UpdaterView::Ready("0.2.1".into()),
         progress: None,
@@ -2141,6 +2605,8 @@ fn t2_update_error_fallback_ticket_clearing_and_installed_relaunch() {
         None,
         Some("0.2.1"),
         Some(&quarantined_fa),
+        false,
+        false,
     );
     assert_eq!(
         s.update.apply_error, None,
@@ -2151,7 +2617,7 @@ fn t2_update_error_fallback_ticket_clearing_and_installed_relaunch() {
     s.update.apply_error = Some("rollback triggered".into());
     s.update.apply_error_version = Some("0.2.1".into());
     s.update
-        .sync_from_service(&up_to_date, None, None, None, None);
+        .sync_from_service(&up_to_date, None, None, None, None, false, false);
     assert_eq!(
         s.update.apply_error, None,
         "non-quarantined UpToDate must clear stale apply_error"
