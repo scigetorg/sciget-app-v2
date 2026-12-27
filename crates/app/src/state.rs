@@ -1,16 +1,16 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
 use rune::prefs::Prefs;
 use rune::{AppHandle, ColorScheme, QuitCleanup, TextEdit, Tx};
 use sciget_adapters::{
-    BUNDLED_DOMAINS_JSON, BuiltinVmDiagnostics, CatalogSource, CatalogStore,
+    AppLoggingInit, BUNDLED_DOMAINS_JSON, BuiltinVmDiagnostics, CatalogSource, CatalogStore,
     PersistedUpdateSequence, RotatingLogWriter, TelemetryEvent, build_telemetry_event,
-    default_logs_dir, default_ndappx_cache_dir, import_legacy_electron_settings,
+    default_ndappx_cache_dir, import_legacy_electron_settings,
     load_bundled_catalog, resolve_ndappx_executable,
 };
 pub use sciget_adapters::redact_secrets;
@@ -305,6 +305,8 @@ pub struct AppState {
     pub update_download_req_id: u64,
     pub last_settings_save_ok: bool,
     pub log_writer: Option<RotatingLogWriter>,
+    pub log_dir: Option<PathBuf>,
+    pub log_disabled_reason: Option<String>,
     pub last_failure_snapshot: Option<String>,
     pub runner: Option<Arc<EffectRunner>>,
     pub app_handle: Option<AppHandle<AppState>>,
@@ -364,6 +366,8 @@ impl AppState {
             update_download_req_id: 0,
             last_settings_save_ok: true,
             log_writer: None,
+            log_dir: None,
+            log_disabled_reason: Some("Inactive in this session (in-memory only).".into()),
             last_failure_snapshot: None,
             runner: None,
             app_handle: None,
@@ -424,8 +428,24 @@ impl AppState {
         // after a 15 s warm-up delay so early launch network/VPN latency doesn't cause noise.
     }
 
-    pub fn attach_log_writer(&mut self, writer: Option<RotatingLogWriter>) {
-        self.log_writer = writer;
+    pub fn attach_logging(&mut self, init: AppLoggingInit) {
+        match init.writer {
+            Some(writer) => {
+                let dir = init
+                    .log_dir
+                    .unwrap_or_else(|| writer.logs_dir().to_path_buf());
+                self.log_writer = Some(writer);
+                self.log_dir = Some(dir);
+                self.log_disabled_reason = None;
+            }
+            None => {
+                self.log_writer = None;
+                self.log_dir = None;
+                self.log_disabled_reason = Some(init.disabled_reason.unwrap_or_else(|| {
+                    "Private user storage unavailable (in-memory only).".into()
+                }));
+            }
+        }
     }
 
     /// Persists `self.settings` to `Prefs`. Returns `true` iff the write succeeded on durable
@@ -821,11 +841,16 @@ impl AppState {
         self.log_lines.push(scrubbed);
     }
 
-    pub fn logs_dir(&self) -> std::path::PathBuf {
-        self.log_writer
-            .as_ref()
-            .map(|w| w.logs_dir().to_path_buf())
-            .unwrap_or_else(default_logs_dir)
+    /// Returns the active private disk logs directory, or `None` when disk logging is disabled.
+    pub fn logs_dir(&self) -> Option<&Path> {
+        self.log_dir.as_deref()
+    }
+
+    /// Returns the human-readable reason disk logging is disabled when [`Self::logs_dir`] is `None`.
+    pub fn logs_disabled_reason(&self) -> &str {
+        self.log_disabled_reason
+            .as_deref()
+            .unwrap_or("Private user storage unavailable (in-memory only).")
     }
 
     pub fn filtered_entries(&self) -> Vec<&CatalogEntry> {
@@ -1307,13 +1332,17 @@ impl AppState {
     pub fn redacted_diagnostics_report(&self) -> String {
         let diag = self.backend_diagnostics();
         let (gw, gh) = self.glass_host.surface_size();
+        let app_logs_line = match self.logs_dir() {
+            Some(dir) => format!("App logs dir: {}", dir.display()),
+            None => format!("App logs: Disabled — {}", self.logs_disabled_reason()),
+        };
         let mut lines = vec![
             format!("Sciget App v2 {}", env!("CARGO_PKG_VERSION")),
             format!(
                 "Update channel: {}",
                 self.settings.effective_update_channel().label()
             ),
-            format!("App logs dir: {}", self.logs_dir().display()),
+            app_logs_line,
             format!("Default backend: {}", self.settings.default_backend.label()),
             format!(
                 "Resources: {} CPUs, {} MiB RAM, GPU {:?}",

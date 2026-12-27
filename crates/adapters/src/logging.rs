@@ -61,14 +61,56 @@ pub fn default_app_data_dir() -> PathBuf {
         .unwrap_or_else(|| std::env::temp_dir().join(format!("sciget-app-v2-{}", Uuid::new_v4())))
 }
 
-/// Default directory for rotated Sciget application logs and failure snapshots.
-pub fn default_logs_dir() -> PathBuf {
-    default_app_data_dir().join("logs")
-}
-
 /// Returns the private per-user logs directory, or `None` when private user storage is unavailable.
 pub fn private_logs_dir() -> Option<PathBuf> {
     private_app_data_dir().map(|d| d.join("logs"))
+}
+
+/// Result of initializing private per-user rotating application disk logging.
+///
+/// Guarantees `log_dir` is `Some` if and only if disk persistence is active (`writer.is_some()`),
+/// and `disabled_reason` explains why disk logging is inactive when `writer` is `None`. Never
+/// exposes a nonexistent or shared temporary fallback path to the UI or diagnostics.
+#[derive(Debug, Clone)]
+pub struct AppLoggingInit {
+    pub writer: Option<RotatingLogWriter>,
+    pub log_dir: Option<PathBuf>,
+    pub disabled_reason: Option<String>,
+}
+
+/// Initializes private per-user rotating application disk logging using [`private_logs_dir`].
+pub fn init_app_logging() -> AppLoggingInit {
+    init_app_logging_in(private_logs_dir())
+}
+
+/// Initializes rotating application disk logging inside `logs_dir`, returning `log_dir: None` and
+/// a clear `disabled_reason` whenever private storage is unavailable or fails directory/file
+/// permission or symlink checks.
+pub fn init_app_logging_in(logs_dir: Option<PathBuf>) -> AppLoggingInit {
+    let Some(dir) = logs_dir else {
+        return AppLoggingInit {
+            writer: None,
+            log_dir: None,
+            disabled_reason: Some(
+                "Private user data directory unavailable (in-memory only).".into(),
+            ),
+        };
+    };
+    match RotatingLogWriter::open(dir) {
+        Ok(writer) => {
+            let active_dir = writer.logs_dir().to_path_buf();
+            AppLoggingInit {
+                writer: Some(writer),
+                log_dir: Some(active_dir),
+                disabled_reason: None,
+            }
+        }
+        Err(err) => AppLoggingInit {
+            writer: None,
+            log_dir: None,
+            disabled_reason: Some(redact_secrets(&err.to_string())),
+        },
+    }
 }
 
 /// Scrubs credentials from log and diagnostic lines BEFORE storing in memory or writing to disk:
@@ -274,18 +316,6 @@ impl fmt::Debug for RotatingLogWriter {
 }
 
 impl RotatingLogWriter {
-    /// Opens `sciget.log` inside the OS-private per-user logs directory, returning an error
-    /// instead of falling back to a shared temp directory when private storage is unavailable.
-    pub fn open_default() -> io::Result<Self> {
-        let dir = private_logs_dir().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "private user data directory unavailable; disabling disk logging",
-            )
-        })?;
-        Self::open(dir)
-    }
-
     /// Opens (or creates) `logs_dir/sciget.log` with default 5 MiB × 5 rotation limits.
     pub fn open(logs_dir: PathBuf) -> io::Result<Self> {
         Self::open_with_limits(logs_dir, DEFAULT_LOG_MAX_BYTES, DEFAULT_LOG_MAX_FILES)
@@ -304,13 +334,24 @@ impl RotatingLogWriter {
         }
         ensure_private_dir(&logs_dir)?;
         let file_path = logs_dir.join("sciget.log");
+        // Open `sciget.log` eagerly before spawning the worker so symlink, directory, or
+        // permission failures on the active log file fail closed immediately instead of
+        // reporting disk logging as active while silently dropping writes.
+        let initial_file = open_private_append(&file_path)?;
+        let initial_size = initial_file.metadata().map(|m| m.len()).unwrap_or(0);
         let (tx, rx) = mpsc::sync_channel::<LogMsg>(LOG_CHANNEL_CAPACITY);
         let worker_path = file_path.clone();
         let worker_logs_dir = logs_dir.clone();
         let handle = thread::Builder::new()
             .name("sciget-disk-log".into())
             .spawn(move || {
-                let mut sink = DiskRotatingSink::new(worker_path, max_bytes, max_files);
+                let mut sink = DiskRotatingSink::new(
+                    worker_path,
+                    max_bytes,
+                    max_files,
+                    initial_file,
+                    initial_size,
+                );
                 while let Ok(msg) = rx.recv() {
                     match msg {
                         LogMsg::Line(line) => sink.append_line(&line),
@@ -415,14 +456,19 @@ struct DiskRotatingSink {
 }
 
 impl DiskRotatingSink {
-    fn new(file_path: PathBuf, max_bytes: u64, max_files: usize) -> Self {
-        let current_size = fs::metadata(&file_path).map(|m| m.len()).unwrap_or(0);
+    fn new(
+        file_path: PathBuf,
+        max_bytes: u64,
+        max_files: usize,
+        initial_file: File,
+        initial_size: u64,
+    ) -> Self {
         let sink = Self {
             file_path,
             max_bytes,
             max_files,
-            current_size,
-            file: None,
+            current_size: initial_size,
+            file: Some(initial_file),
         };
         sink.prune_overflow_backups();
         sink
@@ -590,6 +636,14 @@ fn prune_failure_snapshots(logs_dir: &Path, max_keep: usize) {
 }
 
 fn ensure_private_dir(dir: &Path) -> io::Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(dir)
+        && (meta.file_type().is_symlink() || !meta.is_dir())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("refusing to use non-directory or symlink path {}", dir.display()),
+        ));
+    }
     fs::create_dir_all(dir)?;
     let meta = fs::symlink_metadata(dir)?;
     if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -766,6 +820,101 @@ mod tests {
         assert!(!latest.contains("ndappx-secret-13"));
         assert!(!latest.contains("pathsecret"));
         assert!(latest.contains("/tmp/ndappx-1.log?token=[REDACTED]"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn init_app_logging_in_reports_enabled_and_disabled_states_without_fallback_path() {
+        // 1. Missing private user data directory disables disk logging with no fallback path.
+        let missing = init_app_logging_in(None);
+        assert!(missing.writer.is_none());
+        assert!(missing.log_dir.is_none());
+        let reason = missing
+            .disabled_reason
+            .as_deref()
+            .expect("disabled reason for missing private dir");
+        assert!(reason.contains("unavailable"), "unexpected reason: {reason}");
+
+        // 2. Non-directory target fails private directory checks and records log_dir = None.
+        let tmp = std::env::temp_dir().join(format!("sciget-log-init-test-{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+        let blocking_file = tmp.join("not-a-dir");
+        fs::write(&blocking_file, b"file").unwrap();
+        let file_err = init_app_logging_in(Some(blocking_file.clone()));
+        assert!(file_err.writer.is_none());
+        assert!(file_err.log_dir.is_none());
+        let file_reason = file_err
+            .disabled_reason
+            .as_deref()
+            .expect("disabled reason for non-directory path");
+        assert!(
+            file_reason.contains("refusing to use non-directory or symlink"),
+            "unexpected reason: {file_reason}"
+        );
+
+        // 3. Symlink target is refused on Unix without traversing or exposing a fallback path.
+        #[cfg(unix)]
+        {
+            let real_target = tmp.join("real-target");
+            fs::create_dir_all(&real_target).unwrap();
+            let symlink_dir = tmp.join("symlink-logs");
+            std::os::unix::fs::symlink(&real_target, &symlink_dir).unwrap();
+            let sym_err = init_app_logging_in(Some(symlink_dir));
+            assert!(sym_err.writer.is_none());
+            assert!(sym_err.log_dir.is_none());
+            let sym_reason = sym_err
+                .disabled_reason
+                .as_deref()
+                .expect("disabled reason for symlink dir");
+            assert!(
+                sym_reason.contains("symlink"),
+                "expected symlink reason, got: {sym_reason}"
+            );
+        }
+
+        // 4. Unopenable `sciget.log` (directory or symlink) must fail closed during init.
+        let dir_log_parent = tmp.join("log-is-dir");
+        fs::create_dir_all(dir_log_parent.join("sciget.log")).unwrap();
+        let dir_log_err = init_app_logging_in(Some(dir_log_parent));
+        assert!(dir_log_err.writer.is_none());
+        assert!(dir_log_err.log_dir.is_none());
+        let dir_log_reason = dir_log_err
+            .disabled_reason
+            .as_deref()
+            .expect("disabled reason when sciget.log is a directory");
+        assert!(
+            dir_log_reason.contains("non-regular log path"),
+            "unexpected reason: {dir_log_reason}"
+        );
+
+        #[cfg(unix)]
+        {
+            let sym_log_parent = tmp.join("log-is-symlink");
+            fs::create_dir_all(&sym_log_parent).unwrap();
+            let decoy = tmp.join("decoy.log");
+            fs::write(&decoy, b"decoy").unwrap();
+            std::os::unix::fs::symlink(&decoy, sym_log_parent.join("sciget.log")).unwrap();
+            let sym_log_err = init_app_logging_in(Some(sym_log_parent));
+            assert!(sym_log_err.writer.is_none());
+            assert!(sym_log_err.log_dir.is_none());
+            let sym_log_reason = sym_log_err
+                .disabled_reason
+                .as_deref()
+                .expect("disabled reason when sciget.log is a symlink");
+            assert!(
+                sym_log_reason.contains("symlink"),
+                "unexpected reason: {sym_log_reason}"
+            );
+        }
+
+        // 5. Valid private directory enables rotating disk logging and records exact log_dir.
+        let valid_dir = tmp.join("logs");
+        let enabled = init_app_logging_in(Some(valid_dir.clone()));
+        assert!(enabled.writer.is_some());
+        assert_eq!(enabled.log_dir.as_deref(), Some(valid_dir.as_path()));
+        assert!(enabled.disabled_reason.is_none());
+        enabled.writer.unwrap().shutdown();
 
         let _ = fs::remove_dir_all(&tmp);
     }

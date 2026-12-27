@@ -323,25 +323,32 @@ jobs:
           hdiutil detach "$MOUNT_DIR" -force
           trap - EXIT
 
-          # 2. Extract shipped .tar.zst update archive, verify no AppleDouble files, version banner,
-          #    ScigetFullVersion plist key, and (when signed) strict codesign + ARM64 helper entitlement.
-          TAR_CHECK="$RUNNER_TEMP/sciget-tar-check"
-          rm -rf "$TAR_CHECK" && mkdir -p "$TAR_CHECK"
-          tar --zstd -xf "out/Sciget-${TARGET_KEY}.tar.zst" -C "$TAR_CHECK"
-          if find "$TAR_CHECK" -name '._*' | grep -q .; then
-            echo "::error::Found AppleDouble ._* metadata entries inside Sciget-${TARGET_KEY}.tar.zst"
-            exit 1
+          # 2. Round-trip unpack & verify shipped .tar.zst using `rune-update`'s own extractor,
+          #    checking no AppleDouble files, `--version` + `RUNE_STAGE_WARM=1`, ScigetFullVersion,
+          #    bundled ARM64 helper, and (when signed) strict codesign + hypervisor entitlement.
+          VERIFY_ARGS=(
+            --archive "out/Sciget-${TARGET_KEY}.tar.zst"
+            --binary "Sciget.app/Contents/MacOS/sciget-app-v2"
+            --expected-version "$VERSION"
+            --channel "$CHANNEL"
+            --required-root "Sciget.app"
+            --check-plist-version "Sciget.app/Contents/Info.plist"
+            --check-no-appledouble
+            --check-warm-banner
+          )
+          if [ "$BUNDLE_NDAPPX" = "true" ]; then
+            VERIFY_ARGS+=(
+              --require-file "Sciget.app/Contents/Helpers/NeurodeskAppX"
+              --check-help "Sciget.app/Contents/Helpers/NeurodeskAppX=Usage of NeurodeskAppX"
+            )
           fi
-          ACTUAL_TAR_BANNER="$("$TAR_CHECK/Sciget.app/Contents/MacOS/sciget-app-v2" --version)"
-          test "$ACTUAL_TAR_BANNER" = "$EXPECTED_BANNER"
-          ACTUAL_TAR_PLIST_VER="$(/usr/libexec/PlistBuddy -c "Print :ScigetFullVersion" "$TAR_CHECK/Sciget.app/Contents/Info.plist")"
-          test "$ACTUAL_TAR_PLIST_VER" = "$VERSION"
           if [ "$SIGN_ENABLED" = "true" ]; then
-            codesign --verify --deep --strict --verbose=2 "$TAR_CHECK/Sciget.app"
+            VERIFY_ARGS+=(--check-codesign "Sciget.app")
             if [ "$BUNDLE_NDAPPX" = "true" ]; then
-              codesign -d --entitlements - "$TAR_CHECK/Sciget.app/Contents/Helpers/NeurodeskAppX" 2>&1 | grep -F "com.apple.security.hypervisor"
+              VERIFY_ARGS+=(--check-entitlement "Sciget.app/Contents/Helpers/NeurodeskAppX=com.apple.security.hypervisor")
             fi
           fi
+          cargo run -p xtask -- verify-archive "${VERIFY_ARGS[@]}"
       - name: Clean up temporary Apple signing keychain
         if: always() && steps.apple_sign_cfg.outputs.enabled == 'true'
         run: |
@@ -484,27 +491,27 @@ jobs:
 
             Compress-Archive -Path $zipFiles -DestinationPath "out\Sciget-windows-x86_64.zip" -Force
 
-            # Smoke-test the extracted release ZIP (not just the build dir) and check exit code.
-            $smokeDir = Join-Path $env:RUNNER_TEMP "sciget-win-zip-smoke"
-            if (Test-Path $smokeDir) { Remove-Item -Recurse -Force $smokeDir }
-            Expand-Archive -Path "out\Sciget-windows-x86_64.zip" -DestinationPath $smokeDir -Force
-            $extractedApp = Join-Path $smokeDir "sciget-app-v2.exe"
-            $extractedNdappx = Join-Path $smokeDir "NeurodeskAppX.exe"
-            if (-not (Test-Path $extractedApp)) { throw "Missing sciget-app-v2.exe inside release ZIP" }
-            if (-not (Test-Path $extractedNdappx)) { throw "Missing NeurodeskAppX.exe inside release ZIP" }
-
+            # Round-trip unpack & verify shipped Windows .zip using `rune-update`'s own ZIP extractor.
             $channel = if ($env:IS_PRERELEASE -eq "true") { "beta" } else { "stable" }
-            $expectedBanner = "sciget-app-v2 $ver ($channel)"
-            $actualBanner = (& $extractedApp --version | Out-String).Trim()
+            & cargo run -p xtask -- verify-archive `
+              --archive "out\Sciget-windows-x86_64.zip" `
+              --binary "sciget-app-v2.exe" `
+              --expected-version $ver `
+              --channel $channel `
+              --require-file "NeurodeskAppX.exe" `
+              --check-help "NeurodeskAppX.exe" `
+              --check-warm-banner
             if ($LASTEXITCODE -ne 0) {
-              throw "Extracted sciget-app-v2.exe --version exited with code $LASTEXITCODE"
-            }
-            if ($actualBanner -ne $expectedBanner) {
-              throw "Windows --version banner mismatch: expected '$expectedBanner', got '$actualBanner'"
+              throw "xtask verify-archive failed for out\Sciget-windows-x86_64.zip with exit code $LASTEXITCODE"
             }
 
             # When Authenticode signing is enabled, audit every extracted ZIP executable and the installer.
             if ($signEnabled) {
+              $smokeDir = Join-Path $env:RUNNER_TEMP "sciget-win-zip-smoke"
+              if (Test-Path $smokeDir) { Remove-Item -Recurse -Force $smokeDir }
+              Expand-Archive -Path "out\Sciget-windows-x86_64.zip" -DestinationPath $smokeDir -Force
+              $extractedApp = Join-Path $smokeDir "sciget-app-v2.exe"
+              $extractedNdappx = Join-Path $smokeDir "NeurodeskAppX.exe"
               $auditTargets = @($extractedApp, $extractedNdappx, $outExe)
               $publisher = [Security.Cryptography.X509Certificates.X509Certificate]::CreateFromSignedFile($extractedApp).Subject
               foreach ($target in $auditTargets) {
@@ -515,8 +522,8 @@ jobs:
                 }
               }
               Write-Host "Verified valid timestamped Authenticode signatures on $($auditTargets.Count) packaged binaries ($publisher)."
+              Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $smokeDir
             }
-            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $smokeDir
           } finally {
             Remove-Item -Force -ErrorAction SilentlyContinue $pfxPath
           }
@@ -678,15 +685,15 @@ jobs:
           if [ "$IS_PRERELEASE" = "true" ]; then CHANNEL="beta"; fi
           EXPECTED_BANNER="sciget-app-v2 ${VERSION} (${CHANNEL})"
 
-          # 1. Verify extracted .tar.zst release archive (note: Rune strips debug-only `--scene`/`--snap` in `--release` builds).
-          SMOKE_DIR="$RUNNER_TEMP/sciget-linux-smoke"
-          rm -rf "$SMOKE_DIR" && mkdir -p "$SMOKE_DIR"
-          tar --zstd -xf "out/Sciget-${TARGET_KEY}.tar.zst" -C "$SMOKE_DIR"
-          ACTUAL_BANNER="$("$SMOKE_DIR/sciget-app-v2" --version)"
-          test "$ACTUAL_BANNER" = "$EXPECTED_BANNER"
-          ACTUAL_WARM_BANNER="$(RUNE_STAGE_WARM=1 "$SMOKE_DIR/sciget-app-v2" --version)"
-          test "$ACTUAL_WARM_BANNER" = "$EXPECTED_BANNER"
-          "$SMOKE_DIR/NeurodeskAppX" --help 2>&1 | grep -F "Usage of NeurodeskAppX"
+          # 1. Round-trip unpack & verify shipped Linux .tar.zst using `rune-update`'s own extractor.
+          cargo run -p xtask -- verify-archive \
+            --archive "out/Sciget-${TARGET_KEY}.tar.zst" \
+            --binary "sciget-app-v2" \
+            --expected-version "$VERSION" \
+            --channel "$CHANNEL" \
+            --require-file "NeurodeskAppX" \
+            --check-help "NeurodeskAppX=Usage of NeurodeskAppX" \
+            --check-warm-banner
 
           # 2. Verify extracted .deb package contains both working binaries.
           DEB_SMOKE_DIR="$RUNNER_TEMP/sciget-deb-smoke"
