@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rune::{App, AppSpec, CloseResponse, QuitCleanup, QuitResponse, Tx};
-use sciget_adapters::{BuiltinVmAdapter, RotatingLogWriter, format_version_banner};
+use sciget_adapters::{BuiltinVmAdapter, format_version_banner, init_app_logging};
 use sciget_core::{Event, Session, StopReason};
 
 use crate::runner::{AppHandleSink, EffectRunner, probe_backends_async, start_update_poller};
@@ -155,13 +155,10 @@ fn main() {
     if !headless {
         let handle = app.handle();
         install_notifications(handle.clone());
-        let log_writer = match RotatingLogWriter::open_default() {
-            Ok(w) => Some(w),
-            Err(err) => {
-                log::warn!("Disk logging disabled: {err}");
-                None
-            }
-        };
+        let logging = init_app_logging();
+        if let Some(ref reason) = logging.disabled_reason {
+            log::warn!("{reason}");
+        }
         let vm = Arc::new(BuiltinVmAdapter::default());
         let sink = Arc::new(AppHandleSink::new(handle.clone()));
         let runner = Arc::new(EffectRunner::new(Arc::clone(&vm), sink));
@@ -169,7 +166,7 @@ fn main() {
         let tray_handle = handle.clone();
         let poller_handle = handle.clone();
         handle.update(move |state, tx| {
-            state.attach_log_writer(log_writer);
+            state.attach_logging(logging);
             state.attach_runtime(runner, Some(attach_handle));
             state.initialize_live_persistence(tx);
             state.tray_host.install(tray_handle);

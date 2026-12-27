@@ -909,11 +909,21 @@ fn control_coverage_ledger_every_keyed_interactive_control_is_exercised() {
     }
 
     // Also discover controls when Docker backend enables non-VM catalog cards,
-    // when status notice is visible, and when the secondary Jupyter window is open.
+    // when status notice is visible, when private disk logging is enabled,
+    // and when the secondary Jupyter window is open.
     {
         let mut s = AppState::default_for_scene();
         s.settings.default_backend = BackendKind::Docker;
         s.status_notice = Some("Ready".into());
+        let mut rt = Runtime::new(s, view, (980.0, 680.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        collect_keyed_interactive_controls(&rt, &mut discovered);
+    }
+    {
+        let mut s = AppState::default_for_scene();
+        s.log_dir = Some(PathBuf::from("/tmp/sciget-ledger-logs"));
+        s.log_disabled_reason = None;
+        s.overlay = Overlay::Settings(SettingsTab::Advanced);
         let mut rt = Runtime::new(s, view, (980.0, 680.0), Env::new(false, 1.0));
         rt.frame(0.0);
         collect_keyed_interactive_controls(&rt, &mut discovered);
@@ -925,6 +935,13 @@ fn control_coverage_ledger_every_keyed_interactive_control_is_exercised() {
             .find(|&&(name, _)| name == "running-vm")
             .unwrap()
             .1(&mut s);
+        s.log_dir = Some(PathBuf::from("/tmp/sciget-ledger-logs"));
+        s.log_disabled_reason = None;
+        s.diagnostics_open = true;
+        let mut diag_rt = Runtime::new(s.clone(), view, (980.0, 680.0), Env::new(false, 1.0));
+        diag_rt.frame(0.0);
+        collect_keyed_interactive_controls(&diag_rt, &mut discovered);
+
         let mut rt = Runtime::new(s.clone(), jupyter_window_view, (1180.0, 800.0), Env::new(true, 1.0));
         rt.frame(0.0);
         collect_keyed_interactive_controls(&rt, &mut discovered);
@@ -1116,6 +1133,18 @@ fn control_coverage_ledger_every_keyed_interactive_control_is_exercised() {
             }
         }
 
+        // Also exercise enabled disk-logging controls in Settings -> Advanced.
+        {
+            let mut ls = AppState::default_for_scene();
+            ls.log_dir = Some(PathBuf::from("/tmp/sciget-ledger-logs"));
+            ls.log_disabled_reason = None;
+            ls.overlay = Overlay::Settings(SettingsTab::Advanced);
+            let mut lrt = Runtime::new(ls, view, (980.0, 680.0), Env::new(false, 1.0));
+            lrt.frame(0.0);
+            exercise_click(&mut lrt, "btn-settings-open-logs-folder", 0.1);
+            exercise_click(&mut lrt, "btn-settings-copy-log-path", 0.2);
+        }
+
         // Also exercise the update download/open/copy buttons rendered in `settings-updates-available`
         // and `settings-updates-downloaded`.
         let mut us = AppState::default_for_scene();
@@ -1184,11 +1213,14 @@ fn control_coverage_ledger_every_keyed_interactive_control_is_exercised() {
             .find(|&&(n, _)| n == "running-vm")
             .unwrap()
             .1(&mut s);
+        s.log_dir = Some(PathBuf::from("/tmp/sciget-ledger-logs"));
+        s.log_disabled_reason = None;
         let mut rt = Runtime::new(s, view, (980.0, 680.0), Env::new(false, 1.0));
         rt.frame(0.0);
         exercise_click(&mut rt, "btn-open-desktop", 0.1);
         exercise_click(&mut rt, "btn-open-jupyter", 0.2);
         exercise_click(&mut rt, "btn-toggle-diagnostics", 0.3);
+        exercise_click(&mut rt, "btn-diagnostics-open-logs-folder", 0.32);
         exercise_click(&mut rt, "btn-diagnostics-copy-logs-path", 0.35);
         exercise_click(&mut rt, "btn-diagnostics-copy-report", 0.4);
         exercise_click(&mut rt, "btn-diagnostics-toggle-logs", 0.5);
@@ -1512,4 +1544,181 @@ fn t2_update_sequence_persists_non_regressing_and_separates_download_from_instal
     assert!(tab_rt.state.update.offer.is_none());
     assert_eq!(tab_rt.state.update.download, UpdateDownloadPhase::Idle);
     assert_eq!(tab_rt.state.update.top_bar_badge_label(), None);
+}
+
+#[test]
+fn t2_diagnostics_and_settings_handle_enabled_and_disabled_disk_logging() {
+    use rune::{PathAction, PathRequest};
+    use sciget_adapters::init_app_logging_in;
+
+    // 1. Disabled state (missing private app data dir): no bogus fallback path, actions omitted.
+    let mut disabled_state = AppState::default_for_scene();
+    disabled_state.attach_logging(init_app_logging_in(None));
+    assert!(disabled_state.logs_dir().is_none());
+    assert!(disabled_state.log_writer.is_none());
+    let reason = disabled_state
+        .log_disabled_reason
+        .as_deref()
+        .expect("disabled reason must be recorded");
+    assert!(reason.contains("unavailable"), "unexpected reason: {reason}");
+
+    let disabled_report = disabled_state.redacted_diagnostics_report();
+    assert!(
+        disabled_report.contains("App logs: Disabled"),
+        "report should state disabled logging: {disabled_report}"
+    );
+    assert!(
+        disabled_report.contains(reason),
+        "report should include diagnostic reason: {disabled_report}"
+    );
+    assert!(
+        !disabled_report.contains("sciget-app-v2-"),
+        "report must never expose a random temp fallback path: {disabled_report}"
+    );
+
+    // Settings -> Advanced omits Open/Copy actions and displays disabled status.
+    disabled_state.overlay = Overlay::Settings(SettingsTab::Advanced);
+    let mut settings_disabled_rt = Runtime::new(
+        disabled_state.clone(),
+        view,
+        (980.0, 680.0),
+        Env::new(false, 1.0),
+    );
+    settings_disabled_rt.frame(0.0);
+    assert!(settings_disabled_rt.find("settings-logs-status").is_some());
+    assert!(
+        settings_disabled_rt
+            .find("btn-settings-open-logs-folder")
+            .is_none(),
+        "Open Logs Folder must be omitted when disk logging is disabled"
+    );
+    assert!(
+        settings_disabled_rt
+            .find("btn-settings-copy-log-path")
+            .is_none(),
+        "Copy Log Path must be omitted when disk logging is disabled"
+    );
+
+    // Session Diagnostics drawer also omits Open/Copy actions when disabled.
+    let mut running_disabled = disabled_state.clone();
+    running_disabled.overlay = Overlay::None;
+    SCENES
+        .iter()
+        .find(|&&(n, _)| n == "running-vm")
+        .unwrap()
+        .1(&mut running_disabled);
+    running_disabled.diagnostics_open = true;
+    let mut diag_disabled_rt = Runtime::new(
+        running_disabled,
+        view,
+        (980.0, 680.0),
+        Env::new(true, 1.0),
+    );
+    diag_disabled_rt.frame(0.0);
+    assert!(diag_disabled_rt.find("diagnostics-logs-status").is_some());
+    assert!(
+        diag_disabled_rt
+            .find("btn-diagnostics-open-logs-folder")
+            .is_none()
+    );
+    assert!(
+        diag_disabled_rt
+            .find("btn-diagnostics-copy-logs-path")
+            .is_none()
+    );
+    assert!(
+        diag_disabled_rt
+            .find("btn-diagnostics-copy-report")
+            .is_some()
+    );
+
+    // 2. Disabled state (non-directory / symlink refusal): log_dir stays None with reason.
+    let tmp = std::env::temp_dir().join(format!(
+        "sciget-diag-logging-ui-test-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let _guard = TempDirGuard(tmp.clone());
+    std::fs::create_dir_all(&tmp).unwrap();
+    let bad_path = tmp.join("occupied-file");
+    std::fs::write(&bad_path, b"not a directory").unwrap();
+
+    let mut refused_state = AppState::default_for_scene();
+    refused_state.attach_logging(init_app_logging_in(Some(bad_path)));
+    assert!(refused_state.logs_dir().is_none());
+    assert!(
+        refused_state
+            .logs_disabled_reason()
+            .contains("refusing to use non-directory or symlink")
+    );
+
+    // 3. Enabled state (real private directory): log_dir is Some, report shows dir, actions work.
+    let active_logs_dir = tmp.join("private-logs");
+    let mut enabled_state = AppState::default_for_scene();
+    enabled_state.attach_logging(init_app_logging_in(Some(active_logs_dir.clone())));
+    assert_eq!(enabled_state.logs_dir(), Some(active_logs_dir.as_path()));
+    assert!(enabled_state.log_disabled_reason.is_none());
+
+    let enabled_report = enabled_state.redacted_diagnostics_report();
+    assert!(
+        enabled_report.contains(&format!("App logs dir: {}", active_logs_dir.display())),
+        "enabled report should show active logs dir: {enabled_report}"
+    );
+
+    // Settings -> Advanced renders and wires Open Logs Folder + Copy Log Path.
+    enabled_state.overlay = Overlay::Settings(SettingsTab::Advanced);
+    let mut settings_enabled_rt = Runtime::new(
+        enabled_state.clone(),
+        view,
+        (980.0, 680.0),
+        Env::new(false, 1.0),
+    );
+    settings_enabled_rt.frame(0.0);
+    assert!(settings_enabled_rt.find("settings-logs-status").is_some());
+    click_key(&mut settings_enabled_rt, "btn-settings-open-logs-folder", 0.1);
+    assert_eq!(
+        settings_enabled_rt.take_path_requests(),
+        vec![PathRequest {
+            path: active_logs_dir.clone(),
+            action: PathAction::Open,
+        }]
+    );
+    click_key(&mut settings_enabled_rt, "btn-settings-copy-log-path", 0.2);
+    assert_eq!(
+        settings_enabled_rt.state.status_notice.as_deref(),
+        Some("Copied logs directory path")
+    );
+
+    // Session Diagnostics drawer renders and wires Open Logs Folder + Copy Log Path.
+    let mut running_enabled = enabled_state.clone();
+    running_enabled.overlay = Overlay::None;
+    SCENES
+        .iter()
+        .find(|&&(n, _)| n == "running-vm")
+        .unwrap()
+        .1(&mut running_enabled);
+    running_enabled.diagnostics_open = true;
+    let mut diag_enabled_rt = Runtime::new(
+        running_enabled,
+        view,
+        (980.0, 680.0),
+        Env::new(true, 1.0),
+    );
+    diag_enabled_rt.frame(0.0);
+    click_key(&mut diag_enabled_rt, "btn-diagnostics-open-logs-folder", 0.1);
+    assert_eq!(
+        diag_enabled_rt.take_path_requests(),
+        vec![PathRequest {
+            path: active_logs_dir,
+            action: PathAction::Open,
+        }]
+    );
+    click_key(&mut diag_enabled_rt, "btn-diagnostics-copy-logs-path", 0.2);
+    assert_eq!(
+        diag_enabled_rt.state.status_notice.as_deref(),
+        Some("Copied logs directory path")
+    );
+
+    if let Some(writer) = enabled_state.log_writer.take() {
+        writer.shutdown();
+    }
 }

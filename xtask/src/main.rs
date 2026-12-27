@@ -1,7 +1,9 @@
 use std::env;
 use std::fs::{self, File};
-use std::path::{Path, PathBuf};
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -9,7 +11,9 @@ use rune_update::packaging::{
     Ed25519Keypair, InfoPlist, ManifestBuildInput, TargetArtifactInput, UrlScheme,
     build_and_sign_manifest, generate_keypair, render_info_plist, sha256_reader,
 };
+use rune_update::tar_zst::{Policy as TarZstPolicy, is_zstd, unpack_file as unpack_tar_zst_file};
 use rune_update::trust::{SignatureMode, TargetSigningMeta, TrustPolicy};
+use rune_update::win_install::extract_archive as extract_zip_archive;
 use rune_update::zeroize::Zeroizing;
 
 const SCENES: &[&str] = &[
@@ -253,9 +257,22 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Some("verify-archive") => {
+            let rest: Vec<String> = args.collect();
+            match run_verify_archive(&rest) {
+                Ok(summary) => {
+                    println!("{summary}");
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("verify-archive failed: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         _ => {
             eprintln!(
-                "Usage:\n  cargo run -p xtask -- snap-all [OUT_DIR]\n  cargo run -p xtask -- verify-openapi [PATH]\n  cargo run -p xtask -- generate-info-plist <OUT_PATH> <VERSION> [BUILD_NUMBER]\n  cargo run -p xtask -- stage-macos-bundle <APP_BIN> <NDAPPX_BIN|none> <OUT_APP_DIR> <VERSION> [BUILD_NUMBER] [ICON_ICNS]\n  cargo run -p xtask -- sign-macos-inside-out <APP> <HELPER> <ENTITLEMENTS> <IDENTITY> [--dry-run]\n  cargo run -p xtask -- keygen\n  cargo run -p xtask -- sign-manifest --version <VER> --sequence <N> --out <PATH> [--notes <TEXT>] --target <KEY>=<FILE>=<URL>...\n  cargo run -p xtask -- render-homebrew-cask --version <VER> --arm64-dmg <PATH> --x64-dmg <PATH> --out <PATH>"
+                "Usage:\n  cargo run -p xtask -- snap-all [OUT_DIR]\n  cargo run -p xtask -- verify-openapi [PATH]\n  cargo run -p xtask -- generate-info-plist <OUT_PATH> <VERSION> [BUILD_NUMBER]\n  cargo run -p xtask -- stage-macos-bundle <APP_BIN> <NDAPPX_BIN|none> <OUT_APP_DIR> <VERSION> [BUILD_NUMBER] [ICON_ICNS]\n  cargo run -p xtask -- sign-macos-inside-out <APP> <HELPER> <ENTITLEMENTS> <IDENTITY> [--dry-run]\n  cargo run -p xtask -- keygen\n  cargo run -p xtask -- sign-manifest --version <VER> --sequence <N> --out <PATH> [--notes <TEXT>] --target <KEY>=<FILE>=<URL>...\n  cargo run -p xtask -- render-homebrew-cask --version <VER> --arm64-dmg <PATH> --x64-dmg <PATH> --out <PATH>\n  cargo run -p xtask -- verify-archive --archive <PATH> --binary <REL_PATH> --expected-version <VER> [--channel <stable|beta>] [--sha256 <HEX>] [--required-root <DIR>] [--require-file <REL_PATH>...] [--check-plist-version <REL_PLIST>] [--check-no-appledouble] [--check-warm-banner] [--check-codesign <REL_APP>] [--check-entitlement <REL_BIN>=<KEY>...]"
             );
             ExitCode::FAILURE
         }
@@ -703,6 +720,489 @@ fn run_render_homebrew_cask(args: &[String]) -> Result<PathBuf, String> {
     Ok(out_path)
 }
 
+static VERIFY_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct VerifyTempDir(PathBuf);
+
+impl VerifyTempDir {
+    fn new(prefix: &str) -> Result<Self, String> {
+        let seq = VERIFY_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = env::temp_dir().join(format!("{prefix}-{}-{seq}", std::process::id()));
+        if dir.exists() {
+            fs::remove_dir_all(&dir)
+                .map_err(|e| format!("cleanup stale temp dir {}: {e}", dir.display()))?;
+        }
+        fs::create_dir_all(&dir)
+            .map_err(|e| format!("create temp dir {}: {e}", dir.display()))?;
+        Ok(Self(dir))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for VerifyTempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[derive(Debug, Default)]
+struct VerifyArchiveOptions {
+    archive: PathBuf,
+    binary_rel: String,
+    expected_version: String,
+    channel: Option<String>,
+    expected_sha256: Option<String>,
+    required_root: Option<String>,
+    require_files: Vec<String>,
+    plist_rel: Option<String>,
+    check_no_appledouble: bool,
+    check_warm_banner: bool,
+    codesign_rel: Option<String>,
+    entitlement_checks: Vec<(String, String)>,
+}
+
+fn validate_safe_rel_path(raw: &str) -> Result<PathBuf, String> {
+    if raw.is_empty() || raw.contains(['\\', '\0']) {
+        return Err(format!("invalid relative path '{raw}'"));
+    }
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        return Err(format!("expected relative path, got '{raw}'"));
+    }
+    let mut clean = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Normal(part) => clean.push(part),
+            _ => return Err(format!("unsafe path component in '{raw}'")),
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        return Err(format!("empty relative path '{raw}'"));
+    }
+    Ok(clean)
+}
+
+fn ensure_extracted_file(root: &Path, raw_rel: &str) -> Result<PathBuf, String> {
+    let rel = validate_safe_rel_path(raw_rel)?;
+    let full = root.join(&rel);
+    let meta = fs::symlink_metadata(&full)
+        .map_err(|e| format!("expected extracted file '{raw_rel}' missing: {e}"))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(format!(
+            "expected extracted regular file '{raw_rel}', found symlink or non-file"
+        ));
+    }
+    Ok(full)
+}
+
+fn ensure_extracted_entry(root: &Path, raw_rel: &str) -> Result<PathBuf, String> {
+    let rel = validate_safe_rel_path(raw_rel)?;
+    let full = root.join(&rel);
+    let meta = fs::symlink_metadata(&full)
+        .map_err(|e| format!("expected extracted entry '{raw_rel}' missing: {e}"))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "expected extracted entry '{raw_rel}' is a symlink"
+        ));
+    }
+    Ok(full)
+}
+
+fn check_tree_has_no_appledouble(root: &Path) -> Result<(), String> {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = fs::read_dir(&dir)
+            .map_err(|e| format!("read extracted dir {}: {e}", dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("read dir entry: {e}"))?;
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with("._") {
+                return Err(format!(
+                    "found AppleDouble metadata entry '{}' inside release archive",
+                    entry.path().display()
+                ));
+            }
+            let ft = entry
+                .file_type()
+                .map_err(|e| format!("inspect {}: {e}", entry.path().display()))?;
+            if ft.is_dir() {
+                stack.push(entry.path());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn extract_plist_string_value<'a>(xml: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("<key>{key}</key>");
+    let pos = xml.find(&needle)?;
+    let after_key = xml[pos + needle.len()..].trim_start();
+    let after_open = after_key.strip_prefix("<string>")?;
+    let end = after_open.find("</string>")?;
+    Some(&after_open[..end])
+}
+
+fn build_expected_channel(version: &str, override_channel: Option<&str>) -> Result<String, String> {
+    if let Some(ch) = override_channel {
+        if !matches!(ch, "stable" | "beta") {
+            return Err(format!(
+                "invalid --channel '{ch}' (expected 'stable' or 'beta')"
+            ));
+        }
+        return Ok(ch.to_owned());
+    }
+    Ok(if version.contains('-') {
+        "beta".to_owned()
+    } else {
+        "stable".to_owned()
+    })
+}
+
+fn verify_archive(opts: &VerifyArchiveOptions) -> Result<String, String> {
+    if opts.expected_version.trim().is_empty() {
+        return Err("missing --expected-version".to_owned());
+    }
+    let channel = build_expected_channel(&opts.expected_version, opts.channel.as_deref())?;
+    let expected_banner = format!("sciget-app-v2 {} ({channel})", opts.expected_version);
+
+    // 1. Stream archive through `rune-update`'s SHA-256 reader and check header magic.
+    let mut file = File::open(&opts.archive)
+        .map_err(|e| format!("open archive '{}': {e}", opts.archive.display()))?;
+    let (archive_size, checksum) = sha256_reader(&mut file)
+        .map_err(|e| format!("hash archive '{}': {e}", opts.archive.display()))?;
+    drop(file);
+    if archive_size == 0 {
+        return Err(format!("archive '{}' is empty", opts.archive.display()));
+    }
+    let actual_sha256 = checksum.to_hex();
+    if let Some(ref expected_hex) = opts.expected_sha256 {
+        let want = expected_hex.trim().to_ascii_lowercase();
+        if want.len() != 64 || !want.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!("invalid --sha256 digest '{expected_hex}'"));
+        }
+        if actual_sha256 != want {
+            return Err(format!(
+                "archive SHA-256 mismatch: expected {want}, got {actual_sha256}"
+            ));
+        }
+    }
+
+    let mut magic = [0u8; 4];
+    {
+        let mut f = File::open(&opts.archive)
+            .map_err(|e| format!("reopen archive '{}': {e}", opts.archive.display()))?;
+        f.read_exact(&mut magic)
+            .map_err(|e| format!("read archive header '{}': {e}", opts.archive.display()))?;
+    }
+    let archive_name_lower = opts
+        .archive
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let is_zst_magic = is_zstd(&magic);
+    let is_zip_magic = magic.starts_with(b"PK\x03\x04") || magic.starts_with(b"PK\x05\x06");
+
+    if archive_name_lower.ends_with(".tar.zst") && !is_zst_magic {
+        return Err(format!(
+            "archive '{}' does not have a valid Zstandard magic header",
+            opts.archive.display()
+        ));
+    }
+    if archive_name_lower.ends_with(".zip") && !is_zip_magic {
+        return Err(format!(
+            "archive '{}' does not have a valid ZIP magic header",
+            opts.archive.display()
+        ));
+    }
+
+    // 2. Unpack using `rune-update`'s own hardened `.tar.zst` / `.zip` extractors into a clean temp dir.
+    let temp = VerifyTempDir::new("xtask-verify-archive")?;
+    let extract_dir = temp.path();
+
+    if is_zst_magic {
+        let policy = TarZstPolicy {
+            symlinks: false,
+            allow_extended_headers: true,
+            portable_names: true,
+            required_root: opts.required_root.as_deref(),
+            ..TarZstPolicy::default()
+        };
+        unpack_tar_zst_file(&opts.archive, extract_dir, policy)
+            .map_err(|e| format!("rune-update .tar.zst extraction failed: {e}"))?;
+    } else if is_zip_magic {
+        extract_zip_archive(&opts.archive, extract_dir)
+            .map_err(|e| format!("rune-update .zip extraction failed: {e}"))?;
+        if let Some(ref req_root) = opts.required_root {
+            let mut found_root = false;
+            for entry in fs::read_dir(extract_dir)
+                .map_err(|e| format!("inspect extracted zip root: {e}"))?
+            {
+                let entry = entry.map_err(|e| format!("read extracted zip entry: {e}"))?;
+                let name = entry.file_name();
+                if name.to_string_lossy() != *req_root {
+                    return Err(format!(
+                        "unexpected top-level ZIP entry '{}' (expected only '{req_root}')",
+                        name.to_string_lossy()
+                    ));
+                }
+                if !entry
+                    .file_type()
+                    .map_err(|e| format!("inspect top-level entry: {e}"))?
+                    .is_dir()
+                {
+                    return Err(format!("required ZIP root '{req_root}' is not a directory"));
+                }
+                found_root = true;
+            }
+            if !found_root {
+                return Err(format!("ZIP archive missing required root '{req_root}'"));
+            }
+        }
+    } else {
+        return Err(format!(
+            "unsupported or corrupt archive format for '{}' (expected .tar.zst or .zip)",
+            opts.archive.display()
+        ));
+    }
+
+    // 3. Verify extracted contents (AppleDouble absence, required files, plist version).
+    if opts.check_no_appledouble {
+        check_tree_has_no_appledouble(extract_dir)?;
+    }
+
+    let binary_path = ensure_extracted_file(extract_dir, &opts.binary_rel)?;
+    for req in &opts.require_files {
+        let _ = ensure_extracted_file(extract_dir, req)?;
+    }
+
+    if let Some(ref plist_rel) = opts.plist_rel {
+        let plist_path = ensure_extracted_file(extract_dir, plist_rel)?;
+        let plist_xml = fs::read_to_string(&plist_path)
+            .map_err(|e| format!("read extracted plist '{plist_rel}': {e}"))?;
+        let actual_plist_ver = extract_plist_string_value(&plist_xml, "ScigetFullVersion")
+            .ok_or_else(|| format!("'{plist_rel}' missing ScigetFullVersion string key"))?;
+        if actual_plist_ver != opts.expected_version {
+            return Err(format!(
+                "Info.plist ScigetFullVersion mismatch: expected '{}', got '{actual_plist_ver}'",
+                opts.expected_version
+            ));
+        }
+    }
+
+    // 4. Execute extracted binary `--version` (and optional `RUNE_STAGE_WARM=1`) and match banner.
+    let out = Command::new(&binary_path)
+        .arg("--version")
+        .output()
+        .map_err(|e| format!("execute '{}' --version: {e}", binary_path.display()))?;
+    if !out.status.success() {
+        return Err(format!(
+            "extracted binary '{}' --version exited with {}: {}",
+            opts.binary_rel,
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let actual_banner = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    if actual_banner != expected_banner {
+        return Err(format!(
+            "--version banner mismatch for '{}': expected '{expected_banner}', got '{actual_banner}'",
+            opts.binary_rel
+        ));
+    }
+
+    if opts.check_warm_banner {
+        let warm_out = Command::new(&binary_path)
+            .env("RUNE_STAGE_WARM", "1")
+            .arg("--version")
+            .output()
+            .map_err(|e| {
+                format!(
+                    "execute RUNE_STAGE_WARM=1 '{}' --version: {e}",
+                    binary_path.display()
+                )
+            })?;
+        if !warm_out.status.success() {
+            return Err(format!(
+                "extracted binary RUNE_STAGE_WARM=1 '{}' --version exited with {}: {}",
+                opts.binary_rel,
+                warm_out.status,
+                String::from_utf8_lossy(&warm_out.stderr).trim()
+            ));
+        }
+        let warm_banner = String::from_utf8_lossy(&warm_out.stdout).trim().to_owned();
+        if warm_banner != expected_banner {
+            return Err(format!(
+                "RUNE_STAGE_WARM=1 --version banner mismatch: expected '{expected_banner}', got '{warm_banner}'"
+            ));
+        }
+    }
+
+    // 5. Optional macOS signature & entitlement verification on extracted payload.
+    if let Some(ref codesign_rel) = opts.codesign_rel {
+        let target = ensure_extracted_entry(extract_dir, codesign_rel)?;
+        let cs = Command::new("codesign")
+            .args(["--verify", "--deep", "--strict", "--verbose=2"])
+            .arg(&target)
+            .output()
+            .map_err(|e| format!("invoke codesign --verify on '{codesign_rel}': {e}"))?;
+        if !cs.status.success() {
+            return Err(format!(
+                "codesign --verify --deep --strict failed for '{codesign_rel}': {}",
+                String::from_utf8_lossy(&cs.stderr).trim()
+            ));
+        }
+    }
+
+    for (rel_bin, entitlement_key) in &opts.entitlement_checks {
+        let target = ensure_extracted_file(extract_dir, rel_bin)?;
+        let ent = Command::new("codesign")
+            .args(["-d", "--entitlements", "-"])
+            .arg(&target)
+            .output()
+            .map_err(|e| format!("invoke codesign -d --entitlements on '{rel_bin}': {e}"))?;
+        if !ent.status.success() {
+            return Err(format!(
+                "codesign -d --entitlements failed for '{rel_bin}': {}",
+                String::from_utf8_lossy(&ent.stderr).trim()
+            ));
+        }
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&ent.stdout),
+            String::from_utf8_lossy(&ent.stderr)
+        );
+        if !combined.contains(entitlement_key) {
+            return Err(format!(
+                "extracted binary '{rel_bin}' is missing required entitlement '{entitlement_key}'"
+            ));
+        }
+    }
+
+    Ok(format!(
+        "Verified release archive {} ({archive_size} bytes, sha256={actual_sha256}, banner='{actual_banner}')",
+        opts.archive.display()
+    ))
+}
+
+fn run_verify_archive(args: &[String]) -> Result<String, String> {
+    let mut opts = VerifyArchiveOptions::default();
+    let mut has_archive = false;
+    let mut has_binary = false;
+    let mut has_version = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--archive" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --archive".to_owned())?;
+                opts.archive = PathBuf::from(v);
+                has_archive = true;
+            }
+            "--binary" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --binary".to_owned())?;
+                opts.binary_rel = v.clone();
+                has_binary = true;
+            }
+            "--expected-version" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --expected-version".to_owned())?;
+                opts.expected_version = v.clone();
+                has_version = true;
+            }
+            "--channel" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --channel".to_owned())?;
+                opts.channel = Some(v.clone());
+            }
+            "--sha256" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --sha256".to_owned())?;
+                opts.expected_sha256 = Some(v.clone());
+            }
+            "--required-root" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --required-root".to_owned())?;
+                opts.required_root = Some(v.clone());
+            }
+            "--require-file" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --require-file".to_owned())?;
+                opts.require_files.push(v.clone());
+            }
+            "--check-plist-version" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --check-plist-version".to_owned())?;
+                opts.plist_rel = Some(v.clone());
+            }
+            "--check-no-appledouble" => {
+                opts.check_no_appledouble = true;
+            }
+            "--check-warm-banner" => {
+                opts.check_warm_banner = true;
+            }
+            "--check-codesign" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --check-codesign".to_owned())?;
+                opts.codesign_rel = Some(v.clone());
+            }
+            "--check-entitlement" => {
+                i += 1;
+                let spec = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --check-entitlement".to_owned())?;
+                let (rel, key) = spec.split_once('=').ok_or_else(|| {
+                    format!("invalid --check-entitlement '{spec}' (expected REL_BIN=ENTITLEMENT_KEY)")
+                })?;
+                if rel.is_empty() || key.is_empty() {
+                    return Err(format!(
+                        "invalid --check-entitlement '{spec}' (empty path or key)"
+                    ));
+                }
+                opts.entitlement_checks
+                    .push((rel.to_owned(), key.to_owned()));
+            }
+            other => return Err(format!("unknown flag '{other}'")),
+        }
+        i += 1;
+    }
+
+    if !has_archive {
+        return Err("missing --archive".to_owned());
+    }
+    if !has_binary {
+        return Err("missing --binary".to_owned());
+    }
+    if !has_version {
+        return Err("missing --expected-version".to_owned());
+    }
+
+    verify_archive(&opts)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -928,6 +1428,361 @@ mod tests {
             parsed["release"]["targets"]["darwin-aarch64"]["signature"]
                 .as_str()
                 .is_some_and(|s| !s.is_empty())
+        );
+    }
+
+    /// Minimal RFC 8878 raw-block Zstandard frame encoder for deterministic cross-OS tests.
+    fn wrap_zstd_raw_frame(payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(payload.len() + 32);
+        // ZSTD_MAGIC (little-endian 0xFD2FB528)
+        out.extend_from_slice(&[0x28, 0xB5, 0x2F, 0xFD]);
+        // FHD = 0x00 (streaming, window descriptor follows),
+        // Window_Descriptor = 0x38 (exponent 7 => 128 KiB window, >= MAX_BLOCK).
+        out.push(0x00);
+        out.push(0x38);
+        // Emit <= 64 KiB raw blocks (Block_Type = 0).
+        const MAX_BLOCK: usize = 64 * 1024;
+        if payload.is_empty() {
+            let hdr: u32 = 1; // Last_Block = 1, Block_Type = 0, Block_Size = 0
+            out.extend_from_slice(&hdr.to_le_bytes()[..3]);
+            return out;
+        }
+        let mut offset = 0;
+        while offset < payload.len() {
+            let end = (offset + MAX_BLOCK).min(payload.len());
+            let chunk = &payload[offset..end];
+            let last = u32::from(end == payload.len());
+            let hdr: u32 = last | ((chunk.len() as u32) << 3);
+            out.extend_from_slice(&hdr.to_le_bytes()[..3]);
+            out.extend_from_slice(chunk);
+            offset = end;
+        }
+        out
+    }
+
+    /// Minimal POSIX ustar tar builder for deterministic cross-OS archive tests.
+    fn build_test_tar_zst(entries: &[(&str, &[u8], u32)]) -> Vec<u8> {
+        let mut tar = Vec::new();
+        for &(name, data, mode) in entries {
+            let mut header = [0u8; 512];
+            let name_bytes = name.as_bytes();
+            assert!(name_bytes.len() <= 100, "test entry name too long: {name}");
+            header[..name_bytes.len()].copy_from_slice(name_bytes);
+            let mode_str = format!("{mode:07o}\0");
+            header[100..108].copy_from_slice(mode_str.as_bytes());
+            header[108..116].copy_from_slice(b"0000000\0");
+            header[116..124].copy_from_slice(b"0000000\0");
+            let size_str = format!("{:011o}\0", data.len());
+            header[124..136].copy_from_slice(size_str.as_bytes());
+            header[136..148].copy_from_slice(b"00000000000\0");
+            header[148..156].fill(b' ');
+            header[156] = if name.ends_with('/') { b'5' } else { b'0' };
+            header[257..263].copy_from_slice(b"ustar\0");
+            header[263..265].copy_from_slice(b"00");
+            let checksum: u32 = header.iter().map(|&b| u32::from(b)).sum();
+            let cksum_str = format!("{checksum:06o}\0 ");
+            header[148..156].copy_from_slice(cksum_str.as_bytes());
+            tar.extend_from_slice(&header);
+            tar.extend_from_slice(data);
+            let rem = data.len() % 512;
+            if rem != 0 {
+                tar.resize(tar.len() + (512 - rem), 0);
+            }
+        }
+        // Two 512-byte zero EOF blocks.
+        tar.resize(tar.len() + 1024, 0);
+        wrap_zstd_raw_frame(&tar)
+    }
+
+    fn ieee_crc32(bytes: &[u8]) -> u32 {
+        let mut crc: u32 = 0xFFFF_FFFF;
+        for &b in bytes {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    /// Minimal stored-method ZIP builder compatible with `rune-update`'s strict ZIP extractor.
+    fn build_test_zip(entries: &[(&str, &[u8], bool)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut cd = Vec::new();
+        for &(name, data, executable) in entries {
+            let offset = out.len() as u32;
+            let crc = ieee_crc32(data);
+            let name_b = name.as_bytes();
+            let ext_attrs: u32 = if executable {
+                0o100755u32 << 16
+            } else {
+                0o100644u32 << 16
+            };
+
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0x0800u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes()); // stored
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0x0021u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(name_b.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name_b);
+            out.extend_from_slice(data);
+
+            cd.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            cd.extend_from_slice(&0x0314u16.to_le_bytes()); // Unix + 2.0
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&0x0800u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0x0021u16.to_le_bytes());
+            cd.extend_from_slice(&crc.to_le_bytes());
+            cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(name_b.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&ext_attrs.to_le_bytes());
+            cd.extend_from_slice(&offset.to_le_bytes());
+            cd.extend_from_slice(name_b);
+        }
+        let cd_offset = out.len() as u32;
+        let cd_size = cd.len() as u32;
+        out.extend_from_slice(&cd);
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    fn mock_version_script(banner: &str) -> (String, Vec<u8>) {
+        #[cfg(windows)]
+        {
+            (
+                "sciget-app-v2.cmd".into(),
+                format!("@echo off\r\necho {banner}\r\n").into_bytes(),
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            (
+                "sciget-app-v2".into(),
+                format!("#!/bin/sh\nprintf '%s\\n' '{banner}'\n").into_bytes(),
+            )
+        }
+    }
+
+    #[test]
+    fn verify_archive_round_trips_tar_zst_and_rejects_corrupt_or_mismatched_payloads() {
+        let dir = VerifyTempDir::new("xtask-verify-tarzst-test").unwrap();
+        let (bin_name, bin_bytes) = mock_version_script("sciget-app-v2 0.1.0-alpha.6 (beta)");
+        let plist = generate_sciget_info_plist("0.1.0-alpha.6", Some("123")).unwrap();
+        let bin_rel = format!("Sciget.app/Contents/MacOS/{bin_name}");
+        let archive_bytes = build_test_tar_zst(&[
+            (&bin_rel, &bin_bytes, 0o755),
+            ("Sciget.app/Contents/Info.plist", plist.as_bytes(), 0o644),
+            (
+                "Sciget.app/Contents/Helpers/NeurodeskAppX",
+                b"helper-bin",
+                0o755,
+            ),
+        ]);
+        let archive_path = dir.path().join("Sciget-darwin-aarch64.tar.zst");
+        fs::write(&archive_path, &archive_bytes).unwrap();
+        let sha_hex = rune_update::packaging::sha256_checksum(&archive_bytes).to_hex();
+
+        // 1. Happy path: valid .tar.zst with required root, plist, helper, sha256, warm banner.
+        let summary = run_verify_archive(&[
+            "--archive".into(),
+            archive_path.display().to_string(),
+            "--binary".into(),
+            bin_rel.clone(),
+            "--expected-version".into(),
+            "0.1.0-alpha.6".into(),
+            "--channel".into(),
+            "beta".into(),
+            "--sha256".into(),
+            sha_hex,
+            "--required-root".into(),
+            "Sciget.app".into(),
+            "--require-file".into(),
+            "Sciget.app/Contents/Helpers/NeurodeskAppX".into(),
+            "--check-plist-version".into(),
+            "Sciget.app/Contents/Info.plist".into(),
+            "--check-no-appledouble".into(),
+            "--check-warm-banner".into(),
+        ])
+        .expect("valid .tar.zst archive must verify");
+        assert!(summary.contains("sciget-app-v2 0.1.0-alpha.6 (beta)"));
+
+        // 2. Wrong expected version banner fails.
+        let banner_err = run_verify_archive(&[
+            "--archive".into(),
+            archive_path.display().to_string(),
+            "--binary".into(),
+            bin_rel.clone(),
+            "--expected-version".into(),
+            "0.2.0".into(),
+        ])
+        .expect_err("wrong version banner must fail");
+        assert!(
+            banner_err.contains("banner mismatch"),
+            "unexpected error: {banner_err}"
+        );
+
+        // 3. Missing required binary fails.
+        let missing_err = run_verify_archive(&[
+            "--archive".into(),
+            archive_path.display().to_string(),
+            "--binary".into(),
+            "Sciget.app/Contents/MacOS/does-not-exist".into(),
+            "--expected-version".into(),
+            "0.1.0-alpha.6".into(),
+        ])
+        .expect_err("missing binary must fail");
+        assert!(
+            missing_err.contains("missing"),
+            "unexpected error: {missing_err}"
+        );
+
+        // 4. Corrupt .tar.zst payload fails extraction.
+        let corrupt_path = dir.path().join("corrupt.tar.zst");
+        let mut corrupt = archive_bytes.clone();
+        let mid = corrupt.len() / 2;
+        corrupt[mid] ^= 0xFF;
+        corrupt.truncate(mid + 4);
+        fs::write(&corrupt_path, &corrupt).unwrap();
+        let corrupt_err = run_verify_archive(&[
+            "--archive".into(),
+            corrupt_path.display().to_string(),
+            "--binary".into(),
+            bin_rel.clone(),
+            "--expected-version".into(),
+            "0.1.0-alpha.6".into(),
+        ])
+        .expect_err("corrupt .tar.zst must fail");
+        assert!(
+            corrupt_err.contains(".tar.zst extraction failed"),
+            "unexpected error: {corrupt_err}"
+        );
+
+        // 5. AppleDouble entry is rejected by --check-no-appledouble.
+        let ad_bytes = build_test_tar_zst(&[
+            (&bin_rel, &bin_bytes, 0o755),
+            ("Sciget.app/Contents/MacOS/._sciget-app-v2", b"ad", 0o644),
+        ]);
+        let ad_path = dir.path().join("appledouble.tar.zst");
+        fs::write(&ad_path, &ad_bytes).unwrap();
+        let ad_err = run_verify_archive(&[
+            "--archive".into(),
+            ad_path.display().to_string(),
+            "--binary".into(),
+            bin_rel,
+            "--expected-version".into(),
+            "0.1.0-alpha.6".into(),
+            "--check-no-appledouble".into(),
+        ])
+        .expect_err("AppleDouble metadata must be rejected");
+        assert!(
+            ad_err.contains("AppleDouble"),
+            "unexpected error: {ad_err}"
+        );
+    }
+
+    #[test]
+    fn verify_archive_round_trips_zip_and_rejects_corrupt_or_missing_binaries() {
+        let dir = VerifyTempDir::new("xtask-verify-zip-test").unwrap();
+        let (bin_name, bin_bytes) = mock_version_script("sciget-app-v2 0.2.0 (stable)");
+        let zip_bytes = build_test_zip(&[
+            (&bin_name, &bin_bytes, true),
+            ("NeurodeskAppX.exe", b"helper-payload", false),
+        ]);
+        let zip_path = dir.path().join("Sciget-windows-x86_64.zip");
+        fs::write(&zip_path, &zip_bytes).unwrap();
+        let sha_hex = rune_update::packaging::sha256_checksum(&zip_bytes).to_hex();
+
+        // 1. Happy path: valid .zip with binary + helper + matching SHA-256.
+        let summary = run_verify_archive(&[
+            "--archive".into(),
+            zip_path.display().to_string(),
+            "--binary".into(),
+            bin_name.clone(),
+            "--expected-version".into(),
+            "0.2.0".into(),
+            "--sha256".into(),
+            sha_hex,
+            "--require-file".into(),
+            "NeurodeskAppX.exe".into(),
+            "--check-warm-banner".into(),
+        ])
+        .expect("valid .zip archive must verify");
+        assert!(summary.contains("sciget-app-v2 0.2.0 (stable)"));
+
+        // 2. SHA-256 mismatch fails before extraction.
+        let bad_sha_err = run_verify_archive(&[
+            "--archive".into(),
+            zip_path.display().to_string(),
+            "--binary".into(),
+            bin_name.clone(),
+            "--expected-version".into(),
+            "0.2.0".into(),
+            "--sha256".into(),
+            "0".repeat(64),
+        ])
+        .expect_err("wrong SHA-256 must fail");
+        assert!(
+            bad_sha_err.contains("SHA-256 mismatch"),
+            "unexpected error: {bad_sha_err}"
+        );
+
+        // 3. Missing required helper file fails.
+        let missing_helper_err = run_verify_archive(&[
+            "--archive".into(),
+            zip_path.display().to_string(),
+            "--binary".into(),
+            bin_name.clone(),
+            "--expected-version".into(),
+            "0.2.0".into(),
+            "--require-file".into(),
+            "missing-helper.exe".into(),
+        ])
+        .expect_err("missing required helper file must fail");
+        assert!(
+            missing_helper_err.contains("missing"),
+            "unexpected error: {missing_helper_err}"
+        );
+
+        // 4. Corrupt ZIP payload (bit flip causing CRC-32 failure) is rejected.
+        let corrupt_zip_path = dir.path().join("corrupt.zip");
+        let mut corrupt_zip = zip_bytes.clone();
+        // Flip a byte inside the first entry's stored data (after 30-byte LFH + filename).
+        let flip_idx = 30 + bin_name.len();
+        corrupt_zip[flip_idx] ^= 0x55;
+        fs::write(&corrupt_zip_path, &corrupt_zip).unwrap();
+        let crc_err = run_verify_archive(&[
+            "--archive".into(),
+            corrupt_zip_path.display().to_string(),
+            "--binary".into(),
+            bin_name,
+            "--expected-version".into(),
+            "0.2.0".into(),
+        ])
+        .expect_err("corrupt ZIP CRC must fail");
+        assert!(
+            crc_err.contains(".zip extraction failed"),
+            "unexpected error: {crc_err}"
         );
     }
 }

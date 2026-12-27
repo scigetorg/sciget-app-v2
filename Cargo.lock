@@ -2187,9 +2187,13 @@ version = "0.0.1"
 source = "git+https://github.com/anomalyco/rune?rev=eb14bfae9493861ab40c76f392642a5830d41011#eb14bfae9493861ab40c76f392642a5830d41011"
 dependencies = [
  "rune-base64",
+ "rune-core",
+ "rune-deflate",
  "rune-json",
  "rune-rand",
  "rune-sha",
+ "rune-win32",
+ "rune-zstd",
 ]
 
 [[package]]
@@ -2288,6 +2292,11 @@ source = "git+https://github.com/anomalyco/rune?rev=eb14bfae9493861ab40c76f39264
 dependencies = [
  "libc",
 ]
+
+[[package]]
+name = "rune-zstd"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/rune?rev=eb14bfae9493861ab40c76f392642a5830d41011#eb14bfae9493861ab40c76f392642a5830d41011"
 
 [[package]]
 name = "rustc-hash"
