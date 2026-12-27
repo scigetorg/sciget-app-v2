@@ -335,7 +335,10 @@ jobs:
             --check-warm-banner
           )
           if [ "$BUNDLE_NDAPPX" = "true" ]; then
-            VERIFY_ARGS+=(--require-file "Sciget.app/Contents/Helpers/NeurodeskAppX")
+            VERIFY_ARGS+=(
+              --require-file "Sciget.app/Contents/Helpers/NeurodeskAppX"
+              --check-help "Sciget.app/Contents/Helpers/NeurodeskAppX=Usage of NeurodeskAppX"
+            )
           fi
           if [ "$SIGN_ENABLED" = "true" ]; then
             VERIFY_ARGS+=(--check-codesign "Sciget.app")
@@ -494,6 +497,7 @@ jobs:
               --expected-version $ver `
               --channel $channel `
               --require-file "NeurodeskAppX.exe" `
+              --check-help "NeurodeskAppX.exe" `
               --check-warm-banner
             if ($LASTEXITCODE -ne 0) {
               throw "xtask verify-archive failed for out\Sciget-windows-x86_64.zip with exit code $LASTEXITCODE"
@@ -680,6 +684,7 @@ jobs:
             --expected-version "$VERSION" \
             --channel "$CHANNEL" \
             --require-file "NeurodeskAppX" \
+            --check-help "NeurodeskAppX=Usage of NeurodeskAppX" \
             --check-warm-banner
 
           # 2. Verify extracted .deb package contains both working binaries.

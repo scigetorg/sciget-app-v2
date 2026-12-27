@@ -1,9 +1,11 @@
 use std::env;
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs::{self, DirBuilder, File};
+use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -272,7 +274,7 @@ fn main() -> ExitCode {
         }
         _ => {
             eprintln!(
-                "Usage:\n  cargo run -p xtask -- snap-all [OUT_DIR]\n  cargo run -p xtask -- verify-openapi [PATH]\n  cargo run -p xtask -- generate-info-plist <OUT_PATH> <VERSION> [BUILD_NUMBER]\n  cargo run -p xtask -- stage-macos-bundle <APP_BIN> <NDAPPX_BIN|none> <OUT_APP_DIR> <VERSION> [BUILD_NUMBER] [ICON_ICNS]\n  cargo run -p xtask -- sign-macos-inside-out <APP> <HELPER> <ENTITLEMENTS> <IDENTITY> [--dry-run]\n  cargo run -p xtask -- keygen\n  cargo run -p xtask -- sign-manifest --version <VER> --sequence <N> --out <PATH> [--notes <TEXT>] --target <KEY>=<FILE>=<URL>...\n  cargo run -p xtask -- render-homebrew-cask --version <VER> --arm64-dmg <PATH> --x64-dmg <PATH> --out <PATH>\n  cargo run -p xtask -- verify-archive --archive <PATH> --binary <REL_PATH> --expected-version <VER> [--channel <stable|beta>] [--sha256 <HEX>] [--required-root <DIR>] [--require-file <REL_PATH>...] [--check-plist-version <REL_PLIST>] [--check-no-appledouble] [--check-warm-banner] [--check-codesign <REL_APP>] [--check-entitlement <REL_BIN>=<KEY>...]"
+                "Usage:\n  cargo run -p xtask -- snap-all [OUT_DIR]\n  cargo run -p xtask -- verify-openapi [PATH]\n  cargo run -p xtask -- generate-info-plist <OUT_PATH> <VERSION> [BUILD_NUMBER]\n  cargo run -p xtask -- stage-macos-bundle <APP_BIN> <NDAPPX_BIN|none> <OUT_APP_DIR> <VERSION> [BUILD_NUMBER] [ICON_ICNS]\n  cargo run -p xtask -- sign-macos-inside-out <APP> <HELPER> <ENTITLEMENTS> <IDENTITY> [--dry-run]\n  cargo run -p xtask -- keygen\n  cargo run -p xtask -- sign-manifest --version <VER> --sequence <N> --out <PATH> [--notes <TEXT>] --target <KEY>=<FILE>=<URL>...\n  cargo run -p xtask -- render-homebrew-cask --version <VER> --arm64-dmg <PATH> --x64-dmg <PATH> --out <PATH>\n  cargo run -p xtask -- verify-archive --archive <PATH> --binary <REL_PATH> --expected-version <VER> [--channel <stable|beta>] [--sha256 <HEX>] [--required-root <DIR>] [--require-file <REL_PATH>...] [--check-help <REL_BIN>[=<TEXT>]...] [--check-plist-version <REL_PLIST>] [--check-no-appledouble] [--check-warm-banner] [--check-codesign <REL_APP>] [--check-entitlement <REL_BIN>=<KEY>...]"
             );
             ExitCode::FAILURE
         }
@@ -726,15 +728,33 @@ struct VerifyTempDir(PathBuf);
 
 impl VerifyTempDir {
     fn new(prefix: &str) -> Result<Self, String> {
-        let seq = VERIFY_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = env::temp_dir().join(format!("{prefix}-{}-{seq}", std::process::id()));
-        if dir.exists() {
-            fs::remove_dir_all(&dir)
-                .map_err(|e| format!("cleanup stale temp dir {}: {e}", dir.display()))?;
+        let base = env::temp_dir();
+        for attempt in 0..32u64 {
+            let seq = VERIFY_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let nonce = (nanos as u64)
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(seq.wrapping_shl(16) ^ attempt ^ u64::from(std::process::id()));
+            let dir = base.join(format!("{prefix}-{}-{nonce:016x}", std::process::id()));
+            let mut builder = DirBuilder::new();
+            builder.recursive(false);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt as _;
+                builder.mode(0o700);
+            }
+            match builder.create(&dir) {
+                Ok(()) => return Ok(Self(dir)),
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => {
+                    return Err(format!("create private temp dir {}: {err}", dir.display()));
+                }
+            }
         }
-        fs::create_dir_all(&dir)
-            .map_err(|e| format!("create temp dir {}: {e}", dir.display()))?;
-        Ok(Self(dir))
+        Err("could not allocate unique private temp dir after 32 attempts".to_owned())
     }
 
     fn path(&self) -> &Path {
@@ -757,6 +777,7 @@ struct VerifyArchiveOptions {
     expected_sha256: Option<String>,
     required_root: Option<String>,
     require_files: Vec<String>,
+    help_checks: Vec<(String, Option<String>)>,
     plist_rel: Option<String>,
     check_no_appledouble: bool,
     check_warm_banner: bool,
@@ -836,13 +857,108 @@ fn check_tree_has_no_appledouble(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn extract_plist_string_value<'a>(xml: &'a str, key: &str) -> Option<&'a str> {
+fn ensure_extracted_executable(root: &Path, raw_rel: &str) -> Result<PathBuf, String> {
+    let path = ensure_extracted_file(root, raw_rel)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|e| format!("inspect permissions of '{raw_rel}': {e}"))?;
+        if meta.permissions().mode() & 0o111 == 0 {
+            return Err(format!(
+                "expected extracted executable '{raw_rel}' to have execute permission bit set"
+            ));
+        }
+    }
+    Ok(path)
+}
+
+/// Executes a command, retrying briefly on Linux `ETXTBSY` (`ExecutableFileBusy`) which can occur
+/// when concurrent test threads write and immediately exec freshly created scripts/binaries.
+fn run_command_with_etxtbsy_retry(mut build: impl FnMut() -> Command) -> io::Result<Output> {
+    let mut backoff_ms = 10u64;
+    for attempt in 0..6 {
+        match build().output() {
+            Ok(out) => return Ok(out),
+            Err(err) if err.kind() == io::ErrorKind::ExecutableFileBusy && attempt < 5 => {
+                thread::sleep(Duration::from_millis(backoff_ms));
+                backoff_ms = (backoff_ms * 2).min(160);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    unreachable!("loop returns on final attempt")
+}
+
+fn strip_xml_comments(xml: &str) -> Result<String, String> {
+    let mut out = String::with_capacity(xml.len());
+    let mut rest = xml;
+    while let Some(start) = rest.find("<!--") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 4..];
+        let Some(end) = after.find("-->") else {
+            return Err("unterminated XML comment in plist".to_owned());
+        };
+        rest = &after[end + 3..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+fn extract_plist_dict_body(xml: &str) -> Result<String, String> {
+    let clean = strip_xml_comments(xml)?;
+    let plist_start = clean
+        .find("<plist")
+        .ok_or_else(|| "missing <plist> root element".to_owned())?;
+    let plist_end = clean
+        .rfind("</plist>")
+        .ok_or_else(|| "missing </plist> closing tag".to_owned())?;
+    if plist_end <= plist_start {
+        return Err("malformed <plist> tags".to_owned());
+    }
+    let inner = &clean[plist_start..plist_end];
+    let dict_start = inner
+        .find("<dict>")
+        .ok_or_else(|| "missing <dict> inside <plist>".to_owned())?;
+    let dict_end = inner
+        .rfind("</dict>")
+        .ok_or_else(|| "missing </dict> inside <plist>".to_owned())?;
+    if dict_end <= dict_start {
+        return Err("malformed <dict> inside <plist>".to_owned());
+    }
+    Ok(inner[dict_start + "<dict>".len()..dict_end].to_owned())
+}
+
+fn extract_plist_string_value(xml: &str, key: &str) -> Result<Option<String>, String> {
+    let body = extract_plist_dict_body(xml)?;
     let needle = format!("<key>{key}</key>");
-    let pos = xml.find(&needle)?;
-    let after_key = xml[pos + needle.len()..].trim_start();
-    let after_open = after_key.strip_prefix("<string>")?;
-    let end = after_open.find("</string>")?;
-    Some(&after_open[..end])
+    let Some(pos) = body.find(&needle) else {
+        return Ok(None);
+    };
+    let after_key = body[pos + needle.len()..].trim_start();
+    let Some(after_open) = after_key.strip_prefix("<string>") else {
+        return Err(format!("plist key '{key}' is not followed by <string>"));
+    };
+    let Some(end) = after_open.find("</string>") else {
+        return Err(format!("unterminated <string> for plist key '{key}'"));
+    };
+    Ok(Some(after_open[..end].to_owned()))
+}
+
+fn extract_plist_bool_value(xml: &str, key: &str) -> Result<Option<bool>, String> {
+    let body = extract_plist_dict_body(xml)?;
+    let needle = format!("<key>{key}</key>");
+    let Some(pos) = body.find(&needle) else {
+        return Ok(None);
+    };
+    let after_key = body[pos + needle.len()..].trim_start();
+    if after_key.starts_with("<true/>") || after_key.starts_with("<true />") {
+        Ok(Some(true))
+    } else if after_key.starts_with("<false/>") || after_key.starts_with("<false />") {
+        Ok(Some(false))
+    } else {
+        Err(format!("plist key '{key}' is not followed by <true/> or <false/>"))
+    }
 }
 
 fn build_expected_channel(version: &str, override_channel: Option<&str>) -> Result<String, String> {
@@ -974,7 +1090,7 @@ fn verify_archive(opts: &VerifyArchiveOptions) -> Result<String, String> {
         check_tree_has_no_appledouble(extract_dir)?;
     }
 
-    let binary_path = ensure_extracted_file(extract_dir, &opts.binary_rel)?;
+    let binary_path = ensure_extracted_executable(extract_dir, &opts.binary_rel)?;
     for req in &opts.require_files {
         let _ = ensure_extracted_file(extract_dir, req)?;
     }
@@ -984,6 +1100,7 @@ fn verify_archive(opts: &VerifyArchiveOptions) -> Result<String, String> {
         let plist_xml = fs::read_to_string(&plist_path)
             .map_err(|e| format!("read extracted plist '{plist_rel}': {e}"))?;
         let actual_plist_ver = extract_plist_string_value(&plist_xml, "ScigetFullVersion")
+            .map_err(|e| format!("invalid plist '{plist_rel}': {e}"))?
             .ok_or_else(|| format!("'{plist_rel}' missing ScigetFullVersion string key"))?;
         if actual_plist_ver != opts.expected_version {
             return Err(format!(
@@ -994,10 +1111,12 @@ fn verify_archive(opts: &VerifyArchiveOptions) -> Result<String, String> {
     }
 
     // 4. Execute extracted binary `--version` (and optional `RUNE_STAGE_WARM=1`) and match banner.
-    let out = Command::new(&binary_path)
-        .arg("--version")
-        .output()
-        .map_err(|e| format!("execute '{}' --version: {e}", binary_path.display()))?;
+    let out = run_command_with_etxtbsy_retry(|| {
+        let mut cmd = Command::new(&binary_path);
+        cmd.arg("--version");
+        cmd
+    })
+    .map_err(|e| format!("execute '{}' --version: {e}", binary_path.display()))?;
     if !out.status.success() {
         return Err(format!(
             "extracted binary '{}' --version exited with {}: {}",
@@ -1015,16 +1134,17 @@ fn verify_archive(opts: &VerifyArchiveOptions) -> Result<String, String> {
     }
 
     if opts.check_warm_banner {
-        let warm_out = Command::new(&binary_path)
-            .env("RUNE_STAGE_WARM", "1")
-            .arg("--version")
-            .output()
-            .map_err(|e| {
-                format!(
-                    "execute RUNE_STAGE_WARM=1 '{}' --version: {e}",
-                    binary_path.display()
-                )
-            })?;
+        let warm_out = run_command_with_etxtbsy_retry(|| {
+            let mut cmd = Command::new(&binary_path);
+            cmd.env("RUNE_STAGE_WARM", "1").arg("--version");
+            cmd
+        })
+        .map_err(|e| {
+            format!(
+                "execute RUNE_STAGE_WARM=1 '{}' --version: {e}",
+                binary_path.display()
+            )
+        })?;
         if !warm_out.status.success() {
             return Err(format!(
                 "extracted binary RUNE_STAGE_WARM=1 '{}' --version exited with {}: {}",
@@ -1041,7 +1161,37 @@ fn verify_archive(opts: &VerifyArchiveOptions) -> Result<String, String> {
         }
     }
 
-    // 5. Optional macOS signature & entitlement verification on extracted payload.
+    // 5. Execute any required helper `--help` checks (verifying executable bit on Unix + output).
+    for (helper_rel, expected_substr) in &opts.help_checks {
+        let helper_path = ensure_extracted_executable(extract_dir, helper_rel)?;
+        let help_out = run_command_with_etxtbsy_retry(|| {
+            let mut cmd = Command::new(&helper_path);
+            cmd.arg("--help");
+            cmd
+        })
+        .map_err(|e| format!("execute '{helper_rel}' --help: {e}"))?;
+        if !help_out.status.success() {
+            return Err(format!(
+                "extracted helper '{helper_rel}' --help exited with {}: {}",
+                help_out.status,
+                String::from_utf8_lossy(&help_out.stderr).trim()
+            ));
+        }
+        if let Some(substr) = expected_substr {
+            let combined = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&help_out.stdout),
+                String::from_utf8_lossy(&help_out.stderr)
+            );
+            if !combined.contains(substr) {
+                return Err(format!(
+                    "extracted helper '{helper_rel}' --help output missing expected text '{substr}'"
+                ));
+            }
+        }
+    }
+
+    // 6. Optional macOS signature & entitlement verification on extracted payload.
     if let Some(ref codesign_rel) = opts.codesign_rel {
         let target = ensure_extracted_entry(extract_dir, codesign_rel)?;
         let cs = Command::new("codesign")
@@ -1058,9 +1208,9 @@ fn verify_archive(opts: &VerifyArchiveOptions) -> Result<String, String> {
     }
 
     for (rel_bin, entitlement_key) in &opts.entitlement_checks {
-        let target = ensure_extracted_file(extract_dir, rel_bin)?;
+        let target = ensure_extracted_executable(extract_dir, rel_bin)?;
         let ent = Command::new("codesign")
-            .args(["-d", "--entitlements", "-"])
+            .args(["-d", "--entitlements", "-", "--xml"])
             .arg(&target)
             .output()
             .map_err(|e| format!("invoke codesign -d --entitlements on '{rel_bin}': {e}"))?;
@@ -1070,14 +1220,13 @@ fn verify_archive(opts: &VerifyArchiveOptions) -> Result<String, String> {
                 String::from_utf8_lossy(&ent.stderr).trim()
             ));
         }
-        let combined = format!(
-            "{}\n{}",
-            String::from_utf8_lossy(&ent.stdout),
-            String::from_utf8_lossy(&ent.stderr)
-        );
-        if !combined.contains(entitlement_key) {
+        let xml = String::from_utf8_lossy(&ent.stdout);
+        let enabled = extract_plist_bool_value(&xml, entitlement_key).map_err(|e| {
+            format!("parse entitlements plist for '{rel_bin}': {e}")
+        })?;
+        if enabled != Some(true) {
             return Err(format!(
-                "extracted binary '{rel_bin}' is missing required entitlement '{entitlement_key}'"
+                "extracted binary '{rel_bin}' does not have entitlement '{entitlement_key}' set to <true/>"
             ));
         }
     }
@@ -1148,6 +1297,21 @@ fn run_verify_archive(args: &[String]) -> Result<String, String> {
                     .get(i)
                     .ok_or_else(|| "missing value for --require-file".to_owned())?;
                 opts.require_files.push(v.clone());
+            }
+            "--check-help" => {
+                i += 1;
+                let spec = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --check-help".to_owned())?;
+                let (rel, expected) = match spec.split_once('=') {
+                    Some((r, text)) if !text.is_empty() => (r, Some(text.to_owned())),
+                    Some((r, _)) => (r, None),
+                    None => (spec.as_str(), None),
+                };
+                if rel.is_empty() {
+                    return Err(format!("invalid --check-help '{spec}' (empty path)"));
+                }
+                opts.help_checks.push((rel.to_owned(), expected));
             }
             "--check-plist-version" => {
                 i += 1;
@@ -1460,10 +1624,10 @@ mod tests {
         out
     }
 
-    /// Minimal POSIX ustar tar builder for deterministic cross-OS archive tests.
-    fn build_test_tar_zst(entries: &[(&str, &[u8], u32)]) -> Vec<u8> {
+    /// Minimal POSIX ustar tar builder supporting regular files, directories, and symlinks.
+    fn build_test_tar_zst_raw(entries: &[(&str, &[u8], u32, u8, &str)]) -> Vec<u8> {
         let mut tar = Vec::new();
-        for &(name, data, mode) in entries {
+        for &(name, data, mode, typeflag, linkname) in entries {
             let mut header = [0u8; 512];
             let name_bytes = name.as_bytes();
             assert!(name_bytes.len() <= 100, "test entry name too long: {name}");
@@ -1476,7 +1640,10 @@ mod tests {
             header[124..136].copy_from_slice(size_str.as_bytes());
             header[136..148].copy_from_slice(b"00000000000\0");
             header[148..156].fill(b' ');
-            header[156] = if name.ends_with('/') { b'5' } else { b'0' };
+            header[156] = typeflag;
+            let link_bytes = linkname.as_bytes();
+            assert!(link_bytes.len() <= 100, "test linkname too long: {linkname}");
+            header[157..157 + link_bytes.len()].copy_from_slice(link_bytes);
             header[257..263].copy_from_slice(b"ustar\0");
             header[263..265].copy_from_slice(b"00");
             let checksum: u32 = header.iter().map(|&b| u32::from(b)).sum();
@@ -1492,6 +1659,17 @@ mod tests {
         // Two 512-byte zero EOF blocks.
         tar.resize(tar.len() + 1024, 0);
         wrap_zstd_raw_frame(&tar)
+    }
+
+    fn build_test_tar_zst(entries: &[(&str, &[u8], u32)]) -> Vec<u8> {
+        let raw: Vec<(&str, &[u8], u32, u8, &str)> = entries
+            .iter()
+            .map(|&(name, data, mode)| {
+                let tf = if name.ends_with('/') { b'5' } else { b'0' };
+                (name, data, mode, tf, "")
+            })
+            .collect();
+        build_test_tar_zst_raw(&raw)
     }
 
     fn ieee_crc32(bytes: &[u8]) -> u32 {
@@ -1567,19 +1745,19 @@ mod tests {
         out
     }
 
-    fn mock_version_script(banner: &str) -> (String, Vec<u8>) {
+    fn mock_script(name_base: &str, output_text: &str) -> (String, Vec<u8>) {
         #[cfg(windows)]
         {
             (
-                "sciget-app-v2.cmd".into(),
-                format!("@echo off\r\necho {banner}\r\n").into_bytes(),
+                format!("{name_base}.cmd"),
+                format!("@echo off\r\necho {output_text}\r\n").into_bytes(),
             )
         }
         #[cfg(not(windows))]
         {
             (
-                "sciget-app-v2".into(),
-                format!("#!/bin/sh\nprintf '%s\\n' '{banner}'\n").into_bytes(),
+                name_base.to_owned(),
+                format!("#!/bin/sh\nprintf '%s\\n' '{output_text}'\n").into_bytes(),
             )
         }
     }
@@ -1587,23 +1765,22 @@ mod tests {
     #[test]
     fn verify_archive_round_trips_tar_zst_and_rejects_corrupt_or_mismatched_payloads() {
         let dir = VerifyTempDir::new("xtask-verify-tarzst-test").unwrap();
-        let (bin_name, bin_bytes) = mock_version_script("sciget-app-v2 0.1.0-alpha.6 (beta)");
+        let (bin_name, bin_bytes) =
+            mock_script("sciget-app-v2", "sciget-app-v2 0.1.0-alpha.6 (beta)");
+        let (helper_name, helper_bytes) = mock_script("NeurodeskAppX", "Usage of NeurodeskAppX:");
         let plist = generate_sciget_info_plist("0.1.0-alpha.6", Some("123")).unwrap();
         let bin_rel = format!("Sciget.app/Contents/MacOS/{bin_name}");
+        let helper_rel = format!("Sciget.app/Contents/Helpers/{helper_name}");
         let archive_bytes = build_test_tar_zst(&[
             (&bin_rel, &bin_bytes, 0o755),
             ("Sciget.app/Contents/Info.plist", plist.as_bytes(), 0o644),
-            (
-                "Sciget.app/Contents/Helpers/NeurodeskAppX",
-                b"helper-bin",
-                0o755,
-            ),
+            (&helper_rel, &helper_bytes, 0o755),
         ]);
         let archive_path = dir.path().join("Sciget-darwin-aarch64.tar.zst");
         fs::write(&archive_path, &archive_bytes).unwrap();
         let sha_hex = rune_update::packaging::sha256_checksum(&archive_bytes).to_hex();
 
-        // 1. Happy path: valid .tar.zst with required root, plist, helper, sha256, warm banner.
+        // 1. Happy path: valid .tar.zst with required root, plist, executable helper --help, sha256, warm banner.
         let summary = run_verify_archive(&[
             "--archive".into(),
             archive_path.display().to_string(),
@@ -1618,7 +1795,9 @@ mod tests {
             "--required-root".into(),
             "Sciget.app".into(),
             "--require-file".into(),
-            "Sciget.app/Contents/Helpers/NeurodeskAppX".into(),
+            helper_rel.clone(),
+            "--check-help".into(),
+            format!("{helper_rel}=Usage of NeurodeskAppX"),
             "--check-plist-version".into(),
             "Sciget.app/Contents/Info.plist".into(),
             "--check-no-appledouble".into(),
@@ -1642,7 +1821,41 @@ mod tests {
             "unexpected error: {banner_err}"
         );
 
-        // 3. Missing required binary fails.
+        // 3. Wrong --required-root fails.
+        let root_err = run_verify_archive(&[
+            "--archive".into(),
+            archive_path.display().to_string(),
+            "--binary".into(),
+            bin_rel.clone(),
+            "--expected-version".into(),
+            "0.1.0-alpha.6".into(),
+            "--required-root".into(),
+            "Other.app".into(),
+        ])
+        .expect_err("wrong required root must fail");
+        assert!(
+            root_err.contains("escapes required root"),
+            "unexpected error: {root_err}"
+        );
+
+        // 4. Helper --check-help substring mismatch fails.
+        let help_err = run_verify_archive(&[
+            "--archive".into(),
+            archive_path.display().to_string(),
+            "--binary".into(),
+            bin_rel.clone(),
+            "--expected-version".into(),
+            "0.1.0-alpha.6".into(),
+            "--check-help".into(),
+            format!("{helper_rel}=Nonexistent Banner"),
+        ])
+        .expect_err("helper --help mismatch must fail");
+        assert!(
+            help_err.contains("missing expected text"),
+            "unexpected error: {help_err}"
+        );
+
+        // 5. Missing required binary fails.
         let missing_err = run_verify_archive(&[
             "--archive".into(),
             archive_path.display().to_string(),
@@ -1657,7 +1870,7 @@ mod tests {
             "unexpected error: {missing_err}"
         );
 
-        // 4. Corrupt .tar.zst payload fails extraction.
+        // 6. Corrupt .tar.zst payload fails extraction.
         let corrupt_path = dir.path().join("corrupt.tar.zst");
         let mut corrupt = archive_bytes.clone();
         let mid = corrupt.len() / 2;
@@ -1678,7 +1891,99 @@ mod tests {
             "unexpected error: {corrupt_err}"
         );
 
-        // 5. AppleDouble entry is rejected by --check-no-appledouble.
+        // 7. Non-executable helper is rejected on Unix by --check-help.
+        #[cfg(unix)]
+        {
+            let nonexec_bytes = build_test_tar_zst(&[
+                (&bin_rel, &bin_bytes, 0o755),
+                (&helper_rel, b"random-non-exec-bytes", 0o644),
+            ]);
+            let nonexec_path = dir.path().join("nonexec-helper.tar.zst");
+            fs::write(&nonexec_path, &nonexec_bytes).unwrap();
+            let nonexec_err = run_verify_archive(&[
+                "--archive".into(),
+                nonexec_path.display().to_string(),
+                "--binary".into(),
+                bin_rel.clone(),
+                "--expected-version".into(),
+                "0.1.0-alpha.6".into(),
+                "--check-help".into(),
+                format!("{helper_rel}=Usage of NeurodeskAppX"),
+            ])
+            .expect_err("non-executable helper must fail");
+            assert!(
+                nonexec_err.contains("execute permission"),
+                "unexpected error: {nonexec_err}"
+            );
+        }
+
+        // 8. Symlink and path-traversal entries inside .tar.zst are rejected.
+        let sym_bytes = build_test_tar_zst_raw(&[
+            (&bin_rel, &bin_bytes, 0o755, b'0', ""),
+            ("Sciget.app/Contents/evil-link", b"", 0o777, b'2', "/etc/passwd"),
+        ]);
+        let sym_path = dir.path().join("symlink.tar.zst");
+        fs::write(&sym_path, &sym_bytes).unwrap();
+        assert!(
+            run_verify_archive(&[
+                "--archive".into(),
+                sym_path.display().to_string(),
+                "--binary".into(),
+                bin_rel.clone(),
+                "--expected-version".into(),
+                "0.1.0-alpha.6".into(),
+            ])
+            .is_err(),
+            "symlink entry in .tar.zst must be rejected"
+        );
+
+        let trav_bytes = build_test_tar_zst(&[("../escape", b"bad", 0o644)]);
+        let trav_path = dir.path().join("traversal.tar.zst");
+        fs::write(&trav_path, &trav_bytes).unwrap();
+        assert!(
+            run_verify_archive(&[
+                "--archive".into(),
+                trav_path.display().to_string(),
+                "--binary".into(),
+                bin_rel.clone(),
+                "--expected-version".into(),
+                "0.1.0-alpha.6".into(),
+            ])
+            .is_err(),
+            "path traversal in .tar.zst must be rejected"
+        );
+
+        // 9. Plist version mismatch and XML comment decoy are rejected.
+        let decoy_plist = concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+            "<plist version=\"1.0\"><dict>\n",
+            "<!-- <key>ScigetFullVersion</key><string>0.1.0-alpha.6</string> -->\n",
+            "<key>ScigetFullVersion</key><string>9.9.9</string>\n",
+            "</dict></plist>\n"
+        );
+        let bad_plist_bytes = build_test_tar_zst(&[
+            (&bin_rel, &bin_bytes, 0o755),
+            ("Sciget.app/Contents/Info.plist", decoy_plist.as_bytes(), 0o644),
+        ]);
+        let bad_plist_path = dir.path().join("decoy-plist.tar.zst");
+        fs::write(&bad_plist_path, &bad_plist_bytes).unwrap();
+        let plist_err = run_verify_archive(&[
+            "--archive".into(),
+            bad_plist_path.display().to_string(),
+            "--binary".into(),
+            bin_rel.clone(),
+            "--expected-version".into(),
+            "0.1.0-alpha.6".into(),
+            "--check-plist-version".into(),
+            "Sciget.app/Contents/Info.plist".into(),
+        ])
+        .expect_err("mismatched plist with commented decoy must fail");
+        assert!(
+            plist_err.contains("ScigetFullVersion mismatch"),
+            "unexpected error: {plist_err}"
+        );
+
+        // 10. AppleDouble entry is rejected by --check-no-appledouble.
         let ad_bytes = build_test_tar_zst(&[
             (&bin_rel, &bin_bytes, 0o755),
             ("Sciget.app/Contents/MacOS/._sciget-app-v2", b"ad", 0o644),
@@ -1704,16 +2009,17 @@ mod tests {
     #[test]
     fn verify_archive_round_trips_zip_and_rejects_corrupt_or_missing_binaries() {
         let dir = VerifyTempDir::new("xtask-verify-zip-test").unwrap();
-        let (bin_name, bin_bytes) = mock_version_script("sciget-app-v2 0.2.0 (stable)");
+        let (bin_name, bin_bytes) = mock_script("sciget-app-v2", "sciget-app-v2 0.2.0 (stable)");
+        let (helper_name, helper_bytes) = mock_script("NeurodeskAppX", "Usage of NeurodeskAppX:");
         let zip_bytes = build_test_zip(&[
             (&bin_name, &bin_bytes, true),
-            ("NeurodeskAppX.exe", b"helper-payload", false),
+            (&helper_name, &helper_bytes, true),
         ]);
         let zip_path = dir.path().join("Sciget-windows-x86_64.zip");
         fs::write(&zip_path, &zip_bytes).unwrap();
         let sha_hex = rune_update::packaging::sha256_checksum(&zip_bytes).to_hex();
 
-        // 1. Happy path: valid .zip with binary + helper + matching SHA-256.
+        // 1. Happy path: valid .zip with binary + executable helper --help + matching SHA-256.
         let summary = run_verify_archive(&[
             "--archive".into(),
             zip_path.display().to_string(),
@@ -1724,7 +2030,9 @@ mod tests {
             "--sha256".into(),
             sha_hex,
             "--require-file".into(),
-            "NeurodeskAppX.exe".into(),
+            helper_name.clone(),
+            "--check-help".into(),
+            format!("{helper_name}=Usage of NeurodeskAppX"),
             "--check-warm-banner".into(),
         ])
         .expect("valid .zip archive must verify");
@@ -1764,7 +2072,24 @@ mod tests {
             "unexpected error: {missing_helper_err}"
         );
 
-        // 4. Corrupt ZIP payload (bit flip causing CRC-32 failure) is rejected.
+        // 4. Path traversal inside ZIP is rejected.
+        let trav_zip = build_test_zip(&[("../escape.exe", b"bad", false)]);
+        let trav_zip_path = dir.path().join("traversal.zip");
+        fs::write(&trav_zip_path, &trav_zip).unwrap();
+        assert!(
+            run_verify_archive(&[
+                "--archive".into(),
+                trav_zip_path.display().to_string(),
+                "--binary".into(),
+                bin_name.clone(),
+                "--expected-version".into(),
+                "0.2.0".into(),
+            ])
+            .is_err(),
+            "path traversal in .zip must be rejected"
+        );
+
+        // 5. Corrupt ZIP payload (bit flip causing CRC-32 failure) is rejected.
         let corrupt_zip_path = dir.path().join("corrupt.zip");
         let mut corrupt_zip = zip_bytes.clone();
         // Flip a byte inside the first entry's stored data (after 30-byte LFH + filename).
@@ -1783,6 +2108,35 @@ mod tests {
         assert!(
             crc_err.contains(".zip extraction failed"),
             "unexpected error: {crc_err}"
+        );
+    }
+
+    #[test]
+    fn entitlement_plist_parser_requires_true_and_ignores_comments() {
+        let valid = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>com.apple.security.hypervisor</key>
+  <true/>
+</dict></plist>"#;
+        assert_eq!(
+            extract_plist_bool_value(valid, "com.apple.security.hypervisor").unwrap(),
+            Some(true)
+        );
+
+        let disabled = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <!-- <key>com.apple.security.hypervisor</key><true/> -->
+  <key>com.apple.security.hypervisor</key>
+  <false/>
+</dict></plist>"#;
+        assert_eq!(
+            extract_plist_bool_value(disabled, "com.apple.security.hypervisor").unwrap(),
+            Some(false)
+        );
+
+        assert_eq!(
+            extract_plist_bool_value(valid, "com.apple.security.missing").unwrap(),
+            None
         );
     }
 }

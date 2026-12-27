@@ -25,9 +25,8 @@ pub use container::{
 pub use legacy_import::{ImportSummary, import_legacy_electron_settings};
 pub use logging::{
     AppLoggingInit, DEFAULT_LOG_MAX_BYTES, DEFAULT_LOG_MAX_FILES, MAX_FAILURE_SNAPSHOTS,
-    RotatingLogWriter, default_app_data_dir, default_logs_dir, init_app_logging,
-    init_app_logging_in, private_app_data_dir, private_logs_dir, redact_secrets,
-    write_failure_snapshot,
+    RotatingLogWriter, default_app_data_dir, init_app_logging, init_app_logging_in,
+    private_app_data_dir, private_logs_dir, redact_secrets, write_failure_snapshot,
 };
 pub use nfs::{MountEntry, detect_nfs_on_linux, find_mount_for_path, is_nfs_mount, parse_proc_mounts};
 pub use prefs::{

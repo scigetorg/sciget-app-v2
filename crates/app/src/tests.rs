@@ -919,10 +919,15 @@ fn control_coverage_ledger_every_keyed_interactive_control_is_exercised() {
         rt.frame(0.0);
         collect_keyed_interactive_controls(&rt, &mut discovered);
     }
+    let ledger_logs_tmp = std::env::temp_dir().join(format!(
+        "sciget-ledger-logs-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let _ledger_logs_guard = TempDirGuard(ledger_logs_tmp.clone());
+    let ledger_logging = sciget_adapters::init_app_logging_in(Some(ledger_logs_tmp.clone()));
     {
         let mut s = AppState::default_for_scene();
-        s.log_dir = Some(PathBuf::from("/tmp/sciget-ledger-logs"));
-        s.log_disabled_reason = None;
+        s.attach_logging(ledger_logging.clone());
         s.overlay = Overlay::Settings(SettingsTab::Advanced);
         let mut rt = Runtime::new(s, view, (980.0, 680.0), Env::new(false, 1.0));
         rt.frame(0.0);
@@ -935,8 +940,7 @@ fn control_coverage_ledger_every_keyed_interactive_control_is_exercised() {
             .find(|&&(name, _)| name == "running-vm")
             .unwrap()
             .1(&mut s);
-        s.log_dir = Some(PathBuf::from("/tmp/sciget-ledger-logs"));
-        s.log_disabled_reason = None;
+        s.attach_logging(ledger_logging.clone());
         s.diagnostics_open = true;
         let mut diag_rt = Runtime::new(s.clone(), view, (980.0, 680.0), Env::new(false, 1.0));
         diag_rt.frame(0.0);
@@ -1136,8 +1140,7 @@ fn control_coverage_ledger_every_keyed_interactive_control_is_exercised() {
         // Also exercise enabled disk-logging controls in Settings -> Advanced.
         {
             let mut ls = AppState::default_for_scene();
-            ls.log_dir = Some(PathBuf::from("/tmp/sciget-ledger-logs"));
-            ls.log_disabled_reason = None;
+            ls.attach_logging(ledger_logging.clone());
             ls.overlay = Overlay::Settings(SettingsTab::Advanced);
             let mut lrt = Runtime::new(ls, view, (980.0, 680.0), Env::new(false, 1.0));
             lrt.frame(0.0);
@@ -1213,8 +1216,7 @@ fn control_coverage_ledger_every_keyed_interactive_control_is_exercised() {
             .find(|&&(n, _)| n == "running-vm")
             .unwrap()
             .1(&mut s);
-        s.log_dir = Some(PathBuf::from("/tmp/sciget-ledger-logs"));
-        s.log_disabled_reason = None;
+        s.attach_logging(ledger_logging.clone());
         let mut rt = Runtime::new(s, view, (980.0, 680.0), Env::new(false, 1.0));
         rt.frame(0.0);
         exercise_click(&mut rt, "btn-open-desktop", 0.1);
@@ -1310,6 +1312,10 @@ fn control_coverage_ledger_every_keyed_interactive_control_is_exercised() {
         {
             exercise_click(&mut glass_rt, key, 0.1 + i as f64 * 0.1);
         }
+    }
+
+    if let Some(writer) = ledger_logging.writer {
+        writer.shutdown();
     }
 
     // 3. Machine-checked ledger assertion: every discovered keyed control must be exercised!
@@ -1576,7 +1582,7 @@ fn t2_diagnostics_and_settings_handle_enabled_and_disabled_disk_logging() {
         "report must never expose a random temp fallback path: {disabled_report}"
     );
 
-    // Settings -> Advanced omits Open/Copy actions and displays disabled status.
+    // Settings -> Advanced omits Open/Copy actions and displays wrapped disabled status inside dialog.
     disabled_state.overlay = Overlay::Settings(SettingsTab::Advanced);
     let mut settings_disabled_rt = Runtime::new(
         disabled_state.clone(),
@@ -1585,7 +1591,35 @@ fn t2_diagnostics_and_settings_handle_enabled_and_disabled_disk_logging() {
         Env::new(false, 1.0),
     );
     settings_disabled_rt.frame(0.0);
-    assert!(settings_disabled_rt.find("settings-logs-status").is_some());
+    let status_el = settings_disabled_rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("settings-logs-status"))
+        .expect("settings-logs-status element present");
+    let status_txt = status_el
+        .text
+        .as_deref()
+        .expect("settings-logs-status renders text");
+    assert!(
+        status_txt.contains("Disabled") && status_txt.contains(reason),
+        "settings-logs-status must show disabled status and reason, got: {status_txt}"
+    );
+    assert!(
+        !status_txt.contains("sciget-app-v2-"),
+        "settings-logs-status must never show a fallback temp path: {status_txt}"
+    );
+    let dialog_el = settings_disabled_rt
+        .elements()
+        .into_iter()
+        .find(|e| e.role == "dialog")
+        .expect("Settings dialog element");
+    assert!(
+        status_el.rect[0] >= dialog_el.rect[0] - 1.0
+            && status_el.rect[0] + status_el.rect[2] <= dialog_el.rect[0] + dialog_el.rect[2] + 1.0,
+        "settings-logs-status {:?} must stay within Settings dialog {:?}",
+        status_el.rect,
+        dialog_el.rect
+    );
     assert!(
         settings_disabled_rt
             .find("btn-settings-open-logs-folder")
@@ -1599,7 +1633,7 @@ fn t2_diagnostics_and_settings_handle_enabled_and_disabled_disk_logging() {
         "Copy Log Path must be omitted when disk logging is disabled"
     );
 
-    // Session Diagnostics drawer also omits Open/Copy actions when disabled.
+    // Session Diagnostics drawer also omits Open/Copy actions when disabled and wraps long reasons.
     let mut running_disabled = disabled_state.clone();
     running_disabled.overlay = Overlay::None;
     SCENES
@@ -1615,7 +1649,19 @@ fn t2_diagnostics_and_settings_handle_enabled_and_disabled_disk_logging() {
         Env::new(true, 1.0),
     );
     diag_disabled_rt.frame(0.0);
-    assert!(diag_disabled_rt.find("diagnostics-logs-status").is_some());
+    let diag_status_el = diag_disabled_rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("diagnostics-logs-status"))
+        .expect("diagnostics-logs-status element present");
+    assert!(
+        diag_status_el
+            .text
+            .as_deref()
+            .is_some_and(|t| t.contains("Disabled") && t.contains(reason)),
+        "diagnostics-logs-status text mismatch: {:?}",
+        diag_status_el.text
+    );
     assert!(
         diag_disabled_rt
             .find("btn-diagnostics-open-logs-folder")
@@ -1632,14 +1678,14 @@ fn t2_diagnostics_and_settings_handle_enabled_and_disabled_disk_logging() {
             .is_some()
     );
 
-    // 2. Disabled state (non-directory / symlink refusal): log_dir stays None with reason.
+    // 2. Disabled state (long non-directory / symlink refusal): log_dir stays None, wraps inside dialog.
     let tmp = std::env::temp_dir().join(format!(
         "sciget-diag-logging-ui-test-{}",
         uuid::Uuid::new_v4()
     ));
     let _guard = TempDirGuard(tmp.clone());
     std::fs::create_dir_all(&tmp).unwrap();
-    let bad_path = tmp.join("occupied-file");
+    let bad_path = tmp.join("occupied-file-with-long-path-segment-for-wrapping-check");
     std::fs::write(&bad_path, b"not a directory").unwrap();
 
     let mut refused_state = AppState::default_for_scene();
@@ -1649,6 +1695,32 @@ fn t2_diagnostics_and_settings_handle_enabled_and_disabled_disk_logging() {
         refused_state
             .logs_disabled_reason()
             .contains("refusing to use non-directory or symlink")
+    );
+    refused_state.overlay = Overlay::Settings(SettingsTab::Advanced);
+    let mut refused_rt = Runtime::new(
+        refused_state,
+        view,
+        (980.0, 680.0),
+        Env::new(false, 1.0),
+    );
+    refused_rt.frame(0.0);
+    let refused_status = refused_rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("settings-logs-status"))
+        .expect("settings-logs-status for refused path");
+    let refused_dialog = refused_rt
+        .elements()
+        .into_iter()
+        .find(|e| e.role == "dialog")
+        .expect("Settings dialog for refused path");
+    assert!(
+        refused_status.rect[0] >= refused_dialog.rect[0] - 1.0
+            && refused_status.rect[0] + refused_status.rect[2]
+                <= refused_dialog.rect[0] + refused_dialog.rect[2] + 1.0,
+        "long refused reason {:?} must wrap inside Settings dialog {:?}",
+        refused_status.rect,
+        refused_dialog.rect
     );
 
     // 3. Enabled state (real private directory): log_dir is Some, report shows dir, actions work.
@@ -1688,7 +1760,8 @@ fn t2_diagnostics_and_settings_handle_enabled_and_disabled_disk_logging() {
         Some("Copied logs directory path")
     );
 
-    // Session Diagnostics drawer renders and wires Open Logs Folder + Copy Log Path.
+    // Session Diagnostics drawer renders at minimum window size (720x520) without clipping Close,
+    // and wires Open Logs Folder + Copy Log Path.
     let mut running_enabled = enabled_state.clone();
     running_enabled.overlay = Overlay::None;
     SCENES
@@ -1700,10 +1773,27 @@ fn t2_diagnostics_and_settings_handle_enabled_and_disabled_disk_logging() {
     let mut diag_enabled_rt = Runtime::new(
         running_enabled,
         view,
-        (980.0, 680.0),
+        (720.0, 520.0),
         Env::new(true, 1.0),
     );
     diag_enabled_rt.frame(0.0);
+    let drawer_el = diag_enabled_rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("diagnostics-drawer"))
+        .expect("diagnostics-drawer at 720x520");
+    let close_el = diag_enabled_rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("btn-diagnostics-close"))
+        .expect("btn-diagnostics-close at 720x520");
+    assert!(
+        close_el.rect[0] + close_el.rect[2] <= drawer_el.rect[0] + drawer_el.rect[2] + 1.0
+            && close_el.rect[0] + close_el.rect[2] <= 720.0,
+        "Close button {:?} must stay inside diagnostics-drawer {:?} at 720x520",
+        close_el.rect,
+        drawer_el.rect
+    );
     click_key(&mut diag_enabled_rt, "btn-diagnostics-open-logs-folder", 0.1);
     assert_eq!(
         diag_enabled_rt.take_path_requests(),

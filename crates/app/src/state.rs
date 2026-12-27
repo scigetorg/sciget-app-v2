@@ -337,9 +337,7 @@ impl AppState {
             update_download_req_id: 0,
             log_writer: None,
             log_dir: None,
-            log_disabled_reason: Some(
-                "Private disk logging is inactive in this session (in-memory only).".into(),
-            ),
+            log_disabled_reason: Some("Inactive in this session (in-memory only).".into()),
             last_failure_snapshot: None,
             runner: None,
             app_handle: None,
@@ -406,7 +404,7 @@ impl AppState {
                 self.log_writer = None;
                 self.log_dir = None;
                 self.log_disabled_reason = Some(init.disabled_reason.unwrap_or_else(|| {
-                    "Private disk logging is unavailable (in-memory only).".into()
+                    "Private user storage unavailable (in-memory only).".into()
                 }));
             }
         }
@@ -566,7 +564,7 @@ impl AppState {
     pub fn logs_disabled_reason(&self) -> &str {
         self.log_disabled_reason
             .as_deref()
-            .unwrap_or("Private disk logging is disabled (in-memory only).")
+            .unwrap_or("Private user storage unavailable (in-memory only).")
     }
 
     pub fn filtered_entries(&self) -> Vec<&CatalogEntry> {

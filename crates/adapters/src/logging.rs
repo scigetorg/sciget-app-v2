@@ -61,11 +61,6 @@ pub fn default_app_data_dir() -> PathBuf {
         .unwrap_or_else(|| std::env::temp_dir().join(format!("sciget-app-v2-{}", Uuid::new_v4())))
 }
 
-/// Default directory for rotated Sciget application logs and failure snapshots.
-pub fn default_logs_dir() -> PathBuf {
-    default_app_data_dir().join("logs")
-}
-
 /// Returns the private per-user logs directory, or `None` when private user storage is unavailable.
 pub fn private_logs_dir() -> Option<PathBuf> {
     private_app_data_dir().map(|d| d.join("logs"))
@@ -89,16 +84,15 @@ pub fn init_app_logging() -> AppLoggingInit {
 }
 
 /// Initializes rotating application disk logging inside `logs_dir`, returning `log_dir: None` and
-/// a clear `disabled_reason` whenever private storage is unavailable or fails directory/permission
-/// checks.
+/// a clear `disabled_reason` whenever private storage is unavailable or fails directory/file
+/// permission or symlink checks.
 pub fn init_app_logging_in(logs_dir: Option<PathBuf>) -> AppLoggingInit {
     let Some(dir) = logs_dir else {
         return AppLoggingInit {
             writer: None,
             log_dir: None,
             disabled_reason: Some(
-                "Private user data directory unavailable; disk logging disabled (in-memory only)."
-                    .into(),
+                "Private user data directory unavailable (in-memory only).".into(),
             ),
         };
     };
@@ -114,10 +108,7 @@ pub fn init_app_logging_in(logs_dir: Option<PathBuf>) -> AppLoggingInit {
         Err(err) => AppLoggingInit {
             writer: None,
             log_dir: None,
-            disabled_reason: Some(format!(
-                "Private disk logging disabled ({})",
-                redact_secrets(&err.to_string())
-            )),
+            disabled_reason: Some(redact_secrets(&err.to_string())),
         },
     }
 }
@@ -325,18 +316,6 @@ impl fmt::Debug for RotatingLogWriter {
 }
 
 impl RotatingLogWriter {
-    /// Opens `sciget.log` inside the OS-private per-user logs directory, returning an error
-    /// instead of falling back to a shared temp directory when private storage is unavailable.
-    pub fn open_default() -> io::Result<Self> {
-        let dir = private_logs_dir().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "private user data directory unavailable; disabling disk logging",
-            )
-        })?;
-        Self::open(dir)
-    }
-
     /// Opens (or creates) `logs_dir/sciget.log` with default 5 MiB × 5 rotation limits.
     pub fn open(logs_dir: PathBuf) -> io::Result<Self> {
         Self::open_with_limits(logs_dir, DEFAULT_LOG_MAX_BYTES, DEFAULT_LOG_MAX_FILES)
@@ -355,13 +334,24 @@ impl RotatingLogWriter {
         }
         ensure_private_dir(&logs_dir)?;
         let file_path = logs_dir.join("sciget.log");
+        // Open `sciget.log` eagerly before spawning the worker so symlink, directory, or
+        // permission failures on the active log file fail closed immediately instead of
+        // reporting disk logging as active while silently dropping writes.
+        let initial_file = open_private_append(&file_path)?;
+        let initial_size = initial_file.metadata().map(|m| m.len()).unwrap_or(0);
         let (tx, rx) = mpsc::sync_channel::<LogMsg>(LOG_CHANNEL_CAPACITY);
         let worker_path = file_path.clone();
         let worker_logs_dir = logs_dir.clone();
         let handle = thread::Builder::new()
             .name("sciget-disk-log".into())
             .spawn(move || {
-                let mut sink = DiskRotatingSink::new(worker_path, max_bytes, max_files);
+                let mut sink = DiskRotatingSink::new(
+                    worker_path,
+                    max_bytes,
+                    max_files,
+                    initial_file,
+                    initial_size,
+                );
                 while let Ok(msg) = rx.recv() {
                     match msg {
                         LogMsg::Line(line) => sink.append_line(&line),
@@ -466,14 +456,19 @@ struct DiskRotatingSink {
 }
 
 impl DiskRotatingSink {
-    fn new(file_path: PathBuf, max_bytes: u64, max_files: usize) -> Self {
-        let current_size = fs::metadata(&file_path).map(|m| m.len()).unwrap_or(0);
+    fn new(
+        file_path: PathBuf,
+        max_bytes: u64,
+        max_files: usize,
+        initial_file: File,
+        initial_size: u64,
+    ) -> Self {
         let sink = Self {
             file_path,
             max_bytes,
             max_files,
-            current_size,
-            file: None,
+            current_size: initial_size,
+            file: Some(initial_file),
         };
         sink.prune_overflow_backups();
         sink
@@ -878,7 +873,42 @@ mod tests {
             );
         }
 
-        // 4. Valid private directory enables rotating disk logging and records exact log_dir.
+        // 4. Unopenable `sciget.log` (directory or symlink) must fail closed during init.
+        let dir_log_parent = tmp.join("log-is-dir");
+        fs::create_dir_all(dir_log_parent.join("sciget.log")).unwrap();
+        let dir_log_err = init_app_logging_in(Some(dir_log_parent));
+        assert!(dir_log_err.writer.is_none());
+        assert!(dir_log_err.log_dir.is_none());
+        let dir_log_reason = dir_log_err
+            .disabled_reason
+            .as_deref()
+            .expect("disabled reason when sciget.log is a directory");
+        assert!(
+            dir_log_reason.contains("non-regular log path"),
+            "unexpected reason: {dir_log_reason}"
+        );
+
+        #[cfg(unix)]
+        {
+            let sym_log_parent = tmp.join("log-is-symlink");
+            fs::create_dir_all(&sym_log_parent).unwrap();
+            let decoy = tmp.join("decoy.log");
+            fs::write(&decoy, b"decoy").unwrap();
+            std::os::unix::fs::symlink(&decoy, sym_log_parent.join("sciget.log")).unwrap();
+            let sym_log_err = init_app_logging_in(Some(sym_log_parent));
+            assert!(sym_log_err.writer.is_none());
+            assert!(sym_log_err.log_dir.is_none());
+            let sym_log_reason = sym_log_err
+                .disabled_reason
+                .as_deref()
+                .expect("disabled reason when sciget.log is a symlink");
+            assert!(
+                sym_log_reason.contains("symlink"),
+                "unexpected reason: {sym_log_reason}"
+            );
+        }
+
+        // 5. Valid private directory enables rotating disk logging and records exact log_dir.
         let valid_dir = tmp.join("logs");
         let enabled = init_app_logging_in(Some(valid_dir.clone()));
         assert!(enabled.writer.is_some());

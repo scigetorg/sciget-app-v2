@@ -886,7 +886,7 @@ fn diagnostics_drawer(
         None => format!("App disk logs: Disabled — {}", s.logs_disabled_reason()),
     };
 
-    let mut header = row()
+    let header = row()
         .w_full()
         .center_y()
         .gap(space::S2)
@@ -895,38 +895,7 @@ fn diagnostics_drawer(
                 .font(type_::BODY)
                 .color(k.c.text_base),
         )
-        .child(spacer());
-
-    if disk_logs_enabled {
-        header = header
-            .child(
-                Button::new("Open Logs Folder")
-                    .variant(ButtonVariant::Ghost)
-                    .on_press(|st: &mut AppState, tx: &mut Tx| {
-                        if let Some(dir) = st.logs_dir().map(std::path::Path::to_path_buf)
-                            && let Err(err) = tx.open_path(&dir)
-                        {
-                            st.status_notice = Some(format!("Could not open logs folder: {err:?}"));
-                        }
-                    })
-                    .build(k)
-                    .key("btn-diagnostics-open-logs-folder"),
-            )
-            .child(
-                Button::new("Copy Log Path")
-                    .variant(ButtonVariant::Ghost)
-                    .on_press(|st: &mut AppState, tx: &mut Tx| {
-                        if let Some(dir) = st.logs_dir() {
-                            tx.copy(dir.display().to_string());
-                            st.status_notice = Some("Copied logs directory path".into());
-                        }
-                    })
-                    .build(k)
-                    .key("btn-diagnostics-copy-logs-path"),
-            );
-    }
-
-    header = header
+        .child(spacer())
         .child(
             Button::new("Copy Report")
                 .variant(ButtonVariant::Neutral)
@@ -977,21 +946,57 @@ fn diagnostics_drawer(
                 s.jupyter_host.strategy()
             ))
             .font(k.ty.text_small)
-            .color(k.c.text_muted),
+            .color(k.c.text_muted)
+            .wrap(),
         )
         .child(
             text(format!(
                 "Jupyter URL (redacted): {jup_url} • Log file: {log_path}"
             ))
             .font(k.ty.text_small)
-            .color(k.c.text_muted),
+            .color(k.c.text_muted)
+            .wrap(),
         )
         .child(
             text(app_logs_status)
                 .key("diagnostics-logs-status")
                 .font(k.ty.text_small)
-                .color(k.c.text_muted),
+                .color(k.c.text_muted)
+                .wrap(),
         );
+
+    if disk_logs_enabled {
+        drawer = drawer.child(
+            row()
+                .gap(space::S2)
+                .child(
+                    Button::new("Open Logs Folder")
+                        .variant(ButtonVariant::Ghost)
+                        .on_press(|st: &mut AppState, tx: &mut Tx| {
+                            if let Some(dir) = st.logs_dir().map(std::path::Path::to_path_buf)
+                                && let Err(err) = tx.open_path(&dir)
+                            {
+                                st.status_notice =
+                                    Some(format!("Could not open logs folder: {err:?}"));
+                            }
+                        })
+                        .build(k)
+                        .key("btn-diagnostics-open-logs-folder"),
+                )
+                .child(
+                    Button::new("Copy Log Path")
+                        .variant(ButtonVariant::Ghost)
+                        .on_press(|st: &mut AppState, tx: &mut Tx| {
+                            if let Some(dir) = st.logs_dir() {
+                                tx.copy(dir.display().to_string());
+                                st.status_notice = Some("Copied logs directory path".into());
+                            }
+                        })
+                        .build(k)
+                        .key("btn-diagnostics-copy-logs-path"),
+                ),
+        );
+    }
 
     if s.diagnostics_show_logs {
         let mut logs = col()
@@ -2029,7 +2034,8 @@ fn settings_tab_content(s: &AppState, k: &Kit, tab: SettingsTab) -> El {
                     text(app_logs_status)
                         .key("settings-logs-status")
                         .font(k.ty.text_small)
-                        .color(k.c.text_muted),
+                        .color(k.c.text_muted)
+                        .wrap(),
                 );
 
             if disk_logs_enabled {
