@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -389,7 +390,7 @@ def _http_get(url: str, *, accept: str, token: str | None, timeout: float = 15.0
         except Exception:
             pass
         return int(err.code), body
-    except (urllib.error.URLError, TimeoutError, OSError) as err:
+    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as err:
         reason = getattr(err, "reason", err)
         raise GuardError(f"Network error querying {url}: {reason}") from err
 
@@ -568,7 +569,8 @@ def _stage_feed_files(stage_dir: Path, manifest_bytes: bytes) -> tuple[Path, Pat
     latest_path = stage_dir / "latest.json"
     sums_path = stage_dir / "SHA256SUMS.txt"
     latest_path.write_bytes(manifest_bytes)
-    sums_path.write_text(compute_sha256_line(latest_path, "latest.json"), encoding="utf-8")
+    # Always write Unix LF bytes so `SHA256SUMS.txt` is identical across Linux/macOS/Windows.
+    sums_path.write_bytes(compute_sha256_line(latest_path, "latest.json").encode("utf-8"))
     return latest_path, sums_path
 
 
@@ -686,40 +688,58 @@ def _ensure_versioned_release(
     print(f"Versioned release {tag} already exists with identical verified assets; resuming Phase 3.")
 
 
-def _fetch_live_feed_latest_bytes(
+def _inspect_live_feed_state(
     *,
     repo: str,
     feed_tag: str,
     api_base: str,
     token: str | None,
-) -> bytes | None:
-    """Returns the live `latest.json` bytes for `feed_tag`, or `None` if absent/unreadable."""
-    try:
-        status, body = _http_get(
-            f"{api_base.rstrip('/')}/repos/{repo}/releases/tags/{feed_tag}",
-            accept="application/vnd.github+json",
-            token=token,
-        )
-        if status != 200:
-            return None
-        meta = json.loads(body.decode("utf-8"))
-        assets = meta.get("assets") if isinstance(meta, dict) else None
-        if not isinstance(assets, list):
-            return None
-        latest_asset = next(
-            (a for a in assets if isinstance(a, dict) and a.get("name") == "latest.json"),
-            None,
-        )
-        if latest_asset is None or not isinstance(latest_asset.get("url"), str):
-            return None
-        asset_status, asset_body = _http_get(
-            latest_asset["url"],
-            accept="application/octet-stream",
-            token=token,
-        )
-        return asset_body if asset_status == 200 else None
-    except Exception:
-        return None
+    attempts: int = 3,
+    retry_delay: float = 0.0,
+) -> tuple[str, bytes | None, bool]:
+    """Inspects live rolling feed state after an upload failure.
+
+    Returns `(latest_state, latest_bytes, has_sums)` where `latest_state` is:
+      - `"present"` with exact `latest_bytes`
+      - `"missing"` when the feed release exists (HTTP 200) and has no `latest.json` asset
+      - `"unreadable"` when network/API errors prevented verifying live feed state
+    """
+    for attempt in range(1, max(1, attempts) + 1):
+        try:
+            status, body = _http_get(
+                f"{api_base.rstrip('/')}/repos/{repo}/releases/tags/{feed_tag}",
+                accept="application/vnd.github+json",
+                token=token,
+            )
+            if status == 200:
+                meta = json.loads(body.decode("utf-8"))
+                assets = meta.get("assets") if isinstance(meta, dict) else None
+                if isinstance(assets, list):
+                    has_sums = any(
+                        isinstance(a, dict) and a.get("name") == "SHA256SUMS.txt"
+                        for a in assets
+                    )
+                    latest_asset = next(
+                        (a for a in assets if isinstance(a, dict) and a.get("name") == "latest.json"),
+                        None,
+                    )
+                    if latest_asset is None:
+                        return ("missing", None, has_sums)
+                    if isinstance(latest_asset.get("url"), str):
+                        asset_status, asset_body = _http_get(
+                            latest_asset["url"],
+                            accept="application/octet-stream",
+                            token=token,
+                        )
+                        if asset_status == 200:
+                            return ("present", asset_body, has_sums)
+                        if asset_status == 404:
+                            return ("missing", None, has_sums)
+        except Exception:
+            pass
+        if attempt < attempts and retry_delay > 0:
+            time.sleep(retry_delay * attempt)
+    return ("unreadable", None, False)
 
 
 def _publish_single_feed(
@@ -827,23 +847,60 @@ def _publish_single_feed(
             if attempt < attempts and retry_delay > 0:
                 time.sleep(retry_delay * attempt)
 
-        # All upload attempts failed. Check the live feed BEFORE restoring so we NEVER roll back
-        # a `latest.json` that already updated (e.g., if `latest.json` succeeded and only
-        # `SHA256SUMS.txt` failed).
+        # All upload attempts failed. Inspect live feed state BEFORE restoring so we:
+        # - NEVER roll back a `latest.json` that already updated to `manifest_bytes`,
+        # - NEVER blindly roll back if live state is `"unreadable"` due to an ongoing outage,
+        # - Restore `prev_manifest_bytes` + `SHA256SUMS.txt` when `latest.json` was deleted or
+        #   corrupted, and repair `SHA256SUMS.txt` if `latest.json` stayed on `prev` without sums.
         if preflight.feed_exists and preflight.prev_manifest_bytes is not None:
-            live_latest = _fetch_live_feed_latest_bytes(
+            live_state, live_latest, has_sums = _inspect_live_feed_state(
                 repo=repo,
                 feed_tag=preflight.feed_tag,
                 api_base=api_base,
                 token=token,
+                attempts=attempts,
+                retry_delay=retry_delay,
             )
-            if live_latest == manifest_bytes:
+            if live_state == "unreadable":
+                print(
+                    f"Unable to inspect live {preflight.feed_tag} after upload failure; "
+                    "skipping restore to avoid unintended sequence rollback.",
+                    file=sys.stderr,
+                )
+            elif live_state == "present" and live_latest == manifest_bytes:
                 print(
                     f"Live {preflight.feed_tag}/latest.json already reflects the new release; "
                     "skipping rollback restore to avoid sequence regression.",
                     file=sys.stderr,
                 )
-            elif live_latest != preflight.prev_manifest_bytes:
+            elif live_state == "present" and live_latest == preflight.prev_manifest_bytes:
+                if not has_sums:
+                    _, backup_sums = _stage_feed_files(
+                        tmp_path / "restore-sums",
+                        preflight.prev_manifest_bytes,
+                    )
+                    for r_attempt in range(1, attempts + 1):
+                        if r_attempt > 1 and retry_delay > 0:
+                            time.sleep(retry_delay * r_attempt)
+                        proc = _run_gh(
+                            gh_bin,
+                            [
+                                "release",
+                                "upload",
+                                preflight.feed_tag,
+                                str(backup_sums),
+                                "--repo",
+                                repo,
+                                "--clobber",
+                            ],
+                        )
+                        if proc.returncode == 0:
+                            print(
+                                f"Restored previous {preflight.feed_tag}/SHA256SUMS.txt.",
+                                file=sys.stderr,
+                            )
+                            break
+            else:
                 backup_latest, backup_sums = _stage_feed_files(
                     tmp_path / "restore",
                     preflight.prev_manifest_bytes,

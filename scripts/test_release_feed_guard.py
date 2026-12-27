@@ -106,7 +106,7 @@ def make_release_bundle(
     for p in sorted(bundle.iterdir()):
         if p.is_file() and p.name != "SHA256SUMS.txt":
             lines.append(guard.compute_sha256_line(p))
-    (bundle / "SHA256SUMS.txt").write_text("".join(lines), encoding="utf-8")
+    (bundle / "SHA256SUMS.txt").write_bytes("".join(lines).encode("utf-8"))
     return bundle
 
 
@@ -440,6 +440,12 @@ class ReleaseFeedGuardTests(unittest.TestCase):
             gh_bin=self.srv.fake_gh_path,
             retry_delay=0.0,
         )
+
+        # Verify per-feed SHA256SUMS.txt always uses LF line endings (never CRLF on Windows).
+        for tag in ("update-feed", "update-feed-beta"):
+            sums_bytes = self.srv.releases[tag]["assets"]["SHA256SUMS.txt"]
+            self.assertNotIn(b"\r\n", sums_bytes)
+            self.assertTrue(sums_bytes.endswith(b"\n"))
 
         # Verify Authorization was sent to API host and stripped on cross-origin blob redirect.
         api_auth = [auth for path, auth in self.srv.seen_auth_headers if path.startswith("/repos/")]
