@@ -251,21 +251,23 @@ jobs:
               packaging/macos/ndappx.entitlements.plist \
               "$APPLE_SIGNING_IDENTITY"
 
-            if [ -n "$APPLE_NOTARY_APPLE_ID" ]; then
-              # Store credentials in keychain profile instead of passing password in argv.
-              printf '%s\n' "$APPLE_NOTARY_PASSWORD" | xcrun notarytool store-credentials "sciget-notary" \
-                --apple-id "$APPLE_NOTARY_APPLE_ID" \
-                --team-id "$APPLE_NOTARY_TEAM_ID" \
-                --keychain "$RUNNER_TEMP/sciget-signing.keychain-db"
-
-              ditto -c -k --keepParent dist/Sciget.app dist/Sciget-notary.zip
-              xcrun notarytool submit dist/Sciget-notary.zip \
-                --keychain-profile "sciget-notary" \
-                --keychain "$RUNNER_TEMP/sciget-signing.keychain-db" \
-                --wait
-              xcrun stapler staple dist/Sciget.app
-              rm -f dist/Sciget-notary.zip
+            if [ -z "$APPLE_NOTARY_APPLE_ID" ] || [ -z "$APPLE_NOTARY_TEAM_ID" ] || [ -z "$APPLE_NOTARY_PASSWORD" ]; then
+              echo "ERROR: signed macOS releases require APPLE_NOTARY_APPLE_ID, APPLE_NOTARY_TEAM_ID, and APPLE_NOTARY_PASSWORD so Gatekeeper passes during in-place self-updates." >&2
+              exit 1
             fi
+            # Store credentials in keychain profile instead of passing password in argv.
+            printf '%s\n' "$APPLE_NOTARY_PASSWORD" | xcrun notarytool store-credentials "sciget-notary" \
+              --apple-id "$APPLE_NOTARY_APPLE_ID" \
+              --team-id "$APPLE_NOTARY_TEAM_ID" \
+              --keychain "$RUNNER_TEMP/sciget-signing.keychain-db"
+
+            ditto -c -k --keepParent dist/Sciget.app dist/Sciget-notary.zip
+            xcrun notarytool submit dist/Sciget-notary.zip \
+              --keychain-profile "sciget-notary" \
+              --keychain "$RUNNER_TEMP/sciget-signing.keychain-db" \
+              --wait
+            xcrun stapler staple dist/Sciget.app
+            rm -f dist/Sciget-notary.zip
           elif [ -f dist/Sciget.app/Contents/Helpers/NeurodeskAppX ]; then
             # Ad-hoc sign with com.apple.security.hypervisor so Hypervisor.framework works on
             # Apple Silicon even on unsigned alpha/beta builds.
@@ -300,7 +302,6 @@ jobs:
         run: |
           set -euo pipefail
           CHANNEL="stable"
-          if [ "$IS_PRERELEASE" = "true" ]; then CHANNEL="beta"; fi
           EXPECTED_BANNER="sciget-app-v2 ${VERSION} (${CHANNEL})"
 
           # 1. Mount shipped DMG and verify binary boots (--version, RUNE_STAGE_WARM, Info.plist, helper).
@@ -502,7 +503,7 @@ jobs:
             if (-not (Test-Path $extractedNdappx)) { throw "Missing NeurodeskAppX.exe inside release ZIP" }
             if (-not (Test-Path $extractedIcon)) { throw "Missing sciget.ico inside release ZIP" }
 
-            $channel = if ($env:IS_PRERELEASE -eq "true") { "beta" } else { "stable" }
+            $channel = "stable"
             $expectedBanner = "sciget-app-v2 $ver ($channel)"
             $actualBanner = (& $extractedApp --version | Out-String).Trim()
             if ($LASTEXITCODE -ne 0) {
@@ -694,7 +695,6 @@ jobs:
         run: |
           set -euo pipefail
           CHANNEL="stable"
-          if [ "$IS_PRERELEASE" = "true" ]; then CHANNEL="beta"; fi
           EXPECTED_BANNER="sciget-app-v2 ${VERSION} (${CHANNEL})"
 
           # 1. Verify legacy flat .tar.zst release archive (backwards compatibility for alpha.1-alpha.5).

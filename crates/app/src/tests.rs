@@ -1547,7 +1547,7 @@ fn t2_apply_gate_blocks_active_session_and_live_supervisor_while_allowing_backgr
         version: "0.1.0-alpha.5".into(),
         channel: "stable".into(),
     };
-    assert!(s.update.sync_from_service(&ready_snap, None, None));
+    assert!(s.update.sync_from_service(&ready_snap, None, None, None));
     assert_eq!(
         s.update.in_place,
         UpdateInPlacePhase::Ready {
@@ -1595,14 +1595,14 @@ fn t2_apply_gate_blocks_active_session_and_live_supervisor_while_allowing_backgr
         version: "0.1.0-alpha.5".into(),
         channel: "stable".into(),
     };
-    assert!(staging_state.update.sync_from_service(&dl_snap, None, None));
+    assert!(staging_state.update.sync_from_service(&dl_snap, None, None, None));
     assert_eq!(
         staging_state.update.top_bar_badge_label().as_deref(),
         Some("Updating 50%")
     );
 
     // 3. Active session blocks Restart & Apply in UI, action handler, and QuitReason::Update hook.
-    assert!(staging_state.update.sync_from_service(&ready_snap, None, None));
+    assert!(staging_state.update.sync_from_service(&ready_snap, None, None, None));
     assert!(staging_state.update_apply_blocked());
     let mut active_rt = Runtime::new(
         staging_state.clone(),
@@ -1695,6 +1695,7 @@ fn t2_apply_gate_blocks_active_session_and_live_supervisor_while_allowing_backgr
         &err_snap,
         Some("previous swap rolled back".into()),
         None,
+        None,
     );
     assert_eq!(
         sup_state.update.in_place,
@@ -1705,5 +1706,330 @@ fn t2_apply_gate_blocks_active_session_and_live_supervisor_while_allowing_backgr
     assert_eq!(
         sup_state.update.apply_error.as_deref(),
         Some("previous swap rolled back")
+    );
+}
+
+#[test]
+fn t2_failed_launch_retires_idle_supervisor_so_apply_is_not_blocked() {
+    for mode in ["virtualization_denied", "pull_failed"] {
+        let (mut state, runner, rx, _guard) = setup_t4_state(mode);
+        state.launch_entry("neuroimaging");
+        let _ = pump_until(&mut state, &rx, Duration::from_secs(10), |st, _| {
+            matches!(st.session, Session::Failed { .. })
+        });
+        assert!(
+            matches!(state.session, Session::Failed { .. }),
+            "{mode}: session must enter Session::Failed"
+        );
+        assert!(
+            !runner.has_active_supervisor(),
+            "{mode}: failed launch must retire idle NeurodeskAppX supervisor"
+        );
+        assert!(
+            !state.update_apply_blocked(),
+            "{mode}: Restart & Apply must not remain blocked after launch failure"
+        );
+        state.dispatch(Event::DismissFailure);
+        assert_eq!(state.session, Session::Idle);
+        assert!(!runner.has_active_supervisor());
+        assert!(!state.update_apply_blocked());
+    }
+}
+
+#[test]
+fn t2_installing_update_blocks_session_launch_and_retry() {
+    use sciget_core::LaunchSpec;
+
+    use crate::state::UpdateInPlacePhase;
+
+    let mut s = AppState::default_for_scene();
+    s.settings.default_backend = BackendKind::Docker;
+    s.update.in_place = UpdateInPlacePhase::Installing {
+        version: "0.2.0".into(),
+    };
+    assert!(s.is_update_installing());
+
+    // State-layer refusal for catalog launch.
+    s.launch_entry("neuroimaging");
+    assert_eq!(
+        s.session,
+        Session::Idle,
+        "launch_entry must refuse starting a session while update is Installing"
+    );
+
+    // UI Launch button must also be disabled while Installing.
+    let mut rt = Runtime::new(s.clone(), view, (980.0, 680.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+    let launch_btn = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("launch-neuroimaging"))
+        .expect("launch-neuroimaging button exists");
+    assert!(
+        launch_btn.disabled,
+        "Launch button must be disabled while update is Installing"
+    );
+
+    // State-layer and UI refusal for RetryRequested from Session::Failed.
+    let mut failed_s = AppState::default_for_scene();
+    failed_s.session = Session::Failed {
+        spec: LaunchSpec {
+            app_id: "neuroimaging".into(),
+            app_title: "Neuroimaging".into(),
+            image: "vnmd/neurodesktop:latest".into(),
+            version: "latest".into(),
+            backend: BackendKind::BuiltinVm,
+            resources: sciget_core::Resources::default(),
+            storage_dir: String::new(),
+            shares: Vec::new(),
+            home: sciget_core::HomeMode::Persistent,
+            cvmfs: sciget_core::CvmfsMode::default(),
+            cvmfs_cache_limit_bytes: 0,
+            env: std::collections::BTreeMap::new(),
+        },
+        stage: sciget_core::SessionStage::Preflight,
+        error: sciget_core::SessionError {
+            code: "pull_failed".into(),
+            message: "network timeout".into(),
+            phase: None,
+            retryable: true,
+            gpu_related: true,
+        },
+    };
+    failed_s.update.in_place = UpdateInPlacePhase::Installing {
+        version: "0.2.0".into(),
+    };
+    let effects = failed_s.dispatch(Event::RetryRequested {
+        attempt: AttemptId(9),
+        force_software_gpu: false,
+    });
+    assert!(
+        effects.is_empty(),
+        "RetryRequested must be refused while update is Installing"
+    );
+    assert!(matches!(failed_s.session, Session::Failed { .. }));
+
+    let mut failed_rt = Runtime::new(failed_s, view, (980.0, 680.0), Env::new(false, 1.0));
+    failed_rt.frame(0.0);
+    for key in ["btn-retry-session", "btn-retry-software"] {
+        let btn = failed_rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("{key} button exists"));
+        assert!(btn.disabled, "{key} must be disabled while update is Installing");
+    }
+}
+
+#[test]
+fn t2_update_error_fallback_ticket_clearing_and_installed_relaunch() {
+    use rune_update::machine::{Target as UpdaterTarget, View as UpdaterView};
+    use rune_update::platform::{Platform as UpdaterPlatform, Report as UpdaterReport};
+    use rune_update::service::{Snapshot as UpdaterSnapshot, UpdaterService};
+    use sciget_adapters::InstallDeliveryMode;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::state::UpdateInPlacePhase;
+
+    struct RejectingPlatform {
+        fail_install: Arc<AtomicBool>,
+    }
+
+    impl UpdaterPlatform for RejectingPlatform {
+        fn version(&self) -> &str {
+            "0.1.0-alpha.5"
+        }
+        fn check(&self) -> Result<Option<UpdaterTarget>, String> {
+            Ok(Some(UpdaterTarget::Restart("0.2.0".into())))
+        }
+        fn stage(&self, _report: UpdaterReport<'_>) -> Result<(), String> {
+            Ok(())
+        }
+        fn install(&self) -> Result<(), String> {
+            if self.fail_install.load(Ordering::Acquire) {
+                Err("helper spawn denied by OS".into())
+            } else {
+                Ok(())
+            }
+        }
+        fn relaunches(&self) -> bool {
+            true
+        }
+    }
+
+    // 1. Indeterminate download progress renders "Updating…" (not "Updating 0%").
+    let mut s = AppState::default_for_scene();
+    s.overlay = Overlay::Settings(SettingsTab::Updates);
+    s.update.delivery_mode = InstallDeliveryMode::InPlaceManaged;
+    let dl_indeterminate = UpdaterSnapshot {
+        state: UpdaterView::Downloading("0.2.0".into()),
+        progress: None,
+        staging: Some("0.2.0".into()),
+        version: "0.1.0-alpha.5".into(),
+        channel: "stable".into(),
+    };
+    s.update
+        .sync_from_service(&dl_indeterminate, None, None, Some("0.2.0"));
+    assert_eq!(
+        s.update.top_bar_badge_label().as_deref(),
+        Some("Updating…"),
+        "zero/unknown total bytes must show indeterminate label"
+    );
+
+    // 2. Staging failure preserves verified version for "Open Release Page" fallback.
+    let stage_err = UpdaterSnapshot {
+        state: UpdaterView::Error("tar unpack failed".into()),
+        progress: None,
+        staging: None,
+        version: "0.1.0-alpha.5".into(),
+        channel: "stable".into(),
+    };
+    s.update
+        .sync_from_service(&stage_err, None, None, Some("0.2.0"));
+    assert_eq!(
+        s.update.fallback_release_version.as_deref(),
+        Some("0.2.0"),
+        "staging failure must preserve offered version for manual release page fallback"
+    );
+    let mut err_rt = Runtime::new(s.clone(), view, (980.0, 680.0), Env::new(false, 1.0));
+    err_rt.frame(0.0);
+    assert!(
+        err_rt.find("btn-settings-open-update-url").is_some(),
+        "Open Release Page fallback button must appear when in-place staging fails"
+    );
+
+    // 3. Rollback/apply error clears on UpToDate, retry, and when a different version stages.
+    s.update.apply_error = Some("rollback triggered".into());
+    s.update.apply_error_version = Some("0.2.0".into());
+    let newer_ready = UpdaterSnapshot {
+        state: UpdaterView::Ready("0.2.1".into()),
+        progress: None,
+        staging: None,
+        version: "0.1.0-alpha.5".into(),
+        channel: "stable".into(),
+    };
+    s.update
+        .sync_from_service(&newer_ready, None, None, Some("0.2.1"));
+    assert_eq!(
+        s.update.apply_error, None,
+        "staging a newer version must clear prior version's apply error"
+    );
+
+    s.update.apply_error = Some("rollback triggered".into());
+    s.update.apply_error_version = Some("0.2.1".into());
+    let up_to_date = UpdaterSnapshot {
+        state: UpdaterView::UpToDate,
+        progress: None,
+        staging: None,
+        version: "0.1.0-alpha.5".into(),
+        channel: "stable".into(),
+    };
+    s.update
+        .sync_from_service(&up_to_date, None, None, None);
+    assert_eq!(
+        s.update.apply_error, None,
+        "UpToDate must clear stale apply_error"
+    );
+
+    // 4. Installed state does not enter stuck Installing on Restart click.
+    s.update.in_place = UpdateInPlacePhase::Installed {
+        version: "0.2.0".into(),
+    };
+    s.trigger_update_apply();
+    assert_eq!(
+        s.update.in_place,
+        UpdateInPlacePhase::Installed {
+            version: "0.2.0".into()
+        },
+        "Installed state must handle relaunch directly instead of sticking on Installing"
+    );
+
+    // 5. Real UpdaterService install rejection surfaces through pending_install_ticket (never silent).
+    let cfg = rune_update::config::UpdaterConfig::new("Sciget", "0.1.0-alpha.5");
+    let fail_flag = Arc::new(AtomicBool::new(true));
+    let svc = UpdaterService::start(
+        &cfg,
+        Box::new(move || {
+            Some(Arc::new(RejectingPlatform {
+                fail_install: fail_flag,
+            }))
+        }),
+        None,
+        None,
+        Some(Arc::new(|_attempt, respond| {
+            respond(rune_update::service::QuitDecision::Approved);
+        })),
+        None,
+    );
+    let mut live_s = AppState::default_for_scene();
+    live_s.updater_service = Some(Rc::new(RefCell::new(svc)));
+    live_s.trigger_update_check();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut tx = Tx::default();
+    while std::time::Instant::now() < deadline {
+        live_s.poll_updater(&mut tx);
+        if matches!(live_s.update.in_place, UpdateInPlacePhase::Ready { .. }) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        live_s.update.in_place,
+        UpdateInPlacePhase::Ready {
+            version: "0.2.0".into()
+        }
+    );
+    live_s.trigger_update_apply_with_tx(&mut tx);
+    let deadline2 = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline2 {
+        live_s.poll_updater(&mut tx);
+        if live_s.update.apply_error.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        live_s
+            .update
+            .apply_error
+            .as_deref()
+            .is_some_and(|m| m.contains("helper spawn denied")),
+        "install failure must surface via ticket answer into update.apply_error, got: {:?}",
+        live_s.update.apply_error
+    );
+    assert_eq!(
+        live_s.update.in_place,
+        UpdateInPlacePhase::Ready {
+            version: "0.2.0".into()
+        },
+        "failed install must recover back to Ready rather than sticking in Installing"
+    );
+
+    // 6. Disabled UpdaterService manual check resolves immediately without sticking on Checking.
+    let disabled_svc = UpdaterService::start(&cfg, Box::new(|| None), None, None, None, None);
+    let mut dis_s = AppState::default_for_scene();
+    dis_s.updater_service = Some(Rc::new(RefCell::new(disabled_svc)));
+    let deadline3 = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline3 {
+        dis_s.poll_updater(&mut tx);
+        if dis_s
+            .updater_service
+            .as_ref()
+            .unwrap()
+            .borrow()
+            .snapshot()
+            .state
+            == UpdaterView::Disabled
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    dis_s.trigger_update_check();
+    assert!(
+        !dis_s.update.is_checking(),
+        "manual check on disabled UpdaterService must not stick on Checking"
     );
 }

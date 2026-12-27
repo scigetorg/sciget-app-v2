@@ -546,7 +546,9 @@ fn main_content(s: &AppState, k: &Kit) -> El {
                 .build(k)
                 .key("stopping-card")
         }
-        Session::Failed { spec, stage, error } => failed_view(k, &spec.app_title, *stage, error),
+        Session::Failed { spec, stage, error } => {
+            failed_view(k, &spec.app_title, *stage, error, s.is_update_installing())
+        }
     }
 }
 
@@ -587,6 +589,7 @@ fn catalog_view(s: &AppState, k: &Kit) -> El {
         );
     }
 
+    let update_installing = s.is_update_installing();
     for entry in entries {
         let id_fav = entry.id.clone();
         let id_launch = entry.id.clone();
@@ -602,6 +605,7 @@ fn catalog_view(s: &AppState, k: &Kit) -> El {
                     .child(
                         Button::new("Launch")
                             .variant(ButtonVariant::Contrast)
+                            .disabled(update_installing)
                             .on_press(move |st: &mut AppState, tx: &mut Tx| {
                                 st.launch_entry_with_tx(&id_launch, tx);
                             })
@@ -996,12 +1000,14 @@ fn failed_view(
     title: &str,
     stage: sciget_core::SessionStage,
     error: &sciget_core::SessionError,
+    update_installing: bool,
 ) -> El {
     let mut buttons = row().gap(space::S2);
     if error.retryable {
         buttons = buttons.child(
             Button::new("Retry")
                 .variant(ButtonVariant::Contrast)
+                .disabled(update_installing)
                 .on_press(|st: &mut AppState, tx: &mut Tx| {
                     let next = st.next_attempt;
                     st.next_attempt = next.next();
@@ -1021,6 +1027,7 @@ fn failed_view(
         buttons = buttons.child(
             Button::new("Try Software Rendering")
                 .variant(ButtonVariant::Neutral)
+                .disabled(update_installing)
                 .on_press(|st: &mut AppState, tx: &mut Tx| {
                     let next = st.next_attempt;
                     st.next_attempt = next.next();
@@ -1834,9 +1841,20 @@ fn settings_tab_content(s: &AppState, k: &Kit, tab: SettingsTab) -> El {
                     UpdateCheckPhase::Checking => {
                         Some("Refreshing signed release manifest in background…".to_owned())
                     }
-                    UpdateCheckPhase::Error(err) => Some(format!(
-                        "Latest check failed ({err}) — keeping previously verified update"
-                    )),
+                    UpdateCheckPhase::Error(err) => {
+                        if s.update.fallback_release_version.is_some()
+                            && !s.update.is_in_place_ready()
+                            && s.update.offer.is_none()
+                        {
+                            Some(format!(
+                                "Automatic update staging failed ({err}) — retry or install manually from GitHub Releases"
+                            ))
+                        } else {
+                            Some(format!(
+                                "Latest check failed ({err}) — keeping previously verified update"
+                            ))
+                        }
+                    }
                     _ => None,
                 }
             } else {
@@ -1899,12 +1917,20 @@ fn settings_tab_content(s: &AppState, k: &Kit, tab: SettingsTab) -> El {
                     UpdateInPlacePhase::Ready { version }
                     | UpdateInPlacePhase::Installed { version } => {
                         let rel_url = format!("{RELEASE_TAG_BASE_URL}v{version}");
+                        let cta_label = match &s.update.in_place {
+                            UpdateInPlacePhase::Installed { .. } => {
+                                format!("Restart to Finish v{version}")
+                            }
+                            _ => format!("Restart & Apply v{version}"),
+                        };
                         actions = actions
                             .child(
-                                Button::new(format!("Restart & Apply v{version}"))
+                                Button::new(cta_label)
                                     .variant(ButtonVariant::Contrast)
                                     .disabled(apply_blocked)
-                                    .on_press(|st: &mut AppState| st.trigger_update_apply())
+                                    .on_press(|st: &mut AppState, tx: &mut Tx| {
+                                        st.trigger_update_apply_with_tx(tx)
+                                    })
                                     .build(k)
                                     .key("btn-settings-apply-update"),
                             )
@@ -2082,7 +2108,7 @@ fn settings_tab_content(s: &AppState, k: &Kit, tab: SettingsTab) -> El {
             }
             if let Some(ref apply_err) = s.update.apply_error {
                 panel = panel.child(
-                    text(format!("Previous update attempt rolled back: {apply_err}"))
+                    text(format!("Update apply failed: {apply_err}"))
                         .font(k.ty.text_small)
                         .color(k.c.danger.fg),
                 );

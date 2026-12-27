@@ -85,18 +85,14 @@ pub fn configured_update_feed_url() -> String {
     DEFAULT_UPDATE_FEED_URL.to_owned()
 }
 
-/// Returns the build-channel label (`"beta"` for SemVer prereleases, `"stable"` otherwise)
-/// matching `rune-update`'s channel-qualified `--version` banner contract.
+/// Returns the constant build-channel label (`"stable"`) matching Sciget's single-feed release
+/// channel and `rune-update`'s channel-qualified `--version` banner & install-receipt contract.
 ///
-/// Note: During the M4 single-feed prerelease bridge, the signed manifest feed still uses
-/// [`UPDATE_CHANNEL`] (`"stable"`) so existing `0.1.0-alpha.*` clients continue receiving updates
-/// seamlessly until separate `stable` / `beta` feeds are cut over together.
-pub fn build_channel_label(version: &str) -> &'static str {
-    if version.contains('-') {
-        "beta"
-    } else {
-        "stable"
-    }
+/// Using one constant channel across prerelease (`0.1.0-alpha.N`) and stable (`0.2.0`) versions
+/// guarantees managed Linux (`--install-linux`) and Windows/macOS installations can upgrade
+/// seamlessly from prerelease builds to stable releases without channel-mismatch rejections.
+pub fn build_channel_label(_version: &str) -> &'static str {
+    UPDATE_CHANNEL
 }
 
 /// Formats the canonical `rune-update`-compatible version banner:
@@ -1148,7 +1144,7 @@ mod tests {
     fn version_banner_and_linux_install_kind_match_contracts() {
         assert_eq!(
             format_version_banner("0.1.0-alpha.3"),
-            "sciget-app-v2 0.1.0-alpha.3 (beta)"
+            "sciget-app-v2 0.1.0-alpha.3 (stable)"
         );
         assert_eq!(format_version_banner("1.2.0"), "sciget-app-v2 1.2.0 (stable)");
         assert_eq!(

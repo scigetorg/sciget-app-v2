@@ -48,10 +48,11 @@ pub use updater::{
 pub use updater_service::{
     APP_BUNDLE_ID, InstallDeliveryMode, LINUX_BUNDLED_NDAPPX_REL, MACOS_VERSION_KEY,
     ManualFallbackPlatform, ManualUpdateOffer, PinnedFeed, ScigetUpdateHooks, SharedManualOffer,
-    UreqUpdateTransport, WINDOWS_NSIS_PRESERVE_FILES, build_apply_host_config,
-    build_platform_backend, build_updater_config, build_windows_product_spec,
-    carry_windows_nsis_files, detect_install_delivery_mode, is_allowed_external_release_url,
-    is_pinned_release_asset_url, open_persistent_update_store, seed_update_store_sequence,
+    SharedVerifiedVersion, UreqUpdateTransport, WINDOWS_NSIS_PRESERVE_FILES,
+    build_apply_host_config, build_platform_backend, build_updater_config,
+    build_windows_product_spec, carry_windows_nsis_files, detect_install_delivery_mode,
+    is_allowed_external_release_url, is_pinned_release_asset_url, open_persistent_update_store,
+    seed_update_store_sequence,
 };
 #[cfg(target_os = "linux")]
 pub use updater_service::{build_linux_update_config, detect_linux_delivery_mode};

@@ -12,7 +12,6 @@ use std::time::Duration;
 use rune_update::apply::ApplyHostConfig;
 use rune_update::config::UpdaterConfig;
 use rune_update::engine::UpdateEngine;
-#[cfg(windows)]
 use rune_update::feed::ChannelSwitch;
 use rune_update::feed::{
     CheckCtx, Feed, FeedCandidate, FeedOutcome, StaticJsonFeed, VersionPolicy, allowed_update_url,
@@ -80,6 +79,10 @@ pub struct ManualUpdateOffer {
 
 /// Shared handle populated by [`ManualFallbackPlatform`] when a verified manual offer is found.
 pub type SharedManualOffer = Arc<Mutex<Option<ManualUpdateOffer>>>;
+
+/// Shared handle recording the latest Ed25519-verified offered version from [`Platform::check`]
+/// so the UI can always offer a pinned `"Open Release Page"` fallback if in-place staging fails.
+pub type SharedVerifiedVersion = Arc<Mutex<Option<String>>>;
 
 /// Single-HTTP-stack `rune_update::transport::Transport` backed by `ureq`.
 ///
@@ -1100,9 +1103,141 @@ fn open_url_system(url: &str) -> Result<(), String> {
     }
 }
 
+/// Decorator around any in-place [`Platform`] backend that:
+/// 1. Records the latest Ed25519-verified candidate version returned by [`Platform::check`] into
+///    [`SharedVerifiedVersion`], and
+/// 2. Supplies a pinned GitHub Release page fallback URL when the inner platform returns `None`
+///    from [`Platform::fallback_download_url`], so repeatable non-security staging failures
+///    degrade cleanly to a manual download link instead of a dead-end error.
+struct FallbackAwarePlatform {
+    inner: Arc<dyn Platform>,
+    verified_version: SharedVerifiedVersion,
+}
+
+impl FallbackAwarePlatform {
+    fn new(inner: Arc<dyn Platform>, verified_version: SharedVerifiedVersion) -> Self {
+        Self {
+            inner,
+            verified_version,
+        }
+    }
+
+    fn pinned_release_fallback_url(&self) -> Option<String> {
+        let ver = self.verified_version.lock().ok().and_then(|g| g.clone())?;
+        semver::Version::parse(&ver)
+            .ok()
+            .map(|_| format!("{RELEASE_TAG_BASE_URL}v{ver}"))
+    }
+}
+
+impl Platform for FallbackAwarePlatform {
+    fn version(&self) -> &str {
+        self.inner.version()
+    }
+    fn check(&self) -> Result<Option<Target>, String> {
+        let res = self.inner.check()?;
+        if let Ok(mut slot) = self.verified_version.lock() {
+            match &res {
+                Some(Target::Restart(v))
+                | Some(Target::Installed(v))
+                | Some(Target::External { version: v, .. }) => {
+                    *slot = Some(v.clone());
+                }
+                None => {
+                    *slot = None;
+                }
+            }
+        }
+        Ok(res)
+    }
+    fn stage(&self, report: Report<'_>) -> Result<(), String> {
+        self.inner.stage(report)
+    }
+    fn install(&self) -> Result<(), String> {
+        self.inner.install()
+    }
+    fn relaunches(&self) -> bool {
+        self.inner.relaunches()
+    }
+    fn supports_install_on_quit(&self) -> bool {
+        self.inner.supports_install_on_quit()
+    }
+    fn installs_on_quit(&self) -> bool {
+        self.inner.installs_on_quit()
+    }
+    fn install_on_quit(&self) {
+        self.inner.install_on_quit();
+    }
+    fn auto_install(&self) -> bool {
+        self.inner.auto_install()
+    }
+    fn external(&self) -> bool {
+        self.inner.external()
+    }
+    fn external_install(&self, url: &str) -> Result<(), String> {
+        self.inner.external_install(url)
+    }
+    fn external_install_system(&self, url: &str) -> Result<(), String> {
+        self.inner.external_install_system(url)
+    }
+    fn fallback_download_url(&self) -> Option<String> {
+        self.inner
+            .fallback_download_url()
+            .filter(|u| !u.trim().is_empty())
+            .or_else(|| self.pinned_release_fallback_url())
+    }
+    fn has_staged(&self) -> bool {
+        self.inner.has_staged()
+    }
+    fn take_last_error(&self) -> Option<String> {
+        self.inner.take_last_error()
+    }
+    fn peek_last_apply_failure(&self) -> Option<rune_update::platform::LastApplyFailure> {
+        self.inner.peek_last_apply_failure()
+    }
+    fn clear_last_apply_failure(&self) {
+        self.inner.clear_last_apply_failure();
+    }
+    fn take_last_apply_failure(&self) -> Option<rune_update::platform::LastApplyFailure> {
+        self.inner.take_last_apply_failure()
+    }
+    fn pending_version_digest(&self) -> Option<(String, Option<String>)> {
+        self.inner.pending_version_digest()
+    }
+    fn staged_digest(&self) -> Option<String> {
+        self.inner.staged_digest()
+    }
+    fn is_install_intact(&self) -> bool {
+        self.inner.is_install_intact()
+    }
+    fn stage_allows_external_fallback(&self) -> bool {
+        self.inner.stage_allows_external_fallback()
+    }
+    fn cancel_in_flight(&self) {
+        self.inner.cancel_in_flight();
+    }
+    fn resolve_feed_channel(
+        &self,
+        channel: &str,
+        switch: ChannelSwitch,
+        feed: Option<&Arc<dyn Feed>>,
+    ) -> Option<Result<Arc<dyn Feed>, String>> {
+        self.inner.resolve_feed_channel(channel, switch, feed)
+    }
+    fn set_feed_channel(
+        &self,
+        channel: &str,
+        switch: ChannelSwitch,
+        feed: Option<Arc<dyn Feed>>,
+    ) -> Result<(), String> {
+        self.inner.set_feed_channel(channel, switch, feed)
+    }
+}
+
 /// Builds the active `rune-update` [`Platform`] backend for `exe` alongside its classified
 /// [`InstallDeliveryMode`], always wiring our pinned [`PinnedFeed`], [`UreqUpdateTransport`],
 /// durable [`UpdateStore`], and redacted [`UpdateHooks`].
+#[allow(clippy::too_many_arguments)]
 pub fn build_platform_backend(
     exe: &Path,
     config: UpdaterConfig,
@@ -1111,6 +1246,7 @@ pub fn build_platform_backend(
     store: Arc<dyn UpdateStore>,
     hooks: Arc<dyn UpdateHooks>,
     manual_offer: SharedManualOffer,
+    verified_version: SharedVerifiedVersion,
 ) -> (InstallDeliveryMode, Arc<dyn Platform>) {
     let mode = detect_install_delivery_mode(exe, &config.current_version);
     if mode != InstallDeliveryMode::InPlaceManaged {
@@ -1144,7 +1280,13 @@ pub fn build_platform_backend(
             engine,
             Arc::clone(&hooks),
         ) {
-            return (InstallDeliveryMode::InPlaceManaged, Arc::new(mac_platform));
+            return (
+                InstallDeliveryMode::InPlaceManaged,
+                Arc::new(FallbackAwarePlatform::new(
+                    Arc::new(mac_platform),
+                    verified_version,
+                )),
+            );
         }
         let fallback_engine = Arc::new(UpdateEngine::new(config, feed, transport, store));
         (
@@ -1178,9 +1320,12 @@ pub fn build_platform_backend(
         ) {
             return (
                 InstallDeliveryMode::InPlaceManaged,
-                Arc::new(WindowsPreservingPlatform {
-                    inner: win_platform,
-                }),
+                Arc::new(FallbackAwarePlatform::new(
+                    Arc::new(WindowsPreservingPlatform {
+                        inner: win_platform,
+                    }),
+                    verified_version,
+                )),
             );
         }
         let fallback_engine = Arc::new(UpdateEngine::new(config, feed, transport, store));
@@ -1211,7 +1356,10 @@ pub fn build_platform_backend(
         {
             return (
                 InstallDeliveryMode::InPlaceManaged,
-                Arc::new(linux_platform),
+                Arc::new(FallbackAwarePlatform::new(
+                    Arc::new(linux_platform),
+                    verified_version,
+                )),
             );
         }
         let fallback_engine = Arc::new(UpdateEngine::new(config, feed, transport, store));
@@ -1229,6 +1377,7 @@ pub fn build_platform_backend(
 
     #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
     {
+        let _ = verified_version;
         let engine = Arc::new(UpdateEngine::new(config, feed, transport, store));
         (
             InstallDeliveryMode::ManualDownload {
@@ -1632,7 +1781,7 @@ mod tests {
         assert_eq!(cfg.app_name, "Sciget");
         assert_eq!(cfg.app_slug, "sciget-app-v2");
         assert_eq!(cfg.bundle_id, "org.sciget.desktop");
-        assert_eq!(cfg.build_channel, BuildChannel::Beta);
+        assert_eq!(cfg.build_channel, BuildChannel::Stable);
         assert_eq!(cfg.feed_channel, "stable");
         assert_eq!(cfg.trust.signature_mode, SignatureMode::Required);
         assert!(cfg.trust.enforce_monotonic_sequence);
@@ -1759,7 +1908,7 @@ mod tests {
             &managed_root,
             &InstallReceipt {
                 schema: INSTALL_SCHEMA,
-                channel: "beta".into(),
+                channel: UPDATE_CHANNEL.into(),
                 installed_at: 1,
                 xdg_registered: false,
                 installed_icons: Vec::new(),
@@ -1767,12 +1916,40 @@ mod tests {
         )
         .unwrap();
 
-        let linux_cfg = build_linux_update_config("0.1.0-alpha.6");
+        let alpha_cfg = build_linux_update_config("0.1.0-alpha.6");
+        let stable_cfg = build_linux_update_config("0.2.0");
         assert_eq!(
-            detect_linux_delivery_mode(&managed_bin, &linux_cfg),
+            detect_linux_delivery_mode(&managed_bin, &alpha_cfg),
             InstallDeliveryMode::InPlaceManaged,
-            "managed bin/sciget-app-v2 + install.json must enable in-place self-update"
+            "managed bin/sciget-app-v2 + install.json must enable in-place self-update on alpha"
         );
+        assert_eq!(
+            detect_linux_delivery_mode(&managed_bin, &stable_cfg),
+            InstallDeliveryMode::InPlaceManaged,
+            "managed install.json created on alpha must remain managed after upgrading to stable"
+        );
+        assert_eq!(
+            alpha_cfg.updater.build_channel,
+            stable_cfg.updater.build_channel,
+            "alpha and stable must share one constant build channel so banner checks pass across prerelease -> stable"
+        );
+        assert_eq!(
+            crate::updater::format_version_banner("0.2.0"),
+            format!(
+                "{UPDATE_APP_ID} 0.2.0 ({})",
+                alpha_cfg.updater.build_channel.as_str()
+            ),
+            "stable staged binary banner must match running alpha build channel"
+        );
+        assert_eq!(
+            crate::updater::format_version_banner("0.1.0-alpha.6"),
+            format!(
+                "{UPDATE_APP_ID} 0.1.0-alpha.6 ({})",
+                stable_cfg.updater.build_channel.as_str()
+            ),
+            "prerelease banner must match stable build channel"
+        );
+        let linux_cfg = alpha_cfg;
 
         // Unmanaged tarball extract (no install.json) falls back to ManualDownload.
         let unmanaged_bin = base.join("tarball/sciget-app-v2");

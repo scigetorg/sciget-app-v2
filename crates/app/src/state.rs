@@ -2,22 +2,27 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
+use std::process::{Command, Stdio};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rune::prefs::Prefs;
 use rune::{AppHandle, ColorScheme, QuitCleanup, QuitReason, TextEdit, Tx};
 use rune_update::machine::View as UpdaterView;
 use rune_update::policy::{StartInputs, decide as decide_updater_policy, opt_in_active};
-use rune_update::service::{QuitDecision, QuitRequester, Snapshot as UpdaterSnapshot, UpdaterService};
+use rune_update::service::{
+    Answer as UpdaterAnswer, QuitDecision, QuitRequester, Snapshot as UpdaterSnapshot,
+    Ticket as UpdaterTicket, UpdaterService,
+};
 use sciget_adapters::{
     BUNDLED_DOMAINS_JSON, BuiltinVmDiagnostics, CatalogSource, CatalogStore, InstallDeliveryMode,
     ManualUpdateOffer, PersistedUpdateSequence, PinnedFeed, RotatingLogWriter, ScigetUpdateHooks,
-    SharedManualOffer, TelemetryEvent, UPDATE_CHANNEL, UreqUpdateTransport, build_platform_backend,
-    build_telemetry_event, build_updater_config, configured_update_feed_url,
-    configured_update_pubkeys, default_logs_dir, default_ndappx_cache_dir,
-    import_legacy_electron_settings, load_bundled_catalog, open_persistent_update_store,
-    private_update_download_dir, resolve_ndappx_executable,
+    SharedManualOffer, SharedVerifiedVersion, TelemetryEvent, UPDATE_CHANNEL, UreqUpdateTransport,
+    build_platform_backend, build_telemetry_event, build_updater_config,
+    configured_update_feed_url, configured_update_pubkeys, default_logs_dir,
+    default_ndappx_cache_dir, import_legacy_electron_settings, load_bundled_catalog,
+    open_persistent_update_store, private_update_download_dir, resolve_ndappx_executable,
 };
 pub use sciget_adapters::redact_secrets;
 use sciget_core::catalog::is_valid_tag;
@@ -126,6 +131,8 @@ pub struct UpdateState {
     pub offer: Option<VerifiedUpdateOffer>,
     pub download: UpdateDownloadPhase,
     pub apply_error: Option<String>,
+    pub apply_error_version: Option<String>,
+    pub last_seen_version: Option<String>,
     pub fallback_release_version: Option<String>,
 }
 
@@ -140,6 +147,8 @@ impl Default for UpdateState {
             offer: None,
             download: UpdateDownloadPhase::Idle,
             apply_error: None,
+            apply_error_version: None,
+            last_seen_version: None,
             fallback_release_version: None,
         }
     }
@@ -171,13 +180,12 @@ impl UpdateState {
                 total_bytes,
                 ..
             } => {
-                let pct = if *total_bytes > 0 {
-                    ((*downloaded_bytes as f64 / *total_bytes as f64) * 100.0)
-                        .clamp(0.0, 100.0)
-                        .round() as u32
-                } else {
-                    0
-                };
+                if *total_bytes == 0 {
+                    return Some("Updating…".into());
+                }
+                let pct = ((*downloaded_bytes as f64 / *total_bytes as f64) * 100.0)
+                    .clamp(0.0, 100.0)
+                    .round() as u32;
                 return Some(format!("Updating {pct}%"));
             }
             UpdateInPlacePhase::Ready { version } | UpdateInPlacePhase::Installed { version } => {
@@ -194,13 +202,12 @@ impl UpdateState {
                 total_bytes,
                 ..
             } => {
-                let pct = if *total_bytes > 0 {
-                    ((*downloaded_bytes as f64 / *total_bytes as f64) * 100.0)
-                        .clamp(0.0, 100.0)
-                        .round() as u32
-                } else {
-                    0
-                };
+                if *total_bytes == 0 {
+                    return Some("Updating…".into());
+                }
+                let pct = ((*downloaded_bytes as f64 / *total_bytes as f64) * 100.0)
+                    .clamp(0.0, 100.0)
+                    .round() as u32;
                 Some(format!("Updating {pct}%"))
             }
             UpdateDownloadPhase::Downloaded { version, .. } => {
@@ -224,9 +231,20 @@ impl UpdateState {
         snapshot: &UpdaterSnapshot,
         apply_error: Option<String>,
         manual_offer: Option<&ManualUpdateOffer>,
+        verified_version: Option<&str>,
     ) -> bool {
         let before = self.clone();
+        if let Some(ver) = verified_version.filter(|v| !v.trim().is_empty()) {
+            self.last_seen_version = Some(ver.to_owned());
+        }
         if let Some(err) = apply_error {
+            self.apply_error_version = match &self.in_place {
+                UpdateInPlacePhase::Ready { version }
+                | UpdateInPlacePhase::Installing { version }
+                | UpdateInPlacePhase::Installed { version }
+                | UpdateInPlacePhase::Downloading { version, .. } => Some(version.clone()),
+                UpdateInPlacePhase::Idle => self.last_seen_version.clone(),
+            };
             self.apply_error = Some(err);
         }
 
@@ -234,7 +252,16 @@ impl UpdateState {
             UpdaterView::Starting | UpdaterView::Idle => {}
             UpdaterView::Disabled => {
                 self.in_place = UpdateInPlacePhase::Idle;
-                self.check = UpdateCheckPhase::Idle;
+                if matches!(self.check, UpdateCheckPhase::Checking) {
+                    self.check = UpdateCheckPhase::UpToDate {
+                        detail: format!(
+                            "v{} (in-place updates are disabled for this build)",
+                            snapshot.version
+                        ),
+                    };
+                } else {
+                    self.check = UpdateCheckPhase::Idle;
+                }
             }
             UpdaterView::Checking => {
                 self.check = UpdateCheckPhase::Checking;
@@ -242,6 +269,9 @@ impl UpdateState {
             UpdaterView::UpToDate => {
                 self.in_place = UpdateInPlacePhase::Idle;
                 self.fallback_release_version = None;
+                self.last_seen_version = None;
+                self.apply_error = None;
+                self.apply_error_version = None;
                 self.apply_up_to_date(format!("You are up to date (v{})", snapshot.version));
             }
             UpdaterView::Downloading(version) => {
@@ -249,6 +279,16 @@ impl UpdateState {
                     Some(p) => (p.step.as_str().to_owned(), p.downloaded, p.total),
                     None => ("downloading".to_owned(), 0, 0),
                 };
+                self.last_seen_version = Some(version.clone());
+                self.fallback_release_version = None;
+                if self
+                    .apply_error_version
+                    .as_deref()
+                    .is_some_and(|failed_ver| failed_ver != version)
+                {
+                    self.apply_error = None;
+                    self.apply_error_version = None;
+                }
                 self.check = UpdateCheckPhase::Idle;
                 self.in_place = UpdateInPlacePhase::Downloading {
                     version: version.clone(),
@@ -258,25 +298,40 @@ impl UpdateState {
                 };
             }
             UpdaterView::Ready(version) => {
+                self.last_seen_version = Some(version.clone());
                 self.check = UpdateCheckPhase::Idle;
                 self.fallback_release_version = None;
+                if self
+                    .apply_error_version
+                    .as_deref()
+                    .is_some_and(|failed_ver| failed_ver != version)
+                {
+                    self.apply_error = None;
+                    self.apply_error_version = None;
+                }
                 self.in_place = UpdateInPlacePhase::Ready {
                     version: version.clone(),
                 };
             }
             UpdaterView::Installing(version) => {
+                self.last_seen_version = Some(version.clone());
                 self.check = UpdateCheckPhase::Idle;
                 self.in_place = UpdateInPlacePhase::Installing {
                     version: version.clone(),
                 };
             }
             UpdaterView::Installed(version) => {
+                self.last_seen_version = Some(version.clone());
                 self.check = UpdateCheckPhase::Idle;
+                self.fallback_release_version = None;
+                self.apply_error = None;
+                self.apply_error_version = None;
                 self.in_place = UpdateInPlacePhase::Installed {
                     version: version.clone(),
                 };
             }
             UpdaterView::DownloadRequired(version) => {
+                self.last_seen_version = Some(version.clone());
                 self.in_place = UpdateInPlacePhase::Idle;
                 if let Some(m) = manual_offer.filter(|o| o.version == *version) {
                     self.fallback_release_version = None;
@@ -295,7 +350,16 @@ impl UpdateState {
             UpdaterView::Error(message) => {
                 // Never clobber an already-verified manual offer or staged in-place update.
                 if !self.is_in_place_ready() {
+                    if let UpdateInPlacePhase::Downloading { ref version, .. } = self.in_place {
+                        self.last_seen_version = Some(version.clone());
+                    }
                     self.in_place = UpdateInPlacePhase::Idle;
+                    if self.offer.is_none() && self.fallback_release_version.is_none() {
+                        self.fallback_release_version = self
+                            .last_seen_version
+                            .clone()
+                            .or_else(|| snapshot.staging.clone());
+                    }
                 }
                 self.check = UpdateCheckPhase::Error(message.clone());
             }
@@ -445,6 +509,10 @@ pub struct AppState {
     pub update_download_req_id: u64,
     pub updater_service: Option<Rc<RefCell<UpdaterService>>>,
     pub manual_update_offer: SharedManualOffer,
+    pub verified_update_version: SharedVerifiedVersion,
+    pub pending_install_ticket: Option<UpdaterTicket>,
+    pub pending_check_ticket: Option<UpdaterTicket>,
+    pub session_active_flag: Arc<AtomicBool>,
     pub log_writer: Option<RotatingLogWriter>,
     pub last_failure_snapshot: Option<String>,
     pub runner: Option<Arc<EffectRunner>>,
@@ -504,6 +572,10 @@ impl AppState {
             update_download_req_id: 0,
             updater_service: None,
             manual_update_offer: Arc::new(Mutex::new(None)),
+            verified_update_version: Arc::new(Mutex::new(None)),
+            pending_install_ticket: None,
+            pending_check_ticket: None,
+            session_active_flag: Arc::new(AtomicBool::new(false)),
             log_writer: None,
             last_failure_snapshot: None,
             runner: None,
@@ -702,9 +774,18 @@ impl AppState {
             Arc::new(UreqUpdateTransport::new());
 
         let runner_for_handoff = self.runner.clone();
+        let session_active_for_handoff = Arc::clone(&self.session_active_flag);
         let hooks: Arc<dyn rune_update::hooks::UpdateHooks> = Arc::new(ScigetUpdateHooks::new(
             self.log_writer.clone(),
             Some(Arc::new(move |_kind| {
+                // Defense-in-depth gate re-check before tearing down any lingering sidecar:
+                // never drop a supervisor owned by an active session.
+                if session_active_for_handoff.load(Ordering::Acquire) {
+                    log::warn!(
+                        "updater: refusing sidecar teardown in on_before_handoff while session is active"
+                    );
+                    return;
+                }
                 // Cleanly tear down any lingering NeurodeskAppX / container sidecar before
                 // spawning `--apply-update` so Windows install directory handles are released.
                 if let Some(ref runner) = runner_for_handoff {
@@ -731,6 +812,7 @@ impl AppState {
 
         let mode_handle = handle.clone();
         let manual_offer = Arc::clone(&self.manual_update_offer);
+        let verified_version = Arc::clone(&self.verified_update_version);
         let cfg_for_platform = updater_cfg.clone();
         let store_for_platform: Arc<dyn rune_update::store::UpdateStore> = store.clone();
         let hooks_for_platform = Arc::clone(&hooks);
@@ -744,6 +826,7 @@ impl AppState {
                 store_for_platform,
                 hooks_for_platform,
                 manual_offer,
+                verified_version,
             );
             mode_handle.update(move |state, _| {
                 state.update.delivery_mode = mode;
@@ -762,21 +845,38 @@ impl AppState {
         self.updater_service = Some(Rc::new(RefCell::new(service)));
     }
 
-    /// Drains `UpdaterService` messages on the UI thread, updates UI state, and exits cleanly when
-    /// a relaunch handoff has spawned `--apply-update`.
+    /// Drains `UpdaterService` messages on the UI thread, surfaces install/check ticket answers,
+    /// updates UI state, and exits cleanly when a relaunch handoff has spawned `--apply-update`.
     pub fn poll_updater(&mut self, tx: &mut Tx) -> bool {
         let Some(svc_rc) = self.updater_service.clone() else {
             return false;
         };
-        let (snapshot, apply_error, handoff_quit) = {
+        let install_ticket = self.pending_install_ticket;
+        let check_ticket = self.pending_check_ticket;
+        let (snapshot, mut apply_error, handoff_quit, install_answer, check_answer) = {
             let mut svc = svc_rc.borrow_mut();
             let _ = svc.poll();
+            let install_ans = install_ticket.and_then(|t| svc.take_answer(t));
+            let check_ans = check_ticket.and_then(|t| svc.take_answer(t));
             (
                 svc.snapshot().clone(),
                 svc.take_apply_error(),
                 svc.take_handoff_quit(),
+                install_ans,
+                check_ans,
             )
         };
+        if let Some(ans) = install_answer {
+            self.pending_install_ticket = None;
+            if let UpdaterAnswer::Installed(Err(err)) = ans
+                && apply_error.is_none()
+            {
+                apply_error = Some(err);
+            }
+        }
+        if check_answer.is_some() {
+            self.pending_check_ticket = None;
+        }
         if let Some(ref err) = apply_error {
             self.push_log(format!("Update apply failed: {err}"));
         }
@@ -785,10 +885,24 @@ impl AppState {
             .lock()
             .ok()
             .and_then(|g| g.clone());
-        let changed =
-            self.update
-                .sync_from_service(&snapshot, apply_error, manual_offer.as_ref());
+        let verified_ver = self
+            .verified_update_version
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        let changed = self.update.sync_from_service(
+            &snapshot,
+            apply_error,
+            manual_offer.as_ref(),
+            verified_ver.as_deref(),
+        );
         if handoff_quit {
+            if self.session.is_active() {
+                self.push_log(
+                    "Refusing update handoff quit while an active session is running".to_owned(),
+                );
+                return changed;
+            }
             self.push_log(format!(
                 "Handed off to update supervisor for {}; exiting to apply update",
                 snapshot.version
@@ -819,6 +933,13 @@ impl AppState {
             .is_some_and(|runner| runner.has_active_supervisor())
     }
 
+    /// Returns `true` while an in-place Restart & Apply handoff is in flight.
+    /// Session launches and retries are blocked while this is true so a newly started session
+    /// can never race with teardown or `tx.quit()`.
+    pub fn is_update_installing(&self) -> bool {
+        matches!(self.update.in_place, UpdateInPlacePhase::Installing { .. })
+    }
+
     /// Strict apply gate: background downloading/staging is allowed during active sessions, but
     /// restarting to apply an update is blocked whenever a session is active OR a live
     /// `NeurodeskAppX` supervisor process exists (which locks the Windows install directory).
@@ -835,12 +956,40 @@ impl AppState {
     }
 
     pub fn trigger_update_check(&mut self) {
-        if self.update.is_checking() {
+        if self.update.is_checking() || self.is_update_installing() {
             return;
         }
-        if let Some(ref svc_rc) = self.updater_service {
+        self.update.apply_error = None;
+        self.update.apply_error_version = None;
+        if let Some(svc_rc) = self.updater_service.clone() {
             self.update.check = UpdateCheckPhase::Checking;
-            let _ = svc_rc.borrow_mut().check();
+            let (ticket, immediate_answer, snapshot) = {
+                let mut svc = svc_rc.borrow_mut();
+                let ticket = svc.check();
+                let ans = svc.take_answer(ticket);
+                (ticket, ans, svc.snapshot().clone())
+            };
+            if immediate_answer.is_some() {
+                self.pending_check_ticket = None;
+                let manual_offer = self
+                    .manual_update_offer
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone());
+                let verified_ver = self
+                    .verified_update_version
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone());
+                self.update.sync_from_service(
+                    &snapshot,
+                    None,
+                    manual_offer.as_ref(),
+                    verified_ver.as_deref(),
+                );
+            } else {
+                self.pending_check_ticket = Some(ticket);
+            }
         } else {
             self.update.check = UpdateCheckPhase::UpToDate {
                 detail: format!(
@@ -851,9 +1000,16 @@ impl AppState {
         }
     }
 
-    /// Triggers transactional in-place Restart & Apply for a staged update, strictly blocked when
-    /// a session or `NeurodeskAppX` supervisor is active.
+    #[cfg(test)]
     pub fn trigger_update_apply(&mut self) {
+        let mut tx = Tx::default();
+        self.trigger_update_apply_with_tx(&mut tx);
+    }
+
+    /// Triggers transactional in-place Restart & Apply for a staged update (or a clean gated
+    /// relaunch when the updated build is already installed on disk), strictly blocked whenever
+    /// a session or `NeurodeskAppX` supervisor is active.
+    pub fn trigger_update_apply_with_tx(&mut self, tx: &mut Tx) {
         if self.update_apply_blocked() {
             self.status_notice = Some(
                 "Stop the active session and wait for the backend to exit before applying the update."
@@ -861,21 +1017,85 @@ impl AppState {
             );
             return;
         }
-        let version = match &self.update.in_place {
-            UpdateInPlacePhase::Ready { version } | UpdateInPlacePhase::Installed { version } => {
-                version.clone()
+        self.update.apply_error = None;
+        self.update.apply_error_version = None;
+
+        match self.update.in_place.clone() {
+            UpdateInPlacePhase::Installed { version } => {
+                self.push_log(format!(
+                    "Restarting Sciget to finish already-installed update v{version}"
+                ));
+                if self.app_handle.is_none() {
+                    self.status_notice = Some(format!(
+                        "Restart requested to finish installed update v{version}"
+                    ));
+                    return;
+                }
+                match relaunch_installed_executable() {
+                    Ok(()) => {
+                        self.jupyter_host.close();
+                        self.glass_host.close();
+                        if let Some(writer) = self.log_writer.take() {
+                            writer.shutdown();
+                        }
+                        tx.quit();
+                    }
+                    Err(err) => {
+                        self.push_log(format!("Update relaunch failed: {err}"));
+                        self.update.apply_error = Some(err);
+                        self.update.apply_error_version = Some(version);
+                    }
+                }
             }
-            _ => return,
-        };
-        if let Some(svc_rc) = self.updater_service.clone() {
-            self.push_log(format!(
-                "Starting transactional restart & apply for v{version}"
-            ));
-            self.update.in_place = UpdateInPlacePhase::Installing { version };
-            let _ = svc_rc.borrow_mut().install();
-        } else {
-            self.update.in_place = UpdateInPlacePhase::Installing { version };
-            self.status_notice = Some("Restart & Apply requested".into());
+            UpdateInPlacePhase::Ready { version } => {
+                if let Some(svc_rc) = self.updater_service.clone() {
+                    self.push_log(format!(
+                        "Starting transactional restart & apply for v{version}"
+                    ));
+                    self.update.in_place = UpdateInPlacePhase::Installing {
+                        version: version.clone(),
+                    };
+                    let (ticket, immediate_answer, mut apply_error, snapshot) = {
+                        let mut svc = svc_rc.borrow_mut();
+                        let ticket = svc.install();
+                        let ans = svc.take_answer(ticket);
+                        (ticket, ans, svc.take_apply_error(), svc.snapshot().clone())
+                    };
+                    if let Some(ans) = immediate_answer {
+                        self.pending_install_ticket = None;
+                        if let UpdaterAnswer::Installed(Err(err)) = ans
+                            && apply_error.is_none()
+                        {
+                            apply_error = Some(err);
+                        }
+                    } else {
+                        self.pending_install_ticket = Some(ticket);
+                    }
+                    if let Some(ref err) = apply_error {
+                        self.push_log(format!("Update apply failed: {err}"));
+                    }
+                    let manual_offer = self
+                        .manual_update_offer
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.clone());
+                    let verified_ver = self
+                        .verified_update_version
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.clone());
+                    self.update.sync_from_service(
+                        &snapshot,
+                        apply_error,
+                        manual_offer.as_ref(),
+                        verified_ver.as_deref(),
+                    );
+                } else {
+                    self.update.in_place = UpdateInPlacePhase::Installing { version };
+                    self.status_notice = Some("Restart & Apply requested".into());
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1071,6 +1291,13 @@ impl AppState {
     }
 
     pub fn launch_entry_with_tx(&mut self, id: &str, tx: &mut Tx) {
+        if self.is_update_installing() {
+            self.status_notice = Some(
+                "An update is currently being applied — wait for restart before starting a session."
+                    .into(),
+            );
+            return;
+        }
         let Some(entry) = self.catalog.get(id).cloned() else {
             return;
         };
@@ -1110,13 +1337,26 @@ impl AppState {
     }
 
     pub fn dispatch_with_tx(&mut self, event: Event, tx: &mut Tx) -> Vec<Effect> {
+        if self.is_update_installing()
+            && matches!(event, Event::Launch { .. } | Event::RetryRequested { .. })
+        {
+            self.status_notice = Some(
+                "An update is currently being applied — wait for restart before starting a session."
+                    .into(),
+            );
+            return Vec::new();
+        }
         let was_failed = matches!(self.session, Session::Failed { .. });
+        let is_dismiss_failure = matches!(event, Event::DismissFailure);
         let effects = step(&mut self.session, event);
+        self.session_active_flag
+            .store(self.session.is_active(), Ordering::Release);
         self.tray_host.sync_session(&self.session);
         // Only write a failure snapshot when the reducer actually transitions into `Session::Failed`
         // (ignoring stale/stopping errors and capturing terminal shutdown timeouts), and offload
         // disk I/O onto the bounded background log writer thread so the UI never blocks.
-        if !was_failed
+        let entered_failed = !was_failed && matches!(self.session, Session::Failed { .. });
+        if entered_failed
             && let Session::Failed { spec, error, .. } = &self.session
             && let Some(ref writer) = self.log_writer
         {
@@ -1141,6 +1381,22 @@ impl AppState {
                 diag.log_file_path,
                 on_written,
             );
+        }
+        // When a launch fails or is dismissed, cleanly retire any idle NeurodeskAppX supervisor
+        // so it does not linger and keep Restart & Apply blocked until app exit.
+        if (entered_failed || is_dismiss_failure)
+            && !self.session.is_active()
+            && let Some(runner) = self.runner.clone()
+            && runner.has_active_supervisor()
+        {
+            if let Some(handle) = self.app_handle.clone() {
+                let _ = rune::task::spawn("sciget-idle-supervisor-cleanup", move || {
+                    runner.force_drop_supervisor();
+                    handle.update(|_, _| {});
+                });
+            } else {
+                runner.force_drop_supervisor();
+            }
         }
         self.execute_effects(&effects, tx);
         effects
@@ -1823,3 +2079,40 @@ pub const SCENES: &[SceneEntry] = &[
         s.scene_window = SceneWindow::JupyterWindow;
     }),
 ];
+
+/// Relaunches the currently installed executable detached so a build that is already updated
+/// on disk (`UpdaterView::Installed`) starts cleanly as the current process exits.
+fn relaunch_installed_executable() -> Result<(), String> {
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("could not locate current executable: {e}"))?;
+
+    #[cfg(target_os = "macos")]
+    if let Ok(canon) = exe.canonicalize()
+        && let Some(bundle) = rune_update::macos::bundle_root_from_exe(&canon)
+    {
+        Command::new("/usr/bin/open")
+            .arg("-n")
+            .arg(&bundle)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("could not relaunch {}: {e}", bundle.display()))?;
+        return Ok(());
+    }
+
+    let mut cmd = Command::new(&exe);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+    }
+    cmd.spawn()
+        .map_err(|e| format!("could not relaunch {}: {e}", exe.display()))?;
+    Ok(())
+}

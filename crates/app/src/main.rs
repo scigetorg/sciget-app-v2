@@ -121,7 +121,8 @@ fn main() {
         .init();
 
     // Intercept `--apply-update` (and Linux `--install-linux` / `--uninstall-linux`) early with
-    // compiled-in config so environment variables cannot steer the out-of-process apply helper.
+    // Sciget's compiled-in host config defaults so `v1 -> v2` handoffs work without relying on
+    // process environment variables.
     rune_update::apply::run_if_asked_with(build_apply_host_config(env!("CARGO_PKG_VERSION")));
 
     // Match argv[1] == "--version" cleanly before single_instance/GPU init so `rune-update`
