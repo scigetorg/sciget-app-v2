@@ -1857,6 +1857,8 @@ impl AppState {
         }
         let was_failed = matches!(self.session, Session::Failed { .. });
         let is_dismiss_failure = matches!(event, Event::DismissFailure);
+        let starting_new_attempt =
+            matches!(event, Event::Launch { .. } | Event::RetryRequested { .. });
         let failed_attempt_id = match &event {
             Event::Failed { attempt, .. } | Event::BackendExitedUnexpectedly { attempt, .. } => {
                 attempt.0
@@ -1874,7 +1876,7 @@ impl AppState {
         let entered_failed = !was_failed && matches!(self.session, Session::Failed { .. });
         if entered_failed && failed_attempt_id != 0 {
             self.last_failed_attempt = failed_attempt_id;
-        } else if is_dismiss_failure {
+        } else if is_dismiss_failure || starting_new_attempt {
             self.last_failed_attempt = 0;
         }
         let is_shutdown_timeout = matches!(

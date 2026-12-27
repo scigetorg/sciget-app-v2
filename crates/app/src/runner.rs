@@ -135,10 +135,12 @@ impl EffectRunner {
         }
     }
 
-    /// Retires an idle `NeurodeskAppX` supervisor after a launch failure ONLY if no newer launch
-    /// attempt has started since `expected_attempt`, without touching any container session.
+    /// Retires an idle `NeurodeskAppX` supervisor after a launch failure or dismissed failure
+    /// ONLY if no different launch attempt is currently active, without touching any container
+    /// session.
     pub fn force_drop_idle_vm_supervisor(&self, expected_attempt: u64) {
-        if expected_attempt != 0 && self.active_attempt.load(Ordering::Acquire) != expected_attempt {
+        let active = self.active_attempt.load(Ordering::Acquire);
+        if active != 0 && active != expected_attempt {
             return;
         }
         self.vm.force_drop_supervisor();

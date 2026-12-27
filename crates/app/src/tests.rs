@@ -2165,6 +2165,66 @@ fn t2_failed_launch_retires_idle_supervisor_so_apply_is_not_blocked() {
 }
 
 #[test]
+fn t2_dismiss_after_prior_failure_retry_and_shutdown_timeout_unblocks_apply() {
+    let (mut state, runner, rx, _guard) = setup_t4_state("shutdown_504_always");
+
+    // 1. Attempt 1 starts and fails (simulating an earlier failed launch setting `last_failed_attempt`).
+    state.launch_entry("neuroimaging");
+    let first_attempt = state.session.attempt().expect("attempt 1 started");
+    state.dispatch(Event::Failed {
+        attempt: first_attempt,
+        error: sciget_core::SessionError {
+            code: "pull_failed".into(),
+            message: "transient network error".into(),
+            phase: None,
+            retryable: true,
+            gpu_related: false,
+        },
+    });
+    assert!(matches!(state.session, Session::Failed { .. }));
+
+    // 2. User clicks Retry -> Attempt 2 boots to Running with a live NeurodeskAppX supervisor.
+    let retry_attempt = state.next_attempt;
+    state.next_attempt = retry_attempt.next();
+    state.dispatch(Event::RetryRequested {
+        attempt: retry_attempt,
+        force_software_gpu: false,
+    });
+    let _ = pump_until(&mut state, &rx, Duration::from_secs(10), |st, _| {
+        matches!(st.session, Session::Running { .. })
+    });
+    assert!(matches!(state.session, Session::Running { .. }));
+    assert!(runner.has_active_supervisor());
+
+    // 3. User stops the session; every `/v1/shutdown` returns HTTP 504 until `shutdown_timeout`.
+    state.dispatch(Event::StopRequested(StopReason::UserStop));
+    let _ = pump_until(&mut state, &rx, Duration::from_secs(10), |st, _| {
+        matches!(st.session, Session::Failed { .. })
+    });
+    assert!(
+        matches!(
+            &state.session,
+            Session::Failed { error, .. } if error.code == "shutdown_timeout"
+        ),
+        "expected Failed(shutdown_timeout), got: {:?}",
+        state.session
+    );
+
+    // 4. User clicks Dismiss -> session returns to Idle, idle supervisor is cleanly retired,
+    // and Restart & Apply is NOT left stuck blocked.
+    state.dispatch(Event::DismissFailure);
+    assert_eq!(state.session, Session::Idle);
+    assert!(
+        !runner.has_active_supervisor(),
+        "dismissing shutdown_timeout after an earlier failure + retry must retire the idle supervisor"
+    );
+    assert!(
+        !state.update_apply_blocked(),
+        "Restart & Apply must be unblocked once shutdown_timeout is dismissed"
+    );
+}
+
+#[test]
 fn t2_installing_update_blocks_session_launch_and_retry() {
     use sciget_core::LaunchSpec;
 

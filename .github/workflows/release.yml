@@ -717,7 +717,17 @@ jobs:
             --check-help "NeurodeskAppX=Usage of NeurodeskAppX" \
             --check-warm-banner
 
-          # 2. Verify rune-update unpacked .tar.zst archive & --install-linux / --uninstall-linux lifecycle.
+          # 2. Round-trip unpack & verify rune-update unpacked .tar.zst archive with `rune-update`'s
+          #    own extractor, then test the --install-linux / --uninstall-linux lifecycle.
+          cargo run -p xtask -- verify-archive \
+            --archive "out/Sciget-${TARGET_KEY}-unpacked.tar.zst" \
+            --binary "bin/sciget-app-v2" \
+            --expected-version "$VERSION" \
+            --channel "$CHANNEL" \
+            --require-file "share/sciget/NeurodeskAppX" \
+            --check-help "share/sciget/NeurodeskAppX=Usage of NeurodeskAppX" \
+            --check-warm-banner
+
           UNPACKED_SMOKE_DIR="$RUNNER_TEMP/sciget-linux-unpacked-smoke"
           INSTALL_PREFIX_DIR="$RUNNER_TEMP/sciget-linux-managed-prefix"
           rm -rf "$UNPACKED_SMOKE_DIR" "$INSTALL_PREFIX_DIR"
