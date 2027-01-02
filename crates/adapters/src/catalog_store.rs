@@ -95,12 +95,8 @@ impl CatalogStore {
         app_version: &Version,
         fallback: &Catalog,
     ) -> Result<LoadedCatalog, CatalogStoreError> {
-        validate_fetch_url(&self.remote_url)?;
-        let config = ureq::Agent::config_builder()
-            .max_redirects(5)
-            .timeout_global(Some(Duration::from_secs(10)))
-            .build();
-        let agent = ureq::Agent::new_with_config(config);
+        let is_loopback_http = validate_fetch_url(&self.remote_url)?;
+        let agent = fetch_agent(is_loopback_http);
         let mut resp = agent
             .get(&self.remote_url)
             .call()
@@ -128,14 +124,25 @@ impl CatalogStore {
     }
 }
 
-fn validate_fetch_url(raw: &str) -> Result<(), CatalogStoreError> {
+/// Builds the agent for small metadata downloads. Unless the request itself is loopback HTTP,
+/// every hop of a redirect chain must use HTTPS.
+pub(crate) fn fetch_agent(is_loopback_http: bool) -> ureq::Agent {
+    let config = ureq::Agent::config_builder()
+        .https_only(!is_loopback_http)
+        .max_redirects(5)
+        .timeout_global(Some(Duration::from_secs(10)))
+        .build();
+    ureq::Agent::new_with_config(config)
+}
+
+/// Returns whether an accepted URL is loopback HTTP rather than HTTPS.
+fn validate_fetch_url(raw: &str) -> Result<bool, CatalogStoreError> {
     let u = Url::parse(raw).map_err(|_| CatalogStoreError::InvalidUrl(raw.to_owned()))?;
-    let ok = u.scheme() == "https"
-        || (u.scheme() == "http" && matches!(u.host_str(), Some("127.0.0.1" | "localhost")));
-    if !ok {
-        return Err(CatalogStoreError::InvalidUrl(raw.to_owned()));
+    match u.scheme() {
+        "https" => Ok(false),
+        "http" if matches!(u.host_str(), Some("127.0.0.1" | "localhost")) => Ok(true),
+        _ => Err(CatalogStoreError::InvalidUrl(raw.to_owned())),
     }
-    Ok(())
 }
 
 /// Writes bytes to a sibling temporary file and atomically renames into place.
@@ -157,6 +164,19 @@ mod tests {
 
     use super::*;
     use crate::BUNDLED_DOMAINS_JSON;
+
+    #[test]
+    fn plain_http_is_limited_to_loopback_requests() {
+        assert!(!validate_fetch_url(DEFAULT_CATALOG_URL).unwrap());
+        assert!(validate_fetch_url("http://127.0.0.1:8080/domains.json").unwrap());
+        assert!(validate_fetch_url("http://example.org/domains.json").is_err());
+
+        // The agent used for HTTPS requests refuses plain HTTP before connecting.
+        assert!(matches!(
+            fetch_agent(false).get("http://127.0.0.1:9/").call(),
+            Err(ureq::Error::RequireHttpsOnly(_))
+        ));
+    }
 
     #[test]
     fn fetches_validates_and_atomically_caches_catalog() {

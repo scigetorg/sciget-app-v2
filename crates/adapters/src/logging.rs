@@ -125,56 +125,49 @@ pub fn redact_secrets(input: &str) -> String {
 }
 
 fn redact_bearer_and_query_tokens(input: &str) -> String {
+    // ASCII lowercasing keeps byte offsets, so a single copy serves the whole scan.
+    let lower = input.to_ascii_lowercase();
+    let find_token = |from: usize| lower[from..].find("token=").map(|i| from + i);
     let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while !rest.is_empty() {
-        let lower = rest.to_ascii_lowercase();
-        let next_tok = lower.find("token=");
-        let next_bearer = find_bearer_prefix(&lower);
-        match (next_tok, next_bearer) {
-            (Some(ti), Some((bi, b_ws_end))) if bi < ti => {
-                out.push_str(&rest[..bi]);
-                out.push_str("Bearer [REDACTED]");
-                let after = &rest[b_ws_end..];
-                let end = after
-                    .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | '}'))
-                    .unwrap_or(after.len());
-                rest = &after[end..];
-            }
-            (Some(ti), _) => {
-                out.push_str(&rest[..ti]);
-                out.push_str("token=[REDACTED]");
-                let after = &rest[ti + 6..];
-                let end = after
-                    .find(|c: char| {
-                        c.is_whitespace() || matches!(c, '&' | '#' | '"' | '\'' | ',' | ';' | '}')
-                    })
-                    .unwrap_or(after.len());
-                rest = &after[end..];
-            }
-            (None, Some((bi, b_ws_end))) => {
-                out.push_str(&rest[..bi]);
-                out.push_str("Bearer [REDACTED]");
-                let after = &rest[b_ws_end..];
-                let end = after
-                    .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | '}'))
-                    .unwrap_or(after.len());
-                rest = &after[end..];
-            }
-            (None, None) => {
-                out.push_str(rest);
-                break;
-            }
+    let mut pos = 0;
+    let mut next_token = find_token(0);
+    let mut next_bearer = find_bearer_prefix(&lower, 0);
+    loop {
+        // Search again only for matches the scan has moved past, so no text is searched twice.
+        if next_token.is_some_and(|start| start < pos) {
+            next_token = find_token(pos);
         }
+        if next_bearer.is_some_and(|(start, _)| start < pos) {
+            next_bearer = find_bearer_prefix(&lower, pos);
+        }
+        let (start, value_start, replacement, in_query) = match (next_token, next_bearer) {
+            (token, Some((start, value_start))) if token.is_none_or(|t| start < t) => {
+                (start, value_start, "Bearer [REDACTED]", false)
+            }
+            (Some(start), _) => (start, start + "token=".len(), "token=[REDACTED]", true),
+            (None, _) => {
+                out.push_str(&input[pos..]);
+                return out;
+            }
+        };
+        out.push_str(&input[pos..start]);
+        out.push_str(replacement);
+        let value = &input[value_start..];
+        let value_len = value
+            .find(|c: char| {
+                c.is_whitespace()
+                    || matches!(c, '"' | '\'' | ',' | ';' | '}')
+                    || (in_query && matches!(c, '&' | '#'))
+            })
+            .unwrap_or(value.len());
+        pos = value_start + value_len;
     }
-    out
 }
 
-/// Finds `bearer` followed by one or more ASCII whitespace characters (spaces or tabs) and
-/// returns `(start_of_bearer, index_after_whitespace)`.
-fn find_bearer_prefix(lower: &str) -> Option<(usize, usize)> {
+/// Finds `bearer` followed by one or more ASCII whitespace characters (spaces or tabs) at or after
+/// `offset` and returns `(start_of_bearer, index_after_whitespace)`.
+fn find_bearer_prefix(lower: &str, mut offset: usize) -> Option<(usize, usize)> {
     let bytes = lower.as_bytes();
-    let mut offset = 0;
     while let Some(rel) = lower[offset..].find("bearer") {
         let idx = offset + rel;
         let after_word = idx + 6;
@@ -204,16 +197,16 @@ fn redact_json_secret_fields(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut i = 0;
+    // End of the string most recently scanned. Quotes before it are escaped and share that end.
+    let mut string_end = Some(0);
 
     while i < bytes.len() {
-        if bytes[i] == b'"'
-            && let Some(key_end) = find_json_string_end(bytes, i + 1)
-        {
-            let key = &input[i + 1..key_end];
-            let key_lower = key.to_ascii_lowercase();
-            if SECRET_JSON_KEYS
-                .iter()
-                .any(|k| key_lower == *k || key_lower.ends_with(&format!("_{k}")))
+        if bytes[i] == b'"' {
+            if string_end.is_some_and(|end| end <= i) {
+                string_end = find_json_string_end(bytes, i + 1);
+            }
+            if let Some(key_end) = string_end
+                && is_secret_json_key(&bytes[i + 1..key_end])
             {
                 let mut j = key_end + 1;
                 while j < bytes.len() && bytes[j].is_ascii_whitespace() {
@@ -246,6 +239,16 @@ fn redact_json_secret_fields(input: &str) -> String {
     }
 
     out
+}
+
+/// Matches a secret key name, either exactly or as a `_`-separated suffix.
+fn is_secret_json_key(key: &[u8]) -> bool {
+    SECRET_JSON_KEYS.iter().any(|name| {
+        key.len().checked_sub(name.len()).is_some_and(|prefix| {
+            key[prefix..].eq_ignore_ascii_case(name.as_bytes())
+                && (prefix == 0 || key[prefix - 1] == b'_')
+        })
+    })
 }
 
 fn find_json_string_end(bytes: &[u8], mut i: usize) -> Option<usize> {
@@ -725,6 +728,32 @@ fn now_unix_millis() -> u128 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redaction_handles_overlapping_and_non_ascii_input() {
+        assert_eq!(
+            redact_secrets("é BEARER abc ü Token=x&a=1 bearer token=y, İ token=z"),
+            "é Bearer [REDACTED] ü token=[REDACTED]&a=1 Bearer [REDACTED], İ token=[REDACTED]"
+        );
+        assert_eq!(
+            redact_secrets(r#"{"msg":"say \"hi\"","Auth_Secret":"s","tokens":"n"}"#),
+            r#"{"msg":"say \"hi\"","Auth_Secret":"[REDACTED]","tokens":"n"}"#
+        );
+    }
+
+    #[test]
+    fn redaction_time_grows_linearly_with_input() {
+        // Each input would need billions of steps if every match rescanned the remainder.
+        let repeats = 100_000;
+        let started = std::time::Instant::now();
+        let tokens = redact_secrets(&"token=a ".repeat(repeats));
+        assert_eq!(tokens.matches("token=[REDACTED]").count(), repeats);
+        let bearers = redact_secrets(&"bearer a ".repeat(repeats));
+        assert_eq!(bearers.matches("Bearer [REDACTED]").count(), repeats);
+        let escaped_quotes = format!("\"{}", "\\\"".repeat(repeats));
+        assert_eq!(redact_secrets(&escaped_quotes), escaped_quotes);
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
+    }
 
     #[test]
     fn redact_secrets_scrubs_bearer_query_json_and_hex_tokens() {

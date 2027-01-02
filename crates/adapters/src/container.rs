@@ -2,12 +2,14 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, BufReader, Read};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use sciget_core::container::{ContainerEngine, ContainerLaunchPlan, build_run_args};
+use sciget_core::container::{
+    ContainerEngine, ContainerLaunchPlan, JUPYTER_TOKEN_ENV, build_run_args,
+};
 use sciget_core::{Availability, BackendKind, BlockCode, JupyterEndpoint, SecretToken};
 use thiserror::Error;
 
@@ -25,6 +27,10 @@ pub enum ContainerError {
     StopFailed { container: String, message: String },
 }
 
+/// Longest time an engine may take to answer `info` before it is reported as not reachable.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+const PROBE_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
 /// Probes whether Docker or Podman is installed and its daemon is reachable.
 pub fn probe_container_engine(kind: BackendKind) -> Availability {
     let bin = match kind {
@@ -37,16 +43,54 @@ pub fn probe_container_engine(kind: BackendKind) -> Availability {
             };
         }
     };
-    match Command::new(bin).arg("info").output() {
-        Ok(out) if out.status.success() => Availability::Ready,
-        Ok(_) => Availability::Blocked {
+    let mut command = Command::new(bin);
+    command.arg("info");
+    probe_engine_command(bin, command, PROBE_TIMEOUT)
+}
+
+fn probe_engine_command(bin: &str, command: Command, timeout: Duration) -> Availability {
+    match status_within(command, timeout) {
+        Ok(Some(status)) if status.success() => Availability::Ready,
+        Ok(Some(_)) => Availability::Blocked {
             code: BlockCode::DaemonNotRunning,
             hint: format!("{bin} is installed but its daemon is not reachable"),
+        },
+        Ok(None) => Availability::Blocked {
+            code: BlockCode::DaemonNotRunning,
+            hint: format!(
+                "{bin} is installed but did not respond within {} seconds",
+                timeout.as_secs()
+            ),
         },
         Err(_) => Availability::Blocked {
             code: BlockCode::EngineMissing,
             hint: format!("Install {bin} or switch to Built-in VM"),
         },
+    }
+}
+
+/// Runs `command` with its output discarded. Returns `None` if it outlives `timeout`, in which
+/// case it is killed.
+fn status_within(mut command: Command, timeout: Duration) -> std::io::Result<Option<ExitStatus>> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let started = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        if started.elapsed() >= timeout {
+            let _ = child.kill();
+            // Reap in the background: a process stuck in the kernel may not exit right away.
+            thread::spawn(move || {
+                let _ = child.wait();
+            });
+            return Ok(None);
+        }
+        thread::sleep(PROBE_POLL_INTERVAL);
     }
 }
 
@@ -188,14 +232,23 @@ fn run_pull(
     ))
 }
 
+/// Builds the engine's `run` command. The Jupyter token travels in the process environment, which
+/// the bare `-e JUPYTER_TOKEN` argument forwards into the container.
+fn run_command(plan: &ContainerLaunchPlan) -> Command {
+    let cmd_spec = build_run_args(plan);
+    let mut command = Command::new(&cmd_spec.program);
+    command
+        .args(&cmd_spec.args)
+        .env(JUPYTER_TOKEN_ENV, &plan.jupyter_token);
+    command
+}
+
 /// Starts a container using `sciget-core`'s shell-free argv builder and returns its container ID.
 pub fn start_container(plan: &ContainerLaunchPlan) -> Result<String, ContainerError> {
-    let cmd_spec = build_run_args(plan);
-    let out = Command::new(&cmd_spec.program)
-        .args(&cmd_spec.args)
+    let out = run_command(plan)
         .output()
         .map_err(|e| ContainerError::Exec {
-            engine: cmd_spec.program.clone(),
+            engine: plan.engine.executable().into(),
             message: e.to_string(),
         })?;
     if !out.status.success() {
@@ -295,7 +348,78 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
 
+    use sciget_core::settings::CvmfsMode;
+
     use super::*;
+
+    #[test]
+    fn run_command_supplies_the_token_through_the_environment() {
+        let plan = ContainerLaunchPlan {
+            engine: ContainerEngine::Docker,
+            session_id: "sess-1".into(),
+            container_name: "neurodesktop-1000".into(),
+            image: "docker.io/vnmd/neurodesktop:2026-09-23".into(),
+            version: "2026-09-23".into(),
+            host_port: 18888,
+            home_volume: "neurodesk-home".into(),
+            storage_host_path: "/home/user/storage".into(),
+            storage_mount_name: "neurodesktop-storage".into(),
+            extra_data_host_path: None,
+            cvmfs_mode: CvmfsMode::Stream,
+            shared_host: false,
+            user_key: "1000".into(),
+            host_uid: None,
+            host_gid: None,
+            jupyter_token: "session-token-value".into(),
+            extra_env: BTreeMap::new(),
+        };
+        let command = run_command(&plan);
+        let args: Vec<_> = command.get_args().filter_map(|a| a.to_str()).collect();
+        assert!(args.windows(2).any(|w| w == ["-e", "JUPYTER_TOKEN"]));
+        assert!(!args.iter().any(|a| a.contains("session-token-value")));
+        let token = command
+            .get_envs()
+            .find(|(key, _)| *key == "JUPYTER_TOKEN")
+            .and_then(|(_, value)| value);
+        assert_eq!(token, Some("session-token-value".as_ref()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn engine_probe_maps_exit_status_and_is_bounded() {
+        let probe = |script: &str, timeout| {
+            probe_engine_command("docker", pull_script(script), timeout)
+        };
+        let blocked_as_not_running = |availability: &Availability| {
+            matches!(
+                availability,
+                Availability::Blocked {
+                    code: BlockCode::DaemonNotRunning,
+                    ..
+                }
+            )
+        };
+        let long = Duration::from_secs(30);
+        assert!(matches!(probe("exit 0", long), Availability::Ready));
+        assert!(blocked_as_not_running(&probe("exit 1", long)));
+
+        let started = Instant::now();
+        let stalled = probe("exec sleep 30", Duration::from_millis(200));
+        assert!(blocked_as_not_running(&stalled));
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn engine_probe_reports_a_missing_executable() {
+        let missing = "sciget-test-engine-that-does-not-exist";
+        assert!(matches!(
+            probe_engine_command(missing, Command::new(missing), Duration::from_secs(5)),
+            Availability::Blocked {
+                code: BlockCode::EngineMissing,
+                ..
+            }
+        ));
+    }
 
     #[cfg(unix)]
     fn pull_script(script: &str) -> Command {

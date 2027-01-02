@@ -43,6 +43,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 1
+          persist-credentials: false
       - name: Validate release version, workspace match, monotonic sequence, and channel plan
         id: meta
         env:
@@ -105,6 +106,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - name: Verify zstd availability
         run: |
           if ! command -v zstd >/dev/null 2>&1; then
@@ -118,7 +121,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: release-${{ matrix.target_key }}
-          cache-on-failure: true
+          cache-on-failure: false
       - name: Build release binary (with compile-time Ed25519 trust keys)
         env:
           SCIGET_UPDATE_PUBKEY: ${{ vars.SCIGET_UPDATE_PUBKEY }}
@@ -147,7 +150,7 @@ jobs:
           cd _ndappx_src
           go run ./internal/core/cmd/build-guestinit -arch arm64
           build_date="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          ldflags="-X github.com/tinyrange/crumblecracker/internal/version.Release=${NDAPPX_VERSION} -X github.com/tinyrange/crumblecracker/internal/version.Commit=${NDAPPX_REF} -X github.com/tinyrange/crumblecracker/internal/version.Dirty=false -X github.com/tinyrange/crumblecracker/internal/version.BuildDate=${build_date}"
+          ldflags="-s -w -X github.com/tinyrange/crumblecracker/internal/version.Release=${NDAPPX_VERSION} -X github.com/tinyrange/crumblecracker/internal/version.Commit=${NDAPPX_REF} -X github.com/tinyrange/crumblecracker/internal/version.Dirty=false -X github.com/tinyrange/crumblecracker/internal/version.BuildDate=${build_date}"
           CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build \
             -buildvcs=false \
             -trimpath \
@@ -290,7 +293,9 @@ jobs:
           fi
 
           # Suppress macOS AppleDouble (`._*`) entries so tarballs preserve the bundle seal.
-          COPYFILE_DISABLE=1 tar --no-xattrs --zstd -cf "out/Sciget-${TARGET_KEY}.tar.zst" -C dist Sciget.app
+          # Pipe through zstd so the level applies whichever tar implementation is installed.
+          COPYFILE_DISABLE=1 tar --no-xattrs -cf - -C dist Sciget.app \
+            | zstd -q -T0 -15 -o "out/Sciget-${TARGET_KEY}.tar.zst"
       - name: Smoke-test packaged macOS DMG & .tar.zst update archive
         env:
           VERSION: ${{ needs.resolve-metadata.outputs.version }}
@@ -365,6 +370,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - name: Install pinned Rust toolchain
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
@@ -373,7 +380,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: release-windows-x86_64
-          cache-on-failure: true
+          cache-on-failure: false
       - name: Build release binary (with compile-time Ed25519 trust keys)
         env:
           SCIGET_UPDATE_PUBKEY: ${{ vars.SCIGET_UPDATE_PUBKEY }}
@@ -403,7 +410,7 @@ jobs:
           cd _ndappx_src
           env -u GOOS -u GOARCH go run ./internal/core/cmd/build-guestinit -arch amd64
           build_date="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          ldflags="-X github.com/tinyrange/crumblecracker/internal/version.Release=${NDAPPX_VERSION} -X github.com/tinyrange/crumblecracker/internal/version.Commit=${NDAPPX_REF} -X github.com/tinyrange/crumblecracker/internal/version.Dirty=false -X github.com/tinyrange/crumblecracker/internal/version.BuildDate=${build_date} -H=windowsgui"
+          ldflags="-s -w -X github.com/tinyrange/crumblecracker/internal/version.Release=${NDAPPX_VERSION} -X github.com/tinyrange/crumblecracker/internal/version.Commit=${NDAPPX_REF} -X github.com/tinyrange/crumblecracker/internal/version.Dirty=false -X github.com/tinyrange/crumblecracker/internal/version.BuildDate=${build_date} -H=windowsgui"
           CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build \
             -buildvcs=false \
             -trimpath \
@@ -495,7 +502,7 @@ jobs:
             Copy-Item -Path $appBin -Destination (Join-Path $zipStage "sciget-app-v2.exe") -Force
             Copy-Item -Path $ndappxAbs -Destination (Join-Path $zipStage "NeurodeskAppX.exe") -Force
             Copy-Item -Path $iconFile -Destination (Join-Path $zipStage "sciget.ico") -Force
-            Compress-Archive -Path (Join-Path $zipStage "*") -DestinationPath "out\Sciget-windows-x86_64.zip" -Force
+            Compress-Archive -CompressionLevel Optimal -Path (Join-Path $zipStage "*") -DestinationPath "out\Sciget-windows-x86_64.zip" -Force
             Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $zipStage
 
             # Round-trip unpack & verify shipped Windows .zip using `rune-update`'s own ZIP extractor.
@@ -561,6 +568,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - name: Install Linux build & packaging dependencies
         run: |
           sudo apt-get update
@@ -573,7 +582,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: release-u2204-${{ matrix.target_key }}
-          cache-on-failure: true
+          cache-on-failure: false
       - name: Build release binary (with compile-time Ed25519 trust keys)
         env:
           SCIGET_UPDATE_PUBKEY: ${{ vars.SCIGET_UPDATE_PUBKEY }}
@@ -613,7 +622,7 @@ jobs:
           cd _ndappx_src
           env -u GOOS -u GOARCH go run ./internal/core/cmd/build-guestinit -arch "$DEB_ARCH"
           build_date="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          ldflags="-X github.com/tinyrange/crumblecracker/internal/version.Release=${NDAPPX_VERSION} -X github.com/tinyrange/crumblecracker/internal/version.Commit=${NDAPPX_REF} -X github.com/tinyrange/crumblecracker/internal/version.Dirty=false -X github.com/tinyrange/crumblecracker/internal/version.BuildDate=${build_date}"
+          ldflags="-s -w -X github.com/tinyrange/crumblecracker/internal/version.Release=${NDAPPX_VERSION} -X github.com/tinyrange/crumblecracker/internal/version.Commit=${NDAPPX_REF} -X github.com/tinyrange/crumblecracker/internal/version.Dirty=false -X github.com/tinyrange/crumblecracker/internal/version.BuildDate=${build_date}"
           CGO_ENABLED=0 GOOS=linux GOARCH="$DEB_ARCH" go build \
             -buildvcs=false \
             -trimpath \
@@ -680,7 +689,8 @@ jobs:
             cp "$rpm_file" "out/${rpm_safe}"
           done
 
-          tar --zstd -cf "out/Sciget-${TARGET_KEY}.tar.zst" -C dist-linux .
+          tar -cf - -C dist-linux . \
+            | zstd -q -T0 -15 -o "out/Sciget-${TARGET_KEY}.tar.zst"
 
           # Build rune-update managed unpacked layout (`bin/sciget-app-v2` + `share/sciget/NeurodeskAppX`
           # + desktop entry + hicolor icon) for `linux-<arch>-zst` transactional in-place self-updates.
@@ -696,7 +706,8 @@ jobs:
             dist-linux-unpacked/share/applications/org.sciget.desktop.desktop
           install -m 0644 assets/icons/icon.png \
             dist-linux-unpacked/share/icons/hicolor/512x512/apps/sciget-app-v2.png
-          tar --zstd -cf "out/Sciget-${TARGET_KEY}-unpacked.tar.zst" -C dist-linux-unpacked .
+          tar -cf - -C dist-linux-unpacked . \
+            | zstd -q -T0 -15 -o "out/Sciget-${TARGET_KEY}-unpacked.tar.zst"
       - name: Smoke-test packaged Linux .tar.zst, unpacked --install-linux & .deb artifacts
         env:
           VERSION: ${{ needs.resolve-metadata.outputs.version }}
@@ -767,6 +778,8 @@ jobs:
       attestations: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - name: Install pinned Rust toolchain
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
@@ -775,7 +788,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: release-manifest
-          cache-on-failure: true
+          cache-on-failure: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: dist-artifacts

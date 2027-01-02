@@ -2,10 +2,11 @@
 
 use std::collections::BTreeSet;
 use std::io::Read;
-use std::time::Duration;
 
 use sciget_core::catalog::is_valid_tag;
 use url::Url;
+
+use crate::catalog_store::fetch_agent;
 
 const MAX_RELEASE_HISTORY_BYTES: usize = 512 * 1024;
 
@@ -13,18 +14,12 @@ const MAX_RELEASE_HISTORY_BYTES: usize = 512 * 1024;
 /// and extracts unique, validated release tags, newest first.
 pub fn fetch_release_tags(raw_url: &str) -> Result<Vec<String>, String> {
     let parsed = Url::parse(raw_url).map_err(|e| format!("invalid release history URL: {e}"))?;
-    let allowed = parsed.scheme() == "https"
-        || (parsed.scheme() == "http"
-            && matches!(parsed.host_str(), Some("127.0.0.1" | "localhost")));
-    if !allowed {
+    let is_loopback_http = parsed.scheme() == "http"
+        && matches!(parsed.host_str(), Some("127.0.0.1" | "localhost"));
+    if parsed.scheme() != "https" && !is_loopback_http {
         return Err(format!("disallowed release history URL scheme: {raw_url}"));
     }
-    let config = ureq::Agent::config_builder()
-        .max_redirects(5)
-        .timeout_global(Some(Duration::from_secs(10)))
-        .build();
-    let agent = ureq::Agent::new_with_config(config);
-    let mut resp = agent
+    let mut resp = fetch_agent(is_loopback_http)
         .get(raw_url)
         .call()
         .map_err(|e| format!("failed to fetch release history: {e}"))?;
