@@ -39,19 +39,20 @@ pub struct DirtyRect {
     pub height: u32,
 }
 
+/// A framebuffer update. Received frames borrow `pixels` from the reader's reusable buffer.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GlassFrame {
+pub struct GlassFrame<P = Vec<u8>> {
     pub width: u32,
     pub height: u32,
     pub rect: DirtyRect,
     pub format: PixelFormat,
     pub generation: u64,
     /// Tightly packed XRGB8888 / BGRA bytes for `rect` (`rect.width * rect.height * 4`).
-    pub pixels: Vec<u8>,
+    pub pixels: P,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GlassCursor {
+pub struct GlassCursor<P = Vec<u8>> {
     pub x: i32,
     pub y: i32,
     pub width: u32,
@@ -61,13 +62,13 @@ pub struct GlassCursor {
     pub visible: bool,
     pub pos_generation: u64,
     pub img_generation: u64,
-    pub pixels: Vec<u8>,
+    pub pixels: P,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum GlassServerMessage {
-    Framebuffer(GlassFrame),
-    Cursor(GlassCursor),
+pub enum GlassServerMessage<P = Vec<u8>> {
+    Framebuffer(GlassFrame<P>),
+    Cursor(GlassCursor<P>),
     GuestClipboard { generation: u64, text: String },
 }
 
@@ -120,15 +121,19 @@ pub struct RgbaSurface {
 impl RgbaSurface {
     /// Applies a BGRA/XRGB8888 dirty-rect update into this RGBA8 surface,
     /// resizing the surface if the guest framebuffer dimensions changed.
-    pub fn apply_update(&mut self, frame: &GlassFrame) -> Result<(), GlassBridgeError> {
+    pub fn apply_update<P: AsRef<[u8]>>(
+        &mut self,
+        frame: &GlassFrame<P>,
+    ) -> Result<(), GlassBridgeError> {
+        let pixels = frame.pixels.as_ref();
         let expected_src = (frame.rect.width as usize)
             .checked_mul(frame.rect.height as usize)
             .and_then(|n| n.checked_mul(4))
             .ok_or_else(|| GlassBridgeError::MalformedPayload("dirty rect overflow".into()))?;
-        if frame.pixels.len() != expected_src {
+        if pixels.len() != expected_src {
             return Err(GlassBridgeError::MalformedPayload(format!(
                 "expected {expected_src} pixel bytes, got {}",
-                frame.pixels.len()
+                pixels.len()
             )));
         }
         if frame.rect.x.saturating_add(frame.rect.width) > frame.width
@@ -155,7 +160,7 @@ impl RgbaSurface {
             let dst_y = frame.rect.y as usize + row;
             let dst_off = dst_y * dst_stride + frame.rect.x as usize * 4;
             let src_off = row * src_stride;
-            let src_row = &frame.pixels[src_off..src_off + src_stride];
+            let src_row = &pixels[src_off..src_off + src_stride];
             let dst_row = &mut self.rgba[dst_off..dst_off + src_stride];
             for (src_px, dst_px) in src_row
                 .as_chunks::<4>()
@@ -177,7 +182,8 @@ impl RgbaSurface {
 
 /// Transport boundary between Rune's Glass surface widget and `NeurodeskAppX`.
 pub trait GlassBridge: Send {
-    fn recv_message(&mut self) -> Result<GlassServerMessage, GlassBridgeError>;
+    /// Receives the next message, whose pixels are valid until the next call.
+    fn recv_message(&mut self) -> Result<GlassServerMessage<&[u8]>, GlassBridgeError>;
     fn send_input(&mut self, event: &GlassInputEvent) -> Result<(), GlassBridgeError>;
 }
 
@@ -202,6 +208,29 @@ pub fn write_wire_packet<W: Write>(
 }
 
 pub fn read_wire_packet<R: Read>(reader: &mut R) -> Result<(u8, Vec<u8>), GlassBridgeError> {
+    let (msg_type, payload_len) = read_wire_header(reader)?;
+    let mut payload = vec![0u8; payload_len];
+    reader.read_exact(&mut payload)?;
+    Ok((msg_type, payload))
+}
+
+/// Reads one packet into `buffer`, which only grows when a payload is larger than any before it.
+/// Returns the payload as a slice of `buffer`.
+pub fn read_wire_packet_into<'b, R: Read>(
+    reader: &mut R,
+    buffer: &'b mut Vec<u8>,
+) -> Result<(u8, &'b [u8]), GlassBridgeError> {
+    let (msg_type, payload_len) = read_wire_header(reader)?;
+    if buffer.len() < payload_len {
+        *buffer = vec![0u8; payload_len];
+    }
+    let payload = &mut buffer[..payload_len];
+    reader.read_exact(payload)?;
+    Ok((msg_type, payload))
+}
+
+/// Reads and validates a packet header, returning the message type and payload length.
+fn read_wire_header<R: Read>(reader: &mut R) -> Result<(u8, usize), GlassBridgeError> {
     let mut header = [0u8; 12];
     reader.read_exact(&mut header)?;
     if header[0..4] != GLASS_STREAM_MAGIC {
@@ -218,9 +247,7 @@ pub fn read_wire_packet<R: Read>(reader: &mut R) -> Result<(u8, Vec<u8>), GlassB
     if payload_len > MAX_GLASS_PAYLOAD_BYTES {
         return Err(GlassBridgeError::PayloadTooLarge(payload_len));
     }
-    let mut payload = vec![0u8; payload_len];
-    reader.read_exact(&mut payload)?;
-    Ok((msg_type, payload))
+    Ok((msg_type, payload_len))
 }
 
 pub fn encode_input_event(event: &GlassInputEvent) -> (u8, Vec<u8>) {
@@ -300,10 +327,11 @@ pub fn encode_server_message(msg: &GlassServerMessage) -> (u8, Vec<u8>) {
     }
 }
 
+/// Decodes a server message without copying: pixel data borrows from `p`.
 pub fn decode_server_message(
     msg_type: u8,
     p: &[u8],
-) -> Result<GlassServerMessage, GlassBridgeError> {
+) -> Result<GlassServerMessage<&[u8]>, GlassBridgeError> {
     match msg_type {
         MSG_FRAMEBUFFER_UPDATE => {
             if p.len() < 32 {
@@ -324,7 +352,7 @@ pub fn decode_server_message(
                 rect,
                 format: PixelFormat::Bgra8Unorm,
                 generation,
-                pixels: p[32..].to_vec(),
+                pixels: &p[32..],
             }))
         }
         MSG_CURSOR_UPDATE => {
@@ -341,7 +369,7 @@ pub fn decode_server_message(
                 visible: p[24] != 0,
                 pos_generation: u64::from_le_bytes(p[25..33].try_into().unwrap()),
                 img_generation: u64::from_le_bytes(p[33..41].try_into().unwrap()),
-                pixels: p[41..].to_vec(),
+                pixels: &p[41..],
             }))
         }
         MSG_GUEST_CLIPBOARD => {
@@ -349,8 +377,9 @@ pub fn decode_server_message(
                 return Err(GlassBridgeError::MalformedPayload("short clipboard".into()));
             }
             let generation = u64::from_le_bytes(p[0..8].try_into().unwrap());
-            let text = String::from_utf8(p[8..].to_vec())
-                .map_err(|e| GlassBridgeError::MalformedPayload(e.to_string()))?;
+            let text = std::str::from_utf8(&p[8..])
+                .map_err(|e| GlassBridgeError::MalformedPayload(e.to_string()))?
+                .to_owned();
             Ok(GlassServerMessage::GuestClipboard { generation, text })
         }
         other => Err(GlassBridgeError::UnknownMessageType(other)),
@@ -410,6 +439,7 @@ pub fn decode_input_event(msg_type: u8, p: &[u8]) -> Result<GlassInputEvent, Gla
 #[derive(Debug)]
 pub struct TcpGlassClient {
     reader: BufReader<TcpStream>,
+    payload: Vec<u8>,
     writer: TcpStream,
 }
 
@@ -443,13 +473,18 @@ impl TcpGlassClient {
                 break;
             }
         }
-        Ok(Self { reader, writer })
+        Ok(Self {
+            reader,
+            payload: Vec::new(),
+            writer,
+        })
     }
 
     pub fn from_upgraded_stream(stream: TcpStream) -> Result<Self, GlassBridgeError> {
         let writer = stream.try_clone()?;
         Ok(Self {
             reader: BufReader::new(stream),
+            payload: Vec::new(),
             writer,
         })
     }
@@ -460,6 +495,7 @@ impl TcpGlassClient {
         (
             TcpGlassReader {
                 reader: self.reader,
+                payload: self.payload,
             },
             TcpGlassWriter {
                 writer: self.writer,
@@ -472,12 +508,15 @@ impl TcpGlassClient {
 #[derive(Debug)]
 pub struct TcpGlassReader {
     reader: BufReader<TcpStream>,
+    /// Payload buffer reused across messages.
+    payload: Vec<u8>,
 }
 
 impl TcpGlassReader {
-    pub fn recv_message(&mut self) -> Result<GlassServerMessage, GlassBridgeError> {
-        let (msg_type, payload) = read_wire_packet(&mut self.reader)?;
-        decode_server_message(msg_type, &payload)
+    /// Receives the next message, whose pixels are valid until the next call.
+    pub fn recv_message(&mut self) -> Result<GlassServerMessage<&[u8]>, GlassBridgeError> {
+        let (msg_type, payload) = read_wire_packet_into(&mut self.reader, &mut self.payload)?;
+        decode_server_message(msg_type, payload)
     }
 
     pub fn shutdown(&self) {
@@ -503,9 +542,9 @@ impl TcpGlassWriter {
 }
 
 impl GlassBridge for TcpGlassClient {
-    fn recv_message(&mut self) -> Result<GlassServerMessage, GlassBridgeError> {
-        let (msg_type, payload) = read_wire_packet(&mut self.reader)?;
-        decode_server_message(msg_type, &payload)
+    fn recv_message(&mut self) -> Result<GlassServerMessage<&[u8]>, GlassBridgeError> {
+        let (msg_type, payload) = read_wire_packet_into(&mut self.reader, &mut self.payload)?;
+        decode_server_message(msg_type, payload)
     }
 
     fn send_input(&mut self, event: &GlassInputEvent) -> Result<(), GlassBridgeError> {
@@ -548,6 +587,51 @@ mod tests {
         assert_eq!(&surface.rgba[24..28], &[60, 50, 40, 255]);
         // Untouched pixel (0, 0) stays zero
         assert_eq!(&surface.rgba[0..4], &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn framebuffer_payload_buffer_is_reused_between_frames() {
+        let frame = |width: u32, height: u32, generation: u64, fill: u8| GlassFrame {
+            width,
+            height,
+            rect: DirtyRect {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            },
+            format: PixelFormat::Bgra8Unorm,
+            generation,
+            pixels: vec![fill; (width * height * 4) as usize],
+        };
+        // A smaller frame between two large ones must not carry bytes over from the first.
+        let sent = [frame(64, 32, 1, 10), frame(8, 4, 2, 20), frame(64, 32, 3, 30)];
+        let mut wire = Vec::new();
+        for f in &sent {
+            let (t, p) = encode_server_message(&GlassServerMessage::Framebuffer(f.clone()));
+            write_wire_packet(&mut wire, t, &p).unwrap();
+        }
+
+        let mut reader = wire.as_slice();
+        let mut buffer = Vec::new();
+        let mut pixel_addresses = Vec::new();
+        for expected in &sent {
+            let (t, p) = read_wire_packet_into(&mut reader, &mut buffer).unwrap();
+            let GlassServerMessage::Framebuffer(received) = decode_server_message(t, p).unwrap()
+            else {
+                panic!("expected a framebuffer message");
+            };
+            assert_eq!(received.generation, expected.generation);
+            assert_eq!(received.rect, expected.rect);
+            assert_eq!(received.pixels, expected.pixels);
+            pixel_addresses.push(received.pixels.as_ptr());
+
+            let mut surface = RgbaSurface::default();
+            surface.apply_update(&received).unwrap();
+            let fill = expected.pixels[0];
+            assert_eq!(surface.rgba[..4], [fill, fill, fill, 255]);
+        }
+        assert!(pixel_addresses.iter().all(|a| *a == pixel_addresses[0]));
     }
 
     #[test]

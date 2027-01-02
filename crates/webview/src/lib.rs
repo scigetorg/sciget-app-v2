@@ -10,8 +10,9 @@
 
 pub mod platform;
 
+use std::ffi::OsString;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use raw_window_handle::HasWindowHandle;
@@ -331,15 +332,29 @@ pub fn sanitize_external_handoff_url(session_origin: &Url, target_url: &str) -> 
     Some(parsed.into())
 }
 
-/// Resolves a safe download destination inside the user's Downloads directory, preventing
-/// path traversal from suggested filenames.
-pub fn resolve_download_destination(suggested: &std::path::Path) -> PathBuf {
-    let downloads_dir = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(|h| PathBuf::from(h).join("Downloads"))
-        .unwrap_or_else(std::env::temp_dir);
-    let _ = std::fs::create_dir_all(&downloads_dir);
+/// Resolves a safe, unused download destination inside the user's Downloads directory, preventing
+/// path traversal from suggested filenames. Returns `None` when that directory is unavailable.
+pub fn resolve_download_destination(suggested: &Path) -> Option<PathBuf> {
+    let Some(home) = user_home_dir(|key| std::env::var_os(key)) else {
+        log::warn!("Download cancelled: no user home directory is configured");
+        return None;
+    };
+    let downloads_dir = home.join("Downloads");
+    if let Err(err) = std::fs::create_dir_all(&downloads_dir) {
+        log::warn!("Download cancelled: cannot create the Downloads directory: {err}");
+        return None;
+    }
+    Some(unused_destination_in(&downloads_dir, suggested))
+}
 
+fn user_home_dir(var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    ["HOME", "USERPROFILE"]
+        .into_iter()
+        .filter_map(|key| var(key).map(PathBuf::from))
+        .find(|home| home.is_absolute())
+}
+
+fn unused_destination_in(downloads_dir: &Path, suggested: &Path) -> PathBuf {
     let file_name = suggested
         .file_name()
         .and_then(|n| n.to_str())
@@ -357,7 +372,32 @@ pub fn resolve_download_destination(suggested: &std::path::Path) -> PathBuf {
         .filter(|s| !s.is_empty() && s != "." && s != "..")
         .unwrap_or_else(|| "jupyter-download".into());
 
-    downloads_dir.join(file_name)
+    // `symlink_metadata` also counts dangling symlinks as taken.
+    let is_taken = |path: &Path| path.symlink_metadata().is_ok();
+    let mut destination = downloads_dir.join(&file_name);
+    let (stem, extension) = split_download_name(&file_name);
+    let mut copy = 1u32;
+    while is_taken(&destination) {
+        destination = downloads_dir.join(format!("{stem} ({copy}){extension}"));
+        copy += 1;
+    }
+    destination
+}
+
+/// Splits a filename before its extension, keeping compressed double extensions such as `.nii.gz`
+/// and `.tar.gz` together.
+fn split_download_name(name: &str) -> (&str, &str) {
+    let extension_start = |s: &str| s.rfind('.').filter(|i| *i > 0);
+    let Some(mut split) = extension_start(name) else {
+        return (name, "");
+    };
+    if matches!(&name[split..], ".gz" | ".bz2" | ".xz" | ".zst")
+        && let Some(inner) = extension_start(&name[..split])
+        && (1..=4).contains(&(split - inner - 1))
+    {
+        split = inner;
+    }
+    name.split_at(split)
 }
 
 /// Strips query parameters, fragments, and credentials (including `?token=...`) so a URL can
@@ -468,6 +508,44 @@ mod tests {
             sanitize_external_handoff_url(&origin, "https://docs.example.org/guide?token=leaked")
                 .as_deref(),
             Some("https://docs.example.org/guide")
+        );
+    }
+
+    #[test]
+    fn download_names_do_not_collide_with_existing_files() {
+        let dir = std::env::temp_dir().join(format!("sciget-downloads-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let next = |name: &str| {
+            let path = unused_destination_in(&dir, Path::new(name));
+            assert_eq!(path.parent(), Some(dir.as_path()));
+            std::fs::write(&path, b"x").unwrap();
+            path.file_name().unwrap().to_str().unwrap().to_owned()
+        };
+
+        assert_eq!(next("report.csv"), "report.csv");
+        assert_eq!(next("report.csv"), "report (1).csv");
+        assert_eq!(next("report.csv"), "report (2).csv");
+        assert_eq!(next("scan.nii.gz"), "scan.nii.gz");
+        assert_eq!(next("scan.nii.gz"), "scan (1).nii.gz");
+        assert_eq!(next("README"), "README");
+        assert_eq!(next("README"), "README (1)");
+        assert_eq!(next(".bashrc"), ".bashrc");
+        assert_eq!(next(".bashrc"), ".bashrc (1)");
+        assert_eq!(next("../../report.csv"), "report (3).csv");
+        assert_eq!(next(".."), "jupyter-download");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn downloads_need_an_absolute_home_directory() {
+        let home = std::env::temp_dir();
+        assert_eq!(user_home_dir(|_| None), None);
+        assert_eq!(user_home_dir(|_| Some(OsString::new())), None);
+        assert_eq!(
+            user_home_dir(|key| (key == "USERPROFILE").then(|| home.clone().into_os_string())),
+            Some(home.clone())
         );
     }
 

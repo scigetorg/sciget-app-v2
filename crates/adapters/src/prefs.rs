@@ -3,44 +3,39 @@
 //! `Settings` contains user preferences only (backend, resources, storage path, favorites,
 //! token-stripped remote recents, theme, consent) — never bearer or Jupyter tokens.
 
-use std::fs;
-use std::io;
+use std::ffi::OsString;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use sciget_core::Settings;
+use uuid::Uuid;
 
-/// Default path for persisted `sciget-app-v2` settings.
-pub fn default_settings_path() -> PathBuf {
-    #[cfg(target_os = "macos")]
-    if let Some(home) = std::env::var_os("HOME") {
-        return PathBuf::from(home)
-            .join("Library/Application Support/org.sciget.desktop/settings.json");
-    }
-    #[cfg(target_os = "windows")]
-    if let Some(appdata) = std::env::var_os("APPDATA") {
-        return PathBuf::from(appdata)
-            .join("org.sciget.desktop")
-            .join("settings.json");
-    }
-    #[cfg(target_os = "linux")]
-    {
-        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
-            let p = PathBuf::from(xdg);
-            if p.is_absolute() {
-                return p.join("sciget-app-v2/settings.json");
-            }
-        }
-        if let Some(home) = std::env::var_os("HOME") {
-            return PathBuf::from(home).join(".config/sciget-app-v2/settings.json");
-        }
-    }
-    std::env::temp_dir().join("sciget-app-v2-settings.json")
+/// Default path for persisted `sciget-app-v2` settings, or `None` when the user has no private
+/// configuration directory.
+pub fn default_settings_path() -> Option<PathBuf> {
+    settings_path_from(|key| std::env::var_os(key))
+}
+
+fn settings_path_from(var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    let dir = |key: &str| var(key).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let config_dir = if cfg!(target_os = "macos") {
+        dir("HOME")?.join("Library/Application Support/org.sciget.desktop")
+    } else if cfg!(target_os = "windows") {
+        dir("APPDATA")?.join("org.sciget.desktop")
+    } else {
+        dir("XDG_CONFIG_HOME")
+            .filter(|p| p.is_absolute())
+            .or_else(|| dir("HOME").map(|home| home.join(".config")))?
+            .join("sciget-app-v2")
+    };
+    Some(config_dir.join("settings.json"))
 }
 
 /// Loads persisted settings from disk, falling back to `Settings::default()` if the file
 /// does not exist or cannot be parsed.
 pub fn load_settings() -> Settings {
-    load_settings_from(&default_settings_path())
+    default_settings_path().map_or_else(Settings::default, |path| load_settings_from(&path))
 }
 
 pub fn load_settings_from(path: &Path) -> Settings {
@@ -58,7 +53,13 @@ pub fn load_settings_from(path: &Path) -> Settings {
 
 /// Atomically persists settings via a sibling temporary file + rename.
 pub fn save_settings(settings: &Settings) -> io::Result<()> {
-    save_settings_to(&default_settings_path(), settings)
+    let path = default_settings_path().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "no private user configuration directory is available",
+        )
+    })?;
+    save_settings_to(&path, settings)
 }
 
 pub fn save_settings_to(path: &Path, settings: &Settings) -> io::Result<()> {
@@ -67,13 +68,26 @@ pub fn save_settings_to(path: &Path, settings: &Settings) -> io::Result<()> {
     }
     let json = serde_json::to_string_pretty(settings)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
-    fs::write(&tmp, json)?;
-    if let Err(err) = fs::rename(&tmp, path) {
+    let tmp = path.with_extension(format!("json.tmp.{}", Uuid::new_v4()));
+    let written = write_new_private_file(&tmp, json.as_bytes()).and_then(|()| fs::rename(&tmp, path));
+    if written.is_err() {
         let _ = fs::remove_file(&tmp);
-        return Err(err);
     }
-    Ok(())
+    written
+}
+
+/// Creates `path`, readable and writable by the current user only on Unix, and writes `bytes`.
+fn write_new_private_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
 }
 
 #[cfg(test)]
@@ -101,6 +115,40 @@ mod tests {
         save_settings_to(&path, &s).unwrap();
         let loaded = load_settings_from(&path);
         assert_eq!(loaded, s);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_path_requires_a_user_directory() {
+        assert_eq!(settings_path_from(|_| None), None);
+        assert_eq!(settings_path_from(|_| Some(OsString::new())), None);
+
+        let home = std::env::temp_dir().join("sciget-prefs-home");
+        let path = settings_path_from(|_| Some(home.clone().into_os_string())).unwrap();
+        assert!(path.starts_with(&home));
+        assert!(path.ends_with("settings.json"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saved_settings_are_private_and_leave_no_temporary_files() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("sciget-prefs-mode-{}", Uuid::new_v4()));
+        let path = dir.join("settings.json");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&path, "{}").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        save_settings_to(&path, &Settings::default()).unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let names: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["settings.json"]);
 
         let _ = fs::remove_dir_all(&dir);
     }

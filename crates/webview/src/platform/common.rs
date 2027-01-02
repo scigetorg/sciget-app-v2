@@ -112,7 +112,10 @@ pub(crate) fn build_wry_builder(
             }
         })
         .with_download_started_handler(|_url, path| {
-            *path = resolve_download_destination(path);
+            let Some(destination) = resolve_download_destination(path) else {
+                return false;
+            };
+            *path = destination;
             true
         });
 

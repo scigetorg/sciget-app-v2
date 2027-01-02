@@ -13,6 +13,9 @@ use crate::types::{
     VmStatusResponse,
 };
 
+/// Largest response body accepted from `NeurodeskAppX --headless`.
+const MAX_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
+
 #[derive(Debug, Error)]
 pub enum ClientError {
     #[error("HTTP transport error: {0}")]
@@ -237,6 +240,8 @@ fn decode_response<T: DeserializeOwned>(
     body: &mut ureq::Body,
 ) -> Result<T, ClientError> {
     let text = body
+        .with_config()
+        .limit(MAX_RESPONSE_BYTES)
         .read_to_string()
         .map_err(|e| ClientError::Transport(e.to_string()))?;
     if (200..300).contains(&status) {
@@ -262,5 +267,59 @@ fn decode_response<T: DeserializeOwned>(
             message: text,
             retryable: false,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    use base64::Engine;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use sciget_core::SecretToken;
+
+    use super::*;
+
+    /// Requests diagnostics from a loopback server answering with a JSON string of `body_len` bytes.
+    fn fetch_body_of(body_len: usize) -> Result<serde_json::Value, ClientError> {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(sock.try_clone().unwrap());
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap() > 0 && line != "\r\n" {
+                line.clear();
+            }
+            let body = format!("\"{}\"", "a".repeat(body_len - 2));
+            // The client may hang up early once the limit is exceeded.
+            let _ = write!(
+                sock,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {body_len}\r\nConnection: close\r\n\r\n{body}"
+            );
+        });
+        let client = NdappxClient::new(ReadyConnection {
+            base_url: format!("http://127.0.0.1:{port}"),
+            host_header: format!("127.0.0.1:{port}"),
+            port,
+            pid: std::process::id(),
+            token: SecretToken::parse_ndappx_bearer(&URL_SAFE_NO_PAD.encode([5u8; 32])).unwrap(),
+        });
+        let result = client.diagnostics("vm_1");
+        drop(client);
+        server.join().unwrap();
+        result
+    }
+
+    #[test]
+    fn response_bodies_are_capped() {
+        let max = MAX_RESPONSE_BYTES as usize;
+        let accepted = fetch_body_of(max - 1024).unwrap();
+        assert_eq!(accepted.as_str().unwrap().len(), max - 1024 - 2);
+        assert!(matches!(
+            fetch_body_of(max + 1024),
+            Err(ClientError::Transport(_))
+        ));
     }
 }

@@ -4,6 +4,8 @@ use crate::settings::CvmfsMode;
 
 pub const LEGACY_SINGLE_USER_MAC: &str = "88:75:56:ef:3e:d6";
 pub const LEGACY_PODMAN_SINGLE_USER_IP: &str = "10.88.0.10";
+/// Environment variable carrying the Jupyter session token into the container.
+pub const JUPYTER_TOKEN_ENV: &str = "JUPYTER_TOKEN";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContainerEngine {
@@ -83,6 +85,9 @@ pub fn derive_mac_address(shared_host: bool, user_key: &str) -> String {
 
 /// Builds a shell-free `Command` argument array enforcing `sciget-app`'s launch invariants:
 /// all engine flags, labels, env vars, and mounts strictly precede the image; server args follow.
+///
+/// The Jupyter token is never part of the returned arguments. [`JUPYTER_TOKEN_ENV`] is passed by
+/// name only, so the caller must set it in the engine process environment.
 pub fn build_run_args(plan: &ContainerLaunchPlan) -> ContainerLaunchArgs {
     let mut args = vec![
         "run".to_owned(),
@@ -138,7 +143,8 @@ pub fn build_run_args(plan: &ContainerLaunchPlan) -> ContainerLaunchArgs {
         plan.storage_mount_name.clone(),
     );
     env.insert("GRANT_SUDO".to_owned(), "yes".to_owned());
-    env.insert("JUPYTER_TOKEN".to_owned(), plan.jupyter_token.clone());
+    // Passed by name below; an `extra_env` entry must not override the session token.
+    env.remove(JUPYTER_TOKEN_ENV);
     if let Some(uid) = plan.host_uid {
         env.insert("NB_UID".to_owned(), uid.to_string());
     }
@@ -150,6 +156,8 @@ pub fn build_run_args(plan: &ContainerLaunchPlan) -> ContainerLaunchArgs {
         args.push("-e".to_owned());
         args.push(format!("{k}={v}"));
     }
+    args.push("-e".to_owned());
+    args.push(JUPYTER_TOKEN_ENV.to_owned());
 
     // Image comes AFTER all engine flags, env vars, and volume mounts.
     args.push(plan.image.clone());
@@ -201,6 +209,23 @@ mod tests {
             .contains(&"/home/user/My Storage Folder:/neurodesktop-storage".to_owned()));
         assert!(cmd.args.contains(&"127.0.0.1:18888:8888".to_owned()));
         assert!(cmd.args.contains(&LEGACY_SINGLE_USER_MAC.to_owned()));
+    }
+
+    #[test]
+    fn jupyter_token_is_passed_by_name_only() {
+        for engine in [ContainerEngine::Docker, ContainerEngine::Podman] {
+            let mut plan = sample_plan(engine, false);
+            plan.extra_env
+                .insert(JUPYTER_TOKEN_ENV.to_owned(), "from-extra-env".to_owned());
+            let args = build_run_args(&plan).args;
+
+            let name_idx = args.iter().position(|a| a == JUPYTER_TOKEN_ENV).unwrap();
+            assert_eq!(args[name_idx - 1], "-e");
+            assert!(name_idx < args.len() - 1, "env flags must precede the image");
+            assert!(!args.iter().any(|a| a.contains("tok123")));
+            assert!(!args.iter().any(|a| a.contains("from-extra-env")));
+            assert!(!args.iter().any(|a| a.starts_with("JUPYTER_TOKEN=")));
+        }
     }
 
     #[test]

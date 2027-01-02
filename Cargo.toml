@@ -52,3 +52,7 @@ all = { level = "warn", priority = -1 }
 
 [profile.release]
 strip = "symbols"
+lto = "thin"
+codegen-units = 1
+# Keep the default `panic = "unwind"`: a panicking worker thread must not end the whole app before
+# it has stopped its VM or container.
